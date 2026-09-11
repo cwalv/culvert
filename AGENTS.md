@@ -101,13 +101,33 @@ Kill any manually-started `serve`/`connect` when done — never leave one runnin
 
 ## Milestone status
 
-- **M1 done** — scaffold, `keygen`, Noise secure-channel core (+ tests).
-- **M2 done** — HTTP SSE/POST transport; Noise runs end-to-end over real HTTP.
+All milestones landed. `cargo build` + `cargo test` (20 tests) + `cargo clippy`
+are clean, and a live loopback — real `serve` + `connect` over localhost,
+forwarding a Unix socket to an echo server, 300 KiB (> `INITIAL_CREDIT`) — round-
+trips byte-intact.
+
+- **M1** — scaffold, `keygen`, Noise secure-channel core.
+- **M2** — HTTP SSE/POST transport; Noise runs end-to-end over real HTTP.
   Validated live through nginx (`culvert.cwa.lv`): keepalives stream unbuffered.
-- **M3 in progress** — Frame codec (done) + mux with credit backpressure.
-- **M4 pending** — forwarder + wiring `serve`/`connect` to run handshake + mux +
-  forwarding end-to-end, with a Unix-socket integration test pushing
-  >`INITIAL_CREDIT` bytes to exercise flow control.
+- **M3** — Frame postcard codec + mux with credit-based backpressure and
+  TCP-style half-close (odd/even stream ids; the sender blocks on a credit
+  semaphore, the receiver replenishes via `Credit` frames as it drains to the
+  local socket).
+- **M4** — forwarder (`bind`/`accept`/`dial` + `copy_bidirectional`) wired into
+  `serve`/`connect`; Unix-socket integration test through the whole stack.
+
+Known gaps before production-hardening (none block a first real run):
+- **No reconnect/resume** — if the SSE stream drops mid-session the mux tears
+  down and all active forwards die. The 8s keepalive prevents the silence-kill,
+  but a genuine network blip is unrecovered. Biggest real-world gap.
+- **Head-of-line blocking** — one task owns the secure channel and sends
+  serially, so a slow upstream POST briefly stalls all streams' frames (incl.
+  credit). Fine for control-plane/interactive; would throttle bulk transfer.
+- **Chatty credit** (one `Credit` per read delivery) and **cooperative flow
+  control** (a peer ignoring credit could grow the unbounded inbound buffer —
+  acceptable since both ends are our own mutually-authenticated code).
+- **`Ping` frame defined but not actively driven** — the HTTP transport's own 8s
+  SSE keepalive already satisfies the silence constraint.
 
 ## Deployment (reference)
 
