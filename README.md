@@ -28,8 +28,15 @@ other procs ──▶ /tmp/x.sock      [culvert serve]      this box, behind ngi
 
 ## Layers
 
-1. **Transport** — moves opaque messages across the egress proxy (SSE down +
-   POST up; honors `https_proxy` and the cell CA bundle). *[M2]*
+1. **Transport** — moves opaque messages across the egress proxy. Two impls,
+   negotiated by `culvert connect --transport {auto,ws,sse}` (default `auto`):
+   a real full-duplex **WebSocket** (`ws`, preferred — genuine two-way traffic
+   instead of a request/response emulation) and the original **SSE-down +
+   POST-up** (`sse`, fallback for a proxy that won't `CONNECT` a WebSocket
+   through). Both honor `https_proxy`/`http_proxy` and the cell CA bundle; `ws`
+   tunnels through the proxy via HTTP `CONNECT`. `auto` tries `ws` first and
+   falls back to `sse` on failure; `culvert serve` runs both simultaneously.
+   *[M2, 0.3.0]*
 2. **Secure channel** — `Noise_XK_25519_ChaChaPoly_BLAKE2s`: each side pins the
    other's static public key (mutual auth) with ephemeral forward secrecy. The
    proxies see only ciphertext. *[M1 ✓]*
@@ -78,20 +85,33 @@ culvert connect https://YOUR.DOMAIN/culvert \
 
 ## Status
 
-**M4 (current):** the full stack is wired end to end — `serve` and `connect`
-complete the Noise handshake over the real HTTP (SSE-down/POST-up) transport,
-start a stream multiplexer with credit-based backpressure over the secure
-channel, and run the socket forwarder (bind/accept locally + open a mux
+**0.3.0 (current):** the full stack is wired end to end over **two**
+transports. `serve` and `connect` complete the Noise handshake over either a
+real full-duplex WebSocket (`ws`, preferred — one binary frame per transport
+message each way, no request/response emulation) or the original SSE-down +
+POST-up HTTP transport (`sse`, the fallback), negotiated by `connect
+--transport {auto,ws,sse}` (`auto` tries `ws` then falls back). Above either
+transport: a stream multiplexer with credit-based backpressure over the
+secure channel, and the socket forwarder (bind/accept locally + open a mux
 stream, or accept a peer `Open` + dial locally), relaying with
-`copy_bidirectional`. An integration test drives a client-side Unix socket
-through HTTP + Noise + mux + forwarder to a server-side echo Unix socket and
-back, exercising credit replenishment on a payload several times
-`INITIAL_CREDIT`. `cargo test` covers the crypto spine, the HTTP transport,
+`copy_bidirectional`. This dual-transport model exists because SSE/POST is a
+poor fit for genuinely interactive, low-latency traffic (e.g. a NIP-42 WS
+handshake) tunneled through it — every direction switch pays a full HTTP
+round trip; a real WebSocket gives that traffic genuine full duplex, with the
+HTTP transport kept as a fallback for proxies that only tolerate plain HTTP.
+
+Integration tests drive a client-side Unix socket through the real transport
++ Noise + mux + forwarder to a server-side echo Unix socket and back
+(exercising credit replenishment on a payload several times
+`INITIAL_CREDIT`), a full-duplex bulk transfer over a real WebSocket crossing
+the credit window in both directions at once, and `auto` transport fallback
+to SSE/POST when the WS route is unreachable. `cargo test` (34 tests) covers
+the crypto spine, both transports, reconnect/resume for the HTTP transport,
 the mux (including concurrent streams and backpressure), the forward-spec
-parser, and this end-to-end path.
+parser, and these end-to-end paths.
 
 Remaining before this is production-ready: a proxy simulator exercising the
-~10s silence-kill + nginx-buffering shape from the README's topology (the
-`Ping` keepalive frame is defined but not yet actively driven by the mux —
-today's ~8s SSE keepalive comment is what keeps the held GET alive), and
-hardening around reconnect/retry when the HTTP transport drops mid-session.
+~10s silence-kill + nginx-buffering shape from the README's topology, and
+nginx needs WS-upgrade headers on the culvert location to carry `/ws` through
+in production (see `deploy/nginx-culvert.conf`) — not yet done for the live
+deployment below.

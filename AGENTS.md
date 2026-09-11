@@ -77,11 +77,34 @@ Kill any manually-started `serve`/`connect` when done — never leave one runnin
 
 1. **Transport** (`src/transport/`) — moves opaque, message-oriented frames
    across the proxy. Trait: `async send(Vec<u8>)`, `async recv() -> Option<Vec<u8>>`.
-   Impls: `mem::duplex()` (in-memory pair, for tests) and `http`
+   Impls: `mem::duplex()` (in-memory pair, for tests), `http`
    (`HttpClientTransport::connect(base_url)` + server `transport_router(handler)`;
    SSE down as base64 `data:` events with 8s keepalive, raw POST up, keyed by
-   `?sid=`). The client honors `https_proxy` and loads the cell CA bundle
+   `?sid=`), and `ws` (`WsClientTransport::connect(base_url)` + server
+   `ws_router(handler)`; a real full-duplex WebSocket at `<base>/ws`, one
+   binary frame per transport message each way). Both client transports honor
+   `https_proxy`/`http_proxy` and load the cell CA bundle
    (`SSL_CERT_FILE`/`CURL_CA_BUNDLE`/`REQUESTS_CA_BUNDLE`).
+
+   **Dual-transport model (0.3.0):** `culvert connect --transport auto`
+   (the default) tries `ws` first — a real full-duplex socket, tunneled
+   through the egress proxy via HTTP `CONNECT` when `https_proxy` is set — and
+   falls back to the `http` SSE/POST transport if the WS upgrade or `CONNECT`
+   fails (a proxy that refuses to `CONNECT` a WebSocket, or one that doesn't
+   support it at all). `--transport ws`/`--transport sse` force one or the
+   other. This exists because SSE-down/POST-up is a poor fit for genuinely
+   interactive, low-latency traffic tunneled through it (e.g. a NIP-42 WS
+   handshake pays a full request/response round trip per direction-switch);
+   `ws` gives that traffic real full duplex, while `sse` remains the fallback
+   for proxies that only tolerate plain HTTP. `culvert serve` runs both
+   `/poll`+`/push` and `/ws` simultaneously — see `serve.rs`'s
+   `SessionHandler`, which boxes either transport as `Box<dyn Transport>`
+   before the shared session logic (Noise + mux + forwarder) ever sees it.
+   Unlike `http`'s reconnect/resume layer below, `ws` carries none of its own:
+   a WebSocket is already an ordered, reliable, full-duplex stream for its
+   lifetime, so a dropped WS ends the session outright (`connect --transport
+   auto` does not resume one, it is a fresh `connect` invocation that
+   renegotiates).
 
    A **reliable-delivery layer** (`src/transport/reliable.rs`) sits *below* Noise
    and *above* the raw HTTP link: it makes delivery lossless, in-order, gap-free,
@@ -117,10 +140,10 @@ Kill any manually-started `serve`/`connect` when done — never leave one runnin
 
 ## Milestone status
 
-All milestones landed. `cargo build` + `cargo test` (20 tests) + `cargo clippy`
-are clean, and a live loopback — real `serve` + `connect` over localhost,
-forwarding a Unix socket to an echo server, 300 KiB (> `INITIAL_CREDIT`) — round-
-trips byte-intact.
+All milestones through 0.3.0 landed. `cargo build` + `cargo test` (34 tests) +
+`cargo clippy --all-targets` are clean, and a live loopback — real `serve` +
+`connect` over localhost, forwarding a Unix socket to an echo server, 300 KiB
+(> `INITIAL_CREDIT`) — round-trips byte-intact.
 
 - **M1** — scaffold, `keygen`, Noise secure-channel core.
 - **M2** — HTTP SSE/POST transport; Noise runs end-to-end over real HTTP.
@@ -131,6 +154,15 @@ trips byte-intact.
   local socket).
 - **M4** — forwarder (`bind`/`accept`/`dial` + `copy_bidirectional`) wired into
   `serve`/`connect`; Unix-socket integration test through the whole stack.
+- **0.2.0** — reconnect/resume + the mux head-of-line fix (see git history).
+- **0.3.0** — the `ws` transport (`src/transport/ws.rs`): a real full-duplex
+  `Transport` over `tokio-tungstenite`, with an HTTP `CONNECT` proxy tunnel +
+  cell-CA-bundle TLS on the client side, mirroring `http`'s proxy handling.
+  `culvert connect --transport {auto,ws,sse}` (default `auto`) tries `ws`
+  first and falls back to the SSE/POST `http` transport; `culvert serve` runs
+  `/ws` alongside `/poll`+`/push`. **Deploy note:** nginx needs WS-upgrade
+  headers (`Upgrade`/`Connection: upgrade`) on the culvert location to carry
+  `/ws` through in production — see `deploy/nginx-culvert.conf`.
 
 Known gaps before production-hardening (none block a first real run):
 - **Chatty credit** (one `Credit` per read delivery) and **cooperative flow
