@@ -1,0 +1,91 @@
+# culvert — agent working notes
+
+Instructions and design context for an agent working on this repo. Pair with
+`README.md` (user-facing overview) and read the `src/` files for exact APIs.
+
+## What this is
+
+A single Rust binary that tunnels **Unix/TCP sockets over a long-poll HTTP
+channel**, with an in-channel **Noise** handshake so payloads stay confidential
+end-to-end across intermediaries that terminate TLS. It exists for one shape of
+problem: a process in a **locked-down cell** that can only egress through an
+**authenticated forward proxy** which (a) kills *silent* connections after ~10s,
+(b) MITM-terminates TLS, and (c) accepts **no inbound** connections.
+
+Those three constraints explain every design choice below — keep them in mind:
+- **~10s silence cutoff** → the held SSE stream emits a keepalive comment every
+  **8s**; a silent hold gets finalized by the proxy with a premature `200`.
+- **TLS is MITM'd** → confidentiality comes from the Noise layer *inside* the
+  HTTP body, never from the outer TLS.
+- **No inbound** → the cell is always the client and dials out; the server pushes
+  down a held stream and the client POSTs up. Every byte is cell-initiated.
+
+## Hard rules
+
+- Work ONLY in this repo (`/home/cwa/culvert`). It is a **standalone git repo** —
+  do NOT use beads/`bd`, `rwv`, or touch anything under `~/workweaves` or
+  `~/primaryweave`. It will be relocated into another project later.
+- **Never** use `git --force`, `git ... --no-verify`, or bypass a precondition.
+  Satisfy it or stop and ask.
+- **No detached / background / self-respawning loops or long-running processes.**
+  Tests must be bounded and terminate (use timeouts).
+- This is **pre-alpha**: implement the clean, ideal shape and update all callers.
+  No back-compat shims/proxies. Delete code and comments you obsolete (no
+  "X was removed" tombstones).
+- Commit per logical milestone. End every commit message with this exact line:
+
+  `Claude-Session: https://claude.ai/code/session_01NEumArH3vdfmGrKbywqYSo`
+
+- If genuinely blocked, STOP and report what's done + committed and the blocker.
+  Don't thrash. Comment progress through commits (this repo has no beads).
+
+## Build / test
+
+- From the repo root: `cargo build`, `cargo test`. Rust 1.96 is installed.
+- **Toolchain limits on this box:** no `cmake`, no `nasm`, no `openssl-dev` (only
+  `cc`). So use **pure-Rust deps only** — `reqwest` uses `rustls` + `ring`,
+  crypto is RustCrypto via `snow`, framing is `postcard`. Do NOT add deps that
+  need a C build system (`aws-lc-rs`, `native-tls`/openssl, etc.).
+
+## Architecture (four layers, bottom to top)
+
+1. **Transport** (`src/transport/`) — moves opaque, message-oriented frames
+   across the proxy. Trait: `async send(Vec<u8>)`, `async recv() -> Option<Vec<u8>>`.
+   Impls: `mem::duplex()` (in-memory pair, for tests) and `http`
+   (`HttpClientTransport::connect(base_url)` + server `transport_router(handler)`;
+   SSE down as base64 `data:` events with 8s keepalive, raw POST up, keyed by
+   `?sid=`). The client honors `https_proxy` and loads the cell CA bundle
+   (`SSL_CERT_FILE`/`CURL_CA_BUNDLE`/`REQUESTS_CA_BUNDLE`).
+2. **Secure channel** (`src/secure.rs`) — `Noise_XK_25519_ChaChaPoly_BLAKE2s`.
+   `SecureChannel::initiator(transport, local_priv, remote_pub)` /
+   `::responder(transport, local_priv, expected_peer_pub)`, then `send`/`recv`.
+   Each side pins the other's static public key (mutual auth) + forward secrecy.
+   One Noise message ≈ 65519 plaintext bytes max.
+3. **Mux** (`src/proto.rs` frames; `src/mux.rs`) — many logical streams over one
+   secure channel. Frames: `Open{id,dial}`, `Data{id,bytes}`, `Credit{id,bytes}`,
+   `Close{id,error}`, `Ping`; `postcard`-encoded, one frame per Noise message.
+   `MAX_CHUNK=16KiB` per Data payload; `INITIAL_CREDIT=256KiB` send window.
+   **Credit-based backpressure is required**: a sender may only send up to its
+   remaining credit; the receiver replenishes with `Credit` as it drains bytes to
+   its local socket. Stream handles should be `AsyncRead + AsyncWrite` so the
+   forwarder can `tokio::io::copy_bidirectional`.
+4. **Forwarder** — binds the `--forward` listeners (`unix:`/`tcp:` per
+   `forward::{Endpoint, Forward}`), maps each accepted connection to a mux stream
+   carrying the peer-side dial spec; the peer dials that endpoint and copies bytes.
+
+## Milestone status
+
+- **M1 done** — scaffold, `keygen`, Noise secure-channel core (+ tests).
+- **M2 done** — HTTP SSE/POST transport; Noise runs end-to-end over real HTTP.
+  Validated live through nginx (`culvert.cwa.lv`): keepalives stream unbuffered.
+- **M3 in progress** — Frame codec (done) + mux with credit backpressure.
+- **M4 pending** — forwarder + wiring `serve`/`connect` to run handshake + mux +
+  forwarding end-to-end, with a Unix-socket integration test pushing
+  >`INITIAL_CREDIT` bytes to exercise flow control.
+
+## Deployment (reference)
+
+`culvert serve --listen 10.12.26.45:8787 --base-path /` on the box `chost`; nginx
+on a different host reverse-proxies `https://culvert.cwa.lv/` (wildcard `*.cwa.lv`
+cert, CNAME → `home.cwa.lv`) to it, with `proxy_buffering off` + HTTP/1.1 (see
+`deploy/nginx-culvert.conf`). The cell runs `culvert connect https://culvert.cwa.lv/`.

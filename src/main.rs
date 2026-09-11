@@ -7,6 +7,7 @@ mod cli;
 mod connect;
 mod forward;
 mod keys;
+mod mux;
 mod proto;
 mod secure;
 mod serve;
