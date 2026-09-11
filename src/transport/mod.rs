@@ -100,3 +100,4 @@ impl TransportSource for ChannelSource {
 pub mod http;
 pub mod mem;
 pub mod reliable;
+pub mod ws;
