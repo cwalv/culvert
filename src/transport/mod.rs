@@ -20,4 +20,5 @@ pub trait Transport: Send {
     async fn recv(&mut self) -> Result<Option<Vec<u8>>>;
 }
 
+pub mod http;
 pub mod mem;
