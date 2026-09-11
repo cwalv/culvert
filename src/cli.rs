@@ -1,0 +1,65 @@
+use std::path::PathBuf;
+
+use clap::{Args, Parser, Subcommand};
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "culvert",
+    version,
+    about = "Long-poll Unix-socket tunnel for locked-down egress cells"
+)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum Command {
+    /// Run the rendezvous server: listen for a client and expose local sockets.
+    Serve(ServeArgs),
+    /// Run the client: dial the server out through the egress proxy.
+    Connect(ConnectArgs),
+    /// Generate a Noise static keypair (writes <out>.key and <out>.pub).
+    Keygen(KeygenArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct ServeArgs {
+    /// Local address for the HTTP transport (nginx proxies to this).
+    #[arg(long, default_value = "127.0.0.1:8787")]
+    pub listen: String,
+    /// URL base path the client targets (must match the nginx location).
+    #[arg(long, default_value = "/culvert")]
+    pub base_path: String,
+    /// This server's Noise private key file.
+    #[arg(long)]
+    pub our_key: PathBuf,
+    /// The pinned client's Noise public key file.
+    #[arg(long)]
+    pub peer_pub: PathBuf,
+    /// Forward spec, e.g. "unix:/local.sock => peer:unix:/remote.sock" (repeatable).
+    #[arg(long = "forward")]
+    pub forwards: Vec<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct ConnectArgs {
+    /// Server URL, e.g. https://host/culvert (uses https_proxy from the env).
+    pub url: String,
+    /// This client's Noise private key file.
+    #[arg(long)]
+    pub our_key: PathBuf,
+    /// The pinned server's Noise public key file.
+    #[arg(long)]
+    pub peer_pub: PathBuf,
+    /// Forward spec, e.g. "unix:/local.sock => peer:unix:/remote.sock" (repeatable).
+    #[arg(long = "forward")]
+    pub forwards: Vec<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct KeygenArgs {
+    /// Output basename; writes <out>.key (private) and <out>.pub (public).
+    #[arg(short, long)]
+    pub out: String,
+}

@@ -1,0 +1,16 @@
+[package]
+name = "culvert"
+version = "0.1.0"
+edition = "2021"
+description = "Long-poll Unix-socket tunnel with in-channel Noise confidentiality"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
+clap = { version = "4", features = ["derive"] }
+snow = "0.9"
+anyhow = "1"
+async-trait = "0.1"
+base64 = "0.22"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

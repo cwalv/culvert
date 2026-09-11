@@ -1,0 +1,169 @@
+//! The secure channel: a Noise_XK session layered on top of a `Transport`.
+//!
+//! `Noise_XK_25519_ChaChaPoly_BLAKE2s` gives us:
+//!   - the initiator (client) knows and pins the responder's (server's) static
+//!     key up front (`K`),
+//!   - the initiator transmits its own static key mid-handshake (`X`), which the
+//!     responder checks against the pinned peer key,
+//!   - ephemeral ECDH on both sides for forward secrecy.
+//!
+//! Both proxies on the path (the cell's egress proxy, our nginx) see only the
+//! ciphertext this layer produces.
+
+use anyhow::{anyhow, bail, Context, Result};
+use snow::{Builder, TransportState};
+
+use crate::transport::Transport;
+
+pub const NOISE_PARAMS: &str = "Noise_XK_25519_ChaChaPoly_BLAKE2s";
+
+/// Max plaintext per Noise message is 65535 minus the 16-byte AEAD tag.
+const NOISE_MSG_MAX: usize = 65535;
+const TAG_LEN: usize = 16;
+
+pub struct SecureChannel {
+    transport: Box<dyn Transport>,
+    noise: TransportState,
+}
+
+impl SecureChannel {
+    /// Client side of the handshake. Pins `remote_public` (the server's static key).
+    pub async fn initiator(
+        mut transport: Box<dyn Transport>,
+        local_private: &[u8],
+        remote_public: &[u8],
+    ) -> Result<Self> {
+        let params = NOISE_PARAMS.parse().context("parse noise params")?;
+        let mut hs = Builder::new(params)
+            .local_private_key(local_private)
+            .remote_public_key(remote_public)
+            .build_initiator()
+            .context("build initiator")?;
+
+        let mut buf = vec![0u8; NOISE_MSG_MAX];
+        // -> e, es
+        let n = hs.write_message(&[], &mut buf)?;
+        transport.send(buf[..n].to_vec()).await?;
+        // <- e, ee
+        let msg = transport
+            .recv()
+            .await?
+            .ok_or_else(|| anyhow!("handshake closed before message 2"))?;
+        hs.read_message(&msg, &mut buf)?;
+        // -> s, se
+        let n = hs.write_message(&[], &mut buf)?;
+        transport.send(buf[..n].to_vec()).await?;
+
+        let noise = hs.into_transport_mode().context("enter transport mode")?;
+        Ok(Self { transport, noise })
+    }
+
+    /// Server side of the handshake. Verifies the connecting client's static key
+    /// equals the pinned `expected_peer_public`.
+    pub async fn responder(
+        mut transport: Box<dyn Transport>,
+        local_private: &[u8],
+        expected_peer_public: &[u8],
+    ) -> Result<Self> {
+        let params = NOISE_PARAMS.parse().context("parse noise params")?;
+        let mut hs = Builder::new(params)
+            .local_private_key(local_private)
+            .build_responder()
+            .context("build responder")?;
+
+        let mut buf = vec![0u8; NOISE_MSG_MAX];
+        // -> e, es
+        let msg = transport
+            .recv()
+            .await?
+            .ok_or_else(|| anyhow!("handshake closed before message 1"))?;
+        hs.read_message(&msg, &mut buf)?;
+        // <- e, ee
+        let n = hs.write_message(&[], &mut buf)?;
+        transport.send(buf[..n].to_vec()).await?;
+        // -> s, se
+        let msg = transport
+            .recv()
+            .await?
+            .ok_or_else(|| anyhow!("handshake closed before message 3"))?;
+        hs.read_message(&msg, &mut buf)?;
+
+        let remote = hs
+            .get_remote_static()
+            .ok_or_else(|| anyhow!("no client static key after handshake"))?;
+        if remote != expected_peer_public {
+            bail!("peer key mismatch: connecting client is not the pinned peer");
+        }
+
+        let noise = hs.into_transport_mode().context("enter transport mode")?;
+        Ok(Self { transport, noise })
+    }
+
+    pub async fn send(&mut self, plaintext: &[u8]) -> Result<()> {
+        if plaintext.len() > NOISE_MSG_MAX - TAG_LEN {
+            bail!(
+                "message too large for one noise frame: {} bytes (max {})",
+                plaintext.len(),
+                NOISE_MSG_MAX - TAG_LEN
+            );
+        }
+        let mut buf = vec![0u8; plaintext.len() + TAG_LEN];
+        let n = self.noise.write_message(plaintext, &mut buf)?;
+        self.transport.send(buf[..n].to_vec()).await
+    }
+
+    pub async fn recv(&mut self) -> Result<Option<Vec<u8>>> {
+        let Some(ciphertext) = self.transport.recv().await? else {
+            return Ok(None);
+        };
+        let mut buf = vec![0u8; ciphertext.len()];
+        let n = self.noise.read_message(&ciphertext, &mut buf)?;
+        buf.truncate(n);
+        Ok(Some(buf))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transport::mem;
+
+    #[tokio::test]
+    async fn noise_xk_roundtrip_and_pinning() {
+        let server = crate::keys::generate().unwrap();
+        let client = crate::keys::generate().unwrap();
+        let (a, b) = mem::duplex();
+
+        let client_fut =
+            SecureChannel::initiator(Box::new(a), &client.private, &server.public);
+        let server_fut =
+            SecureChannel::responder(Box::new(b), &server.private, &client.public);
+        let (c, s) = tokio::join!(client_fut, server_fut);
+        let mut client_chan = c.expect("client handshake");
+        let mut server_chan = s.expect("server handshake");
+
+        client_chan.send(b"hello over noise").await.unwrap();
+        assert_eq!(
+            server_chan.recv().await.unwrap().unwrap(),
+            b"hello over noise"
+        );
+        server_chan.send(b"reply").await.unwrap();
+        assert_eq!(client_chan.recv().await.unwrap().unwrap(), b"reply");
+    }
+
+    #[tokio::test]
+    async fn server_rejects_unpinned_client() {
+        let server = crate::keys::generate().unwrap();
+        let client = crate::keys::generate().unwrap();
+        let attacker = crate::keys::generate().unwrap();
+        let (a, b) = mem::duplex();
+
+        // client uses its real key, but the server pins a different one.
+        let client_fut =
+            SecureChannel::initiator(Box::new(a), &client.private, &server.public);
+        let server_fut =
+            SecureChannel::responder(Box::new(b), &server.private, &attacker.public);
+        let (_c, s) = tokio::join!(client_fut, server_fut);
+        assert!(s.is_err(), "server must reject a client whose key is not pinned");
+    }
+}
