@@ -351,7 +351,27 @@ async fn reader_loop(
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    use anyhow::anyhow;
+    use async_trait::async_trait;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::sync::mpsc as tokio_mpsc;
+
+    use crate::transport::{ChannelSource, Transport, TransportSink, TransportSource};
+
+    /// Drive one side of a full-duplex stream: write `to_send` and concurrently
+    /// read `expect_len` bytes back, returning what was read.
+    async fn duplex(stream: Stream, to_send: Vec<u8>, expect_len: usize) -> Vec<u8> {
+        let (mut rd, mut wr) = tokio::io::split(stream);
+        let writer = tokio::spawn(async move {
+            wr.write_all(&to_send).await.unwrap();
+            wr.shutdown().await.unwrap();
+        });
+        let mut got = vec![0u8; expect_len];
+        rd.read_exact(&mut got).await.unwrap();
+        writer.await.unwrap();
+        got
+    }
 
     async fn mux_pair() -> (Mux, Mux) {
         let server = crate::keys::generate().unwrap();
@@ -476,22 +496,6 @@ mod tests {
             .map(|i| ((i * 7) % 251) as u8)
             .collect();
 
-        async fn duplex(
-            stream: Stream,
-            to_send: Vec<u8>,
-            expect_len: usize,
-        ) -> Vec<u8> {
-            let (mut rd, mut wr) = tokio::io::split(stream);
-            let writer = tokio::spawn(async move {
-                wr.write_all(&to_send).await.unwrap();
-                wr.shutdown().await.unwrap();
-            });
-            let mut got = vec![0u8; expect_len];
-            rd.read_exact(&mut got).await.unwrap();
-            writer.await.unwrap();
-            got
-        }
-
         let s2c_len = s2c.len();
         let c2s_len = c2s.len();
         let c2s_expected = c2s.clone();
@@ -507,6 +511,123 @@ mod tests {
         let got_on_server = tokio::time::timeout(Duration::from_secs(10), server)
             .await
             .expect("server side deadlocked")
+            .unwrap();
+
+        assert_eq!(got_on_client, s2c_expected, "server->client stream intact");
+        assert_eq!(got_on_server, c2s_expected, "client->server stream intact");
+    }
+
+    /// A transport that sleeps before each `send`, over a small channel — so an
+    /// outbound send genuinely cannot complete before the peer's next inbound
+    /// message (a `Credit` frame) would need to be processed. On localhost the
+    /// old single-`select!` mux looked fine because sends completed instantly;
+    /// on the real high-latency path (cell egress-proxy ↔ nginx ↔ chost) a
+    /// full-duplex transfer crossing the credit window deadlocked, because the
+    /// task blocked in `secure.send().await` could not process the credit that
+    /// would replenish its own window. This models that latency deterministically.
+    struct LatencyTransport {
+        tx: tokio_mpsc::Sender<Vec<u8>>,
+        rx: tokio_mpsc::Receiver<Vec<u8>>,
+        delay: Duration,
+    }
+
+    struct LatencySink {
+        tx: tokio_mpsc::Sender<Vec<u8>>,
+        delay: Duration,
+    }
+
+    fn duplex_with_latency(cap: usize, delay: Duration) -> (LatencyTransport, LatencyTransport) {
+        let (tx_a, rx_b) = tokio_mpsc::channel(cap);
+        let (tx_b, rx_a) = tokio_mpsc::channel(cap);
+        (
+            LatencyTransport { tx: tx_a, rx: rx_a, delay },
+            LatencyTransport { tx: tx_b, rx: rx_b, delay },
+        )
+    }
+
+    #[async_trait]
+    impl Transport for LatencyTransport {
+        async fn send(&mut self, msg: Vec<u8>) -> anyhow::Result<()> {
+            tokio::time::sleep(self.delay).await;
+            self.tx.send(msg).await.map_err(|_| anyhow!("peer dropped"))
+        }
+        async fn recv(&mut self) -> anyhow::Result<Option<Vec<u8>>> {
+            Ok(self.rx.recv().await)
+        }
+        fn split(self: Box<Self>) -> (Box<dyn TransportSink>, Box<dyn TransportSource>) {
+            let LatencyTransport { tx, rx, delay } = *self;
+            (
+                Box::new(LatencySink { tx, delay }),
+                Box::new(ChannelSource::new(rx, None)),
+            )
+        }
+    }
+
+    #[async_trait]
+    impl TransportSink for LatencySink {
+        async fn send(&mut self, msg: Vec<u8>) -> anyhow::Result<()> {
+            tokio::time::sleep(self.delay).await;
+            self.tx.send(msg).await.map_err(|_| anyhow!("peer dropped"))
+        }
+    }
+
+    async fn mux_pair_latency(cap: usize, delay: Duration) -> (Mux, Mux) {
+        let server = crate::keys::generate().unwrap();
+        let client = crate::keys::generate().unwrap();
+        let (a, b) = duplex_with_latency(cap, delay);
+
+        let client_fut = SecureChannel::initiator(Box::new(a), &client.private, &server.public);
+        let server_fut = SecureChannel::responder(Box::new(b), &server.private, &client.public);
+        let (c, s) = tokio::join!(client_fut, server_fut);
+        (
+            Mux::start(c.expect("client handshake"), true),
+            Mux::start(s.expect("server handshake"), false),
+        )
+    }
+
+    /// Regression for the real-path head-of-line deadlock: a full-duplex echo
+    /// pushing more than `INITIAL_CREDIT` each way over a *latency-injected*
+    /// transport must still complete. Under the old coupled send+recv loop this
+    /// wedged just past the credit window (reproduced live at ~286 KB on a
+    /// 300 KB transfer); the decoupled writer/reader keeps processing inbound
+    /// credit while a send is in flight, so it makes progress. Verified to
+    /// deadlock (20s timeout) on the old single-`select!` loop.
+    #[tokio::test]
+    async fn duplex_over_credit_window_survives_transport_latency() {
+        // Small channel + per-send delay: a send cannot drain before the peer's
+        // credit must be handled — exactly the condition that wedged the wire.
+        let (client_mux, server_mux) = mux_pair_latency(4, Duration::from_millis(2)).await;
+
+        let client_stream = client_mux.open("duplex").await;
+        let (_dial, server_stream) =
+            tokio::time::timeout(Duration::from_secs(10), server_mux.accept())
+                .await
+                .unwrap()
+                .unwrap();
+
+        // Both payloads cross INITIAL_CREDIT, so both directions must have their
+        // window replenished mid-transfer (the step that deadlocked).
+        let c2s: Vec<u8> = (0..(INITIAL_CREDIT as usize + 40_000))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let s2c: Vec<u8> = (0..(INITIAL_CREDIT as usize + 50_000))
+            .map(|i| ((i * 3) % 251) as u8)
+            .collect();
+        let c2s_expected = c2s.clone();
+        let s2c_expected = s2c.clone();
+        let c2s_len = c2s.len();
+        let s2c_len = s2c.len();
+
+        let client = tokio::spawn(duplex(client_stream, c2s, s2c_len));
+        let server = tokio::spawn(duplex(server_stream, s2c, c2s_len));
+
+        let got_on_client = tokio::time::timeout(Duration::from_secs(20), client)
+            .await
+            .expect("client side deadlocked past the credit window")
+            .unwrap();
+        let got_on_server = tokio::time::timeout(Duration::from_secs(20), server)
+            .await
+            .expect("server side deadlocked past the credit window")
             .unwrap();
 
         assert_eq!(got_on_client, s2c_expected, "server->client stream intact");
