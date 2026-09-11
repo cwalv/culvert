@@ -82,6 +82,22 @@ Kill any manually-started `serve`/`connect` when done — never leave one runnin
    SSE down as base64 `data:` events with 8s keepalive, raw POST up, keyed by
    `?sid=`). The client honors `https_proxy` and loads the cell CA bundle
    (`SSL_CERT_FILE`/`CURL_CA_BUNDLE`/`REQUESTS_CA_BUNDLE`).
+
+   A **reliable-delivery layer** (`src/transport/reliable.rs`) sits *below* Noise
+   and *above* the raw HTTP link: it makes delivery lossless, in-order, gap-free,
+   and deduplicated across reconnects, so `SecureChannel`/`Mux` never observe a
+   drop. Every message carries a monotonic per-direction `seq`; each side keeps
+   an unacked resend buffer (capped at `MAX_UNACKED_BYTES` = 64 MiB — overflow
+   means the peer stopped acking, so the session **hard-closes**). The receiver
+   acks the highest contiguous `seq` delivered upward (piggybacked on `Data`,
+   else flushed as a standalone `Ack` on a 5 ms timer); the sender prunes on ack
+   and **replays** unacked messages on reconnect; the receiver dedups by `seq`.
+   The client (`HttpDialer`) re-`GET`s `/poll?sid&ack=<last_delivered>` with
+   capped-exponential backoff (100 ms → 5 s) keeping the same `sid`; the server
+   (`SessionRegistry`) keeps each session — its `SecureChannel` + `Mux` +
+   forwarder + resend buffer — alive across `/poll` requests, re-attaching the
+   SSE sink by `sid` and expiring an idle session only after a grace period
+   (`DEFAULT_SESSION_GRACE` = 30 s) with no reconnect.
 2. **Secure channel** (`src/secure.rs`) — `Noise_XK_25519_ChaChaPoly_BLAKE2s`.
    `SecureChannel::initiator(transport, local_priv, remote_pub)` /
    `::responder(transport, local_priv, expected_peer_pub)`, then `send`/`recv`.
@@ -117,9 +133,6 @@ trips byte-intact.
   `serve`/`connect`; Unix-socket integration test through the whole stack.
 
 Known gaps before production-hardening (none block a first real run):
-- **No reconnect/resume** — if the SSE stream drops mid-session the mux tears
-  down and all active forwards die. The 8s keepalive prevents the silence-kill,
-  but a genuine network blip is unrecovered. Biggest real-world gap.
 - **Head-of-line blocking** — one task owns the secure channel and sends
   serially, so a slow upstream POST briefly stalls all streams' frames (incl.
   credit). Fine for control-plane/interactive; would throttle bulk transfer.

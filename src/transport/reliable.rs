@@ -1,0 +1,760 @@
+//! Reliable delivery layer: turns an *unreliable, reconnectable* link into a
+//! lossless, in-order, gap-free, deduplicated message pipe so the layers above
+//! it (`SecureChannel`, `Mux`) never observe a transport drop.
+//!
+//! Why this lives below Noise: `Noise` transport state is stateful (per-direction
+//! nonce counters), so a Noise message that is lost, reordered, or duplicated is
+//! unrecoverable. This layer guarantees none of that ever reaches Noise, so the
+//! secure channel and mux can be entirely oblivious to reconnects.
+//!
+//! ## Protocol
+//!
+//! Every message gets a monotonic per-direction sequence number (`seq`, starting
+//! at 1). Each side keeps an **unacked resend buffer** of messages it has sent
+//! but the peer has not yet acknowledged. The receiver acknowledges the highest
+//! *contiguous* seq it has delivered upward; the sender prunes its buffer on ack
+//! and **replays** every still-unacked message when a new connection is
+//! established. The receiver **deduplicates** by seq (anything `< rx_expected` is
+//! a replay and dropped) and refuses to deliver a gap (anything `> rx_expected`
+//! is dropped and waits for the in-order replay), so upward delivery is always
+//! exactly-once and in order.
+//!
+//! Acks piggyback on every outbound `Data` and are otherwise flushed as a
+//! standalone `Ack` on a short timer ([`ACK_FLUSH`]) so a pure receiver still
+//! releases the sender's buffer promptly without an ack storm.
+//!
+//! ## Bounds
+//!
+//! The unacked buffer is capped at [`MAX_UNACKED_BYTES`]. Because the mux above
+//! applies its own credit backpressure, the buffer only approaches this cap when
+//! the peer has genuinely stopped acking (a dead link that has not yet expired);
+//! at that point we **hard-close the session** rather than grow without bound.
+
+use std::collections::{HashMap, VecDeque};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+
+use anyhow::{anyhow, Result};
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
+
+use super::Transport;
+
+/// Cap on each side's unacked resend buffer. Sized well above the maximum
+/// in-flight the mux can produce under its own credit windows; reaching it means
+/// the peer has stopped acking (a dead link), so we hard-close rather than grow.
+pub const MAX_UNACKED_BYTES: usize = 64 * 1024 * 1024;
+
+/// How long a standalone ack may be deferred so bursts coalesce into one ack.
+const ACK_FLUSH: Duration = Duration::from_millis(5);
+
+/// Capacity of the in-process channels bridging the pump and the layers above.
+const CHAN_CAP: usize = 64;
+
+/// Client reconnect backoff: capped exponential.
+const BACKOFF_INITIAL: Duration = Duration::from_millis(100);
+const BACKOFF_MAX: Duration = Duration::from_secs(5);
+
+/// Default server-side grace period: how long a session (its `SecureChannel` +
+/// `Mux` + resend buffer) outlives its last live `/poll` before being torn down.
+pub const DEFAULT_SESSION_GRACE: Duration = Duration::from_secs(30);
+
+// ---------------------------------------------------------------------------
+// Wire segment
+// ---------------------------------------------------------------------------
+
+/// One reliability-layer unit on the wire (below Noise, above the raw link).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Segment {
+    /// A sequenced payload plus a piggybacked ack of the sender's receive side.
+    Data { seq: u64, ack: u64, payload: Vec<u8> },
+    /// A standalone acknowledgement carrying no payload.
+    Ack { ack: u64 },
+}
+
+impl Segment {
+    pub fn encode(&self) -> Vec<u8> {
+        postcard::to_stdvec(self).expect("Segment serialization is infallible")
+    }
+    pub fn decode(bytes: &[u8]) -> Result<Segment> {
+        postcard::from_bytes(bytes).map_err(|e| anyhow!("decode segment: {e}"))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Endpoint: the pure seq/ack/resend/dedup state machine (no I/O)
+// ---------------------------------------------------------------------------
+
+/// Returned when the unacked buffer would exceed [`MAX_UNACKED_BYTES`].
+#[derive(Debug)]
+pub struct Overflow;
+
+/// Per-connection-independent reliability state for one direction pair.
+pub struct Endpoint {
+    /// Last seq we assigned to an outbound message (0 = none yet).
+    tx_seq: u64,
+    /// Sent-but-unacked messages, ascending by seq.
+    unacked: VecDeque<(u64, Vec<u8>)>,
+    unacked_bytes: usize,
+    /// Next inbound seq we will deliver upward (starts at 1).
+    rx_expected: u64,
+    /// We have received data whose ack we have not yet put on the wire.
+    ack_owed: bool,
+}
+
+impl Default for Endpoint {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Endpoint {
+    pub fn new() -> Self {
+        Endpoint {
+            tx_seq: 0,
+            unacked: VecDeque::new(),
+            unacked_bytes: 0,
+            rx_expected: 1,
+            ack_owed: false,
+        }
+    }
+
+    /// Highest contiguous seq we have delivered upward (0 = none).
+    pub fn highest_delivered(&self) -> u64 {
+        self.rx_expected - 1
+    }
+
+    /// Assign the next seq, buffer the payload for possible replay, and return
+    /// the `Data` segment to put on the wire. Piggybacks our current ack.
+    pub fn queue_outbound(&mut self, payload: Vec<u8>) -> Result<Segment, Overflow> {
+        if self.unacked_bytes.saturating_add(payload.len()) > MAX_UNACKED_BYTES {
+            return Err(Overflow);
+        }
+        self.tx_seq += 1;
+        let seq = self.tx_seq;
+        self.unacked_bytes += payload.len();
+        self.unacked.push_back((seq, payload.clone()));
+        self.ack_owed = false; // this Data carries our ack
+        Ok(Segment::Data {
+            seq,
+            ack: self.highest_delivered(),
+            payload,
+        })
+    }
+
+    /// Prune unacked messages the peer has confirmed (`seq <= ack`).
+    pub fn on_ack(&mut self, ack: u64) {
+        while let Some((seq, payload)) = self.unacked.front() {
+            if *seq <= ack {
+                self.unacked_bytes -= payload.len();
+                self.unacked.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Process an inbound `Data`. Returns the payload to deliver upward, or
+    /// `None` if it was a duplicate replay or an out-of-order gap.
+    pub fn on_data(&mut self, seq: u64, ack: u64, payload: Vec<u8>) -> Option<Vec<u8>> {
+        self.on_ack(ack);
+        if seq == self.rx_expected {
+            self.rx_expected += 1;
+            self.ack_owed = true;
+            Some(payload)
+        } else {
+            // Duplicate (< expected) or gap (> expected): drop. Re-owe an ack so
+            // the peer re-learns our contiguous point and stops replaying.
+            self.ack_owed = true;
+            None
+        }
+    }
+
+    /// All still-unacked messages as `Data` segments, for replay on (re)connect.
+    /// Also (re)asserts our current ack, so this doubles as a resync.
+    pub fn replay(&mut self) -> Vec<Segment> {
+        let ack = self.highest_delivered();
+        self.ack_owed = false;
+        self.unacked
+            .iter()
+            .map(|(seq, payload)| Segment::Data {
+                seq: *seq,
+                ack,
+                payload: payload.clone(),
+            })
+            .collect()
+    }
+
+    /// Take a standalone ack if one is owed.
+    pub fn take_ack(&mut self) -> Option<Segment> {
+        if self.ack_owed {
+            self.ack_owed = false;
+            Some(Segment::Ack {
+                ack: self.highest_delivered(),
+            })
+        } else {
+            None
+        }
+    }
+
+    pub fn ack_owed(&self) -> bool {
+        self.ack_owed
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Link abstraction (one physical connection's two halves)
+// ---------------------------------------------------------------------------
+
+/// The outbound half of one physical connection (client: POST `/push`).
+#[async_trait]
+pub trait LinkSink: Send {
+    /// Send one encoded [`Segment`]. `Err` means this connection is dead.
+    async fn send(&mut self, segment: Vec<u8>) -> Result<()>;
+}
+
+/// The inbound half of one physical connection (client: the SSE `/poll` stream).
+#[async_trait]
+pub trait LinkSource: Send {
+    /// Next encoded [`Segment`], or `None` when this connection is dead.
+    async fn recv(&mut self) -> Option<Vec<u8>>;
+}
+
+/// Opens fresh connections for the client pump, telling the peer our highest
+/// contiguously-delivered seq so it can prune and replay.
+#[async_trait]
+pub trait Dialer: Send + Sync + 'static {
+    async fn dial(&self, ack: u64) -> Result<(Box<dyn LinkSink>, Box<dyn LinkSource>)>;
+}
+
+// ---------------------------------------------------------------------------
+// Client transport
+// ---------------------------------------------------------------------------
+
+/// Reliable client transport: a handle over a background pump that owns the
+/// reconnect loop and the resend buffer. Implements [`Transport`], so the layers
+/// above it are unchanged.
+pub struct ClientTransport {
+    outbound_tx: mpsc::Sender<Vec<u8>>,
+    deliver_rx: mpsc::Receiver<Vec<u8>>,
+    pump: JoinHandle<()>,
+}
+
+impl Drop for ClientTransport {
+    fn drop(&mut self) {
+        self.pump.abort();
+    }
+}
+
+#[async_trait]
+impl Transport for ClientTransport {
+    async fn send(&mut self, msg: Vec<u8>) -> Result<()> {
+        // A full channel is backpressure: the pump drains it onto the wire.
+        self.outbound_tx
+            .send(msg)
+            .await
+            .map_err(|_| anyhow!("reliable client pump stopped"))
+    }
+
+    async fn recv(&mut self) -> Result<Option<Vec<u8>>> {
+        Ok(self.deliver_rx.recv().await)
+    }
+}
+
+impl ClientTransport {
+    /// Spawn the client pump over `dialer`, using `first` as the already-open
+    /// initial connection.
+    pub fn spawn(
+        dialer: Arc<dyn Dialer>,
+        first: (Box<dyn LinkSink>, Box<dyn LinkSource>),
+    ) -> ClientTransport {
+        let (outbound_tx, outbound_rx) = mpsc::channel::<Vec<u8>>(CHAN_CAP);
+        let (deliver_tx, deliver_rx) = mpsc::channel::<Vec<u8>>(CHAN_CAP);
+        let pump = tokio::spawn(client_pump(dialer, first, outbound_rx, deliver_tx));
+        ClientTransport {
+            outbound_tx,
+            deliver_rx,
+            pump,
+        }
+    }
+}
+
+async fn client_pump(
+    dialer: Arc<dyn Dialer>,
+    first: (Box<dyn LinkSink>, Box<dyn LinkSource>),
+    mut outbound_rx: mpsc::Receiver<Vec<u8>>,
+    deliver_tx: mpsc::Sender<Vec<u8>>,
+) {
+    let mut endpoint = Endpoint::new();
+    let mut conn = Some(first);
+
+    loop {
+        // Establish (or re-establish) a connection.
+        let (mut sink, mut source) = match conn.take() {
+            Some(c) => c,
+            None => {
+                let mut backoff = BACKOFF_INITIAL;
+                loop {
+                    match dialer.dial(endpoint.highest_delivered()).await {
+                        Ok(c) => break c,
+                        Err(_) => {
+                            tokio::time::sleep(backoff).await;
+                            backoff = (backoff * 2).min(BACKOFF_MAX);
+                        }
+                    }
+                }
+            }
+        };
+
+        // On (re)connect, replay everything still unacked, in order.
+        let mut reconnect = false;
+        for seg in endpoint.replay() {
+            if sink.send(seg.encode()).await.is_err() {
+                reconnect = true;
+                break;
+            }
+        }
+
+        while !reconnect {
+            let ack_deadline: Option<Instant> = if endpoint.ack_owed() {
+                Some(Instant::now() + ACK_FLUSH)
+            } else {
+                None
+            };
+            let ack_sleep = async {
+                match ack_deadline {
+                    Some(d) => tokio::time::sleep_until(d).await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
+
+            tokio::select! {
+                biased;
+                _ = ack_sleep => {
+                    if let Some(seg) = endpoint.take_ack() {
+                        if sink.send(seg.encode()).await.is_err() { reconnect = true; }
+                    }
+                }
+                outbound = outbound_rx.recv() => {
+                    match outbound {
+                        None => return, // transport handle dropped: shut down cleanly
+                        Some(payload) => match endpoint.queue_outbound(payload) {
+                            Ok(seg) => {
+                                if sink.send(seg.encode()).await.is_err() { reconnect = true; }
+                            }
+                            Err(Overflow) => return, // hard-close: peer not acking
+                        },
+                    }
+                }
+                incoming = source.recv() => {
+                    match incoming {
+                        None => reconnect = true,
+                        Some(bytes) => {
+                            if !handle_incoming(&mut endpoint, &bytes, &deliver_tx).await {
+                                return; // upper layer gone
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Server session
+// ---------------------------------------------------------------------------
+
+/// The handler-facing transport for one server session. Persists across `/poll`
+/// reconnects; implements [`Transport`], so the handler (Noise + mux) is unchanged.
+pub struct ServerTransport {
+    outbound_tx: mpsc::Sender<Vec<u8>>,
+    deliver_rx: mpsc::Receiver<Vec<u8>>,
+}
+
+#[async_trait]
+impl Transport for ServerTransport {
+    async fn send(&mut self, msg: Vec<u8>) -> Result<()> {
+        self.outbound_tx
+            .send(msg)
+            .await
+            .map_err(|_| anyhow!("server session pump stopped"))
+    }
+
+    async fn recv(&mut self) -> Result<Option<Vec<u8>>> {
+        Ok(self.deliver_rx.recv().await)
+    }
+}
+
+/// A `/poll` connection event handed to a session's pump.
+enum PollEvent {
+    /// A new `/poll` arrived: stream down `sink`, and the client has delivered
+    /// up to `ack` (prune + replay).
+    Attach {
+        sink: mpsc::Sender<Vec<u8>>,
+        ack: u64,
+        generation: u64,
+    },
+    /// The `/poll` SSE stream for `generation` was dropped (client disconnected).
+    Detach { generation: u64 },
+}
+
+struct SessionHandle {
+    poll_tx: mpsc::Sender<PollEvent>,
+    segin_tx: mpsc::Sender<Vec<u8>>,
+    next_generation: AtomicU64,
+    pump: JoinHandle<()>,
+    handler: JoinHandle<()>,
+}
+
+type Handler = dyn Fn(ServerTransport) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync;
+
+/// Registry of live server sessions, keyed by `sid`. A session outlives any one
+/// `/poll` request and is re-attachable by `sid`.
+pub struct SessionRegistry {
+    grace: Duration,
+    handler: Arc<Handler>,
+    sessions: Arc<StdMutex<HashMap<String, SessionHandle>>>,
+}
+
+/// What a `/poll` handler needs to build its SSE response.
+pub struct Attachment {
+    /// Encoded segments to stream down as SSE `data:` events.
+    pub sink_rx: mpsc::Receiver<Vec<u8>>,
+    /// Sends a `Detach` for `generation` when dropped (SSE stream torn down).
+    pub guard: DetachGuard,
+}
+
+/// Fires a `Detach` for its generation when the SSE stream is dropped.
+pub struct DetachGuard {
+    poll_tx: mpsc::Sender<PollEvent>,
+    generation: u64,
+}
+
+impl Drop for DetachGuard {
+    fn drop(&mut self) {
+        let _ = self.poll_tx.try_send(PollEvent::Detach {
+            generation: self.generation,
+        });
+    }
+}
+
+impl SessionRegistry {
+    pub fn new<F, Fut>(grace: Duration, handler: F) -> Arc<SessionRegistry>
+    where
+        F: Fn(ServerTransport) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        Arc::new(SessionRegistry {
+            grace,
+            handler: Arc::new(move |t| {
+                Box::pin(handler(t)) as Pin<Box<dyn Future<Output = ()> + Send>>
+            }),
+            sessions: Arc::new(StdMutex::new(HashMap::new())),
+        })
+    }
+
+    /// Handle a `GET /poll?sid&ack`: create the session if new, then attach a
+    /// fresh SSE sink and hand back the receiver to stream.
+    pub fn attach(self: &Arc<Self>, sid: &str, ack: u64) -> Attachment {
+        let mut sessions = self.sessions.lock().unwrap();
+        // Drop a session whose pump has already exited (expired/hard-closed).
+        if let Some(h) = sessions.get(sid) {
+            if h.pump.is_finished() {
+                sessions.remove(sid);
+            }
+        }
+        if !sessions.contains_key(sid) {
+            let handle = self.spawn_session(sid.to_string());
+            sessions.insert(sid.to_string(), handle);
+        }
+        let handle = sessions.get(sid).unwrap();
+        let generation = handle.next_generation.fetch_add(1, Ordering::Relaxed);
+        let (sink_tx, sink_rx) = mpsc::channel::<Vec<u8>>(CHAN_CAP);
+        let _ = handle.poll_tx.try_send(PollEvent::Attach {
+            sink: sink_tx,
+            ack,
+            generation,
+        });
+        let guard = DetachGuard {
+            poll_tx: handle.poll_tx.clone(),
+            generation,
+        };
+        Attachment { sink_rx, guard }
+    }
+
+    /// Handle a `POST /push?sid`: feed the body (an encoded segment) to the
+    /// session's pump. Returns whether the session exists / is alive.
+    pub fn push(&self, sid: &str, body: Vec<u8>) -> PushResult {
+        let tx = {
+            let sessions = self.sessions.lock().unwrap();
+            sessions.get(sid).map(|h| h.segin_tx.clone())
+        };
+        match tx {
+            Some(tx) => match tx.try_send(body) {
+                Ok(()) => PushResult::Ok,
+                Err(mpsc::error::TrySendError::Full(body)) => {
+                    // Rare: apply backpressure by awaiting is not possible here
+                    // (sync lock released); treat as retryable.
+                    let _ = body;
+                    PushResult::Full
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => PushResult::Gone,
+            },
+            None => PushResult::NotFound,
+        }
+    }
+
+    fn spawn_session(self: &Arc<Self>, sid: String) -> SessionHandle {
+        let (poll_tx, poll_rx) = mpsc::channel::<PollEvent>(CHAN_CAP);
+        let (segin_tx, segin_rx) = mpsc::channel::<Vec<u8>>(CHAN_CAP);
+        let (outbound_tx, outbound_rx) = mpsc::channel::<Vec<u8>>(CHAN_CAP);
+        let (deliver_tx, deliver_rx) = mpsc::channel::<Vec<u8>>(CHAN_CAP);
+
+        let transport = ServerTransport {
+            outbound_tx,
+            deliver_rx,
+        };
+        let handler = (self.handler)(transport);
+        let handler = tokio::spawn(handler);
+
+        let sessions = self.sessions.clone();
+        let grace = self.grace;
+        let pump = tokio::spawn(server_pump(
+            grace,
+            poll_rx,
+            segin_rx,
+            outbound_rx,
+            deliver_tx,
+            sessions,
+            sid,
+        ));
+
+        SessionHandle {
+            poll_tx,
+            segin_tx,
+            next_generation: AtomicU64::new(0),
+            pump,
+            handler,
+        }
+    }
+}
+
+pub enum PushResult {
+    Ok,
+    Full,
+    NotFound,
+    Gone,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn server_pump(
+    grace: Duration,
+    mut poll_rx: mpsc::Receiver<PollEvent>,
+    mut segin_rx: mpsc::Receiver<Vec<u8>>,
+    mut outbound_rx: mpsc::Receiver<Vec<u8>>,
+    deliver_tx: mpsc::Sender<Vec<u8>>,
+    sessions: Arc<StdMutex<HashMap<String, SessionHandle>>>,
+    sid: String,
+) {
+    let mut endpoint = Endpoint::new();
+    let mut sink: Option<mpsc::Sender<Vec<u8>>> = None;
+    let mut current_generation: u64 = 0;
+    // When disconnected, the session lives until this deadline.
+    let mut expiry: Option<Instant> = Some(Instant::now() + grace);
+
+    'session: loop {
+        let ack_deadline: Option<Instant> = if endpoint.ack_owed() && sink.is_some() {
+            Some(Instant::now() + ACK_FLUSH)
+        } else {
+            None
+        };
+        let ack_sleep = async {
+            match ack_deadline {
+                Some(d) => tokio::time::sleep_until(d).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        let expiry_sleep = async {
+            match expiry {
+                Some(d) => tokio::time::sleep_until(d).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+
+        tokio::select! {
+            biased;
+            _ = expiry_sleep => {
+                break 'session; // idle past the grace period with no reconnect
+            }
+            _ = ack_sleep => {
+                if let (Some(seg), Some(s)) = (endpoint.take_ack(), sink.as_ref()) {
+                    if s.send(seg.encode()).await.is_err() { sink = None; }
+                }
+                if sink.is_none() && expiry.is_none() { expiry = Some(Instant::now() + grace); }
+            }
+            event = poll_rx.recv() => {
+                match event {
+                    None => break 'session, // registry dropped
+                    Some(PollEvent::Attach { sink: new_sink, ack, generation }) => {
+                        current_generation = generation;
+                        endpoint.on_ack(ack);
+                        expiry = None;
+                        // Replay unacked + resync ack down the fresh stream.
+                        let mut ok = true;
+                        for seg in endpoint.replay() {
+                            if new_sink.send(seg.encode()).await.is_err() { ok = false; break; }
+                        }
+                        if ok {
+                            let ack_seg = Segment::Ack { ack: endpoint.highest_delivered() };
+                            if new_sink.send(ack_seg.encode()).await.is_ok() {
+                                sink = Some(new_sink);
+                            } else {
+                                expiry = Some(Instant::now() + grace);
+                            }
+                        } else {
+                            expiry = Some(Instant::now() + grace);
+                        }
+                    }
+                    Some(PollEvent::Detach { generation }) => {
+                        if generation == current_generation {
+                            sink = None;
+                            expiry = Some(Instant::now() + grace);
+                        }
+                    }
+                }
+            }
+            outbound = outbound_rx.recv() => {
+                match outbound {
+                    None => break 'session, // handler finished
+                    Some(payload) => match endpoint.queue_outbound(payload) {
+                        Ok(seg) => {
+                            if let Some(s) = sink.as_ref() {
+                                if s.send(seg.encode()).await.is_err() {
+                                    sink = None;
+                                    expiry = Some(Instant::now() + grace);
+                                }
+                            }
+                        }
+                        Err(Overflow) => break 'session, // hard-close: peer not acking
+                    },
+                }
+            }
+            incoming = segin_rx.recv() => {
+                match incoming {
+                    None => break 'session,
+                    Some(bytes) => {
+                        if !handle_incoming(&mut endpoint, &bytes, &deliver_tx).await {
+                            break 'session; // handler gone
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Teardown: dropping deliver_tx signals EOF to the handler (Noise recv ->
+    // None -> mux tears down); remove ourselves from the registry.
+    drop(deliver_tx);
+    sessions.lock().unwrap().remove(&sid);
+}
+
+// ---------------------------------------------------------------------------
+// Shared inbound handling
+// ---------------------------------------------------------------------------
+
+/// Decode and process one inbound encoded segment. Delivers in-order payloads
+/// upward. Returns `false` if the upper layer has gone away (deliver failed).
+async fn handle_incoming(
+    endpoint: &mut Endpoint,
+    bytes: &[u8],
+    deliver_tx: &mpsc::Sender<Vec<u8>>,
+) -> bool {
+    let Ok(segment) = Segment::decode(bytes) else {
+        return true; // drop malformed rather than tear down
+    };
+    match segment {
+        Segment::Ack { ack } => endpoint.on_ack(ack),
+        Segment::Data { seq, ack, payload } => {
+            if let Some(payload) = endpoint.on_data(seq, ack, payload) {
+                if deliver_tx.send(payload).await.is_err() {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dedup_drops_replayed_seqs() {
+        let mut ep = Endpoint::new();
+        assert_eq!(ep.on_data(1, 0, b"a".to_vec()), Some(b"a".to_vec()));
+        assert_eq!(ep.on_data(2, 0, b"b".to_vec()), Some(b"b".to_vec()));
+        // Replay of 1 and 2 must not be delivered again.
+        assert_eq!(ep.on_data(1, 0, b"a".to_vec()), None);
+        assert_eq!(ep.on_data(2, 0, b"b".to_vec()), None);
+        // Next in-order still delivers.
+        assert_eq!(ep.on_data(3, 0, b"c".to_vec()), Some(b"c".to_vec()));
+        assert_eq!(ep.highest_delivered(), 3);
+    }
+
+    #[test]
+    fn gap_is_dropped_until_replayed_in_order() {
+        let mut ep = Endpoint::new();
+        assert_eq!(ep.on_data(1, 0, b"a".to_vec()), Some(b"a".to_vec()));
+        // A future seq (gap) is not delivered out of order.
+        assert_eq!(ep.on_data(3, 0, b"c".to_vec()), None);
+        // The in-order replay fills the gap, then 3 delivers.
+        assert_eq!(ep.on_data(2, 0, b"b".to_vec()), Some(b"b".to_vec()));
+        assert_eq!(ep.on_data(3, 0, b"c".to_vec()), Some(b"c".to_vec()));
+    }
+
+    #[test]
+    fn ack_prunes_unacked_and_replay_carries_the_rest() {
+        let mut ep = Endpoint::new();
+        let _ = ep.queue_outbound(b"one".to_vec()).unwrap(); // seq 1
+        let _ = ep.queue_outbound(b"two".to_vec()).unwrap(); // seq 2
+        let _ = ep.queue_outbound(b"three".to_vec()).unwrap(); // seq 3
+        ep.on_ack(1); // peer confirmed seq 1
+        let replay = ep.replay();
+        let seqs: Vec<u64> = replay
+            .iter()
+            .map(|s| match s {
+                Segment::Data { seq, .. } => *seq,
+                _ => panic!("replay must be Data"),
+            })
+            .collect();
+        assert_eq!(seqs, vec![2, 3]);
+    }
+
+    #[test]
+    fn overflow_is_reported() {
+        let mut ep = Endpoint::new();
+        let big = vec![0u8; MAX_UNACKED_BYTES];
+        assert!(ep.queue_outbound(big).is_ok());
+        assert!(ep.queue_outbound(vec![0u8; 1]).is_err());
+    }
+
+    #[test]
+    fn segment_roundtrips() {
+        let d = Segment::Data {
+            seq: 9,
+            ack: 4,
+            payload: vec![1, 2, 3],
+        };
+        assert_eq!(Segment::decode(&d.encode()).unwrap(), d);
+        let a = Segment::Ack { ack: 7 };
+        assert_eq!(Segment::decode(&a.encode()).unwrap(), a);
+    }
+}

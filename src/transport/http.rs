@@ -1,22 +1,23 @@
-//! HTTP transport: SSE down (`GET /poll`), POST up (`POST /push`).
+//! HTTP transport: SSE down (`GET /poll`), POST up (`POST /push`), keyed by a
+//! per-logical-session id (`?sid=`).
 //!
-//! Both halves are keyed by a per-connection session id (`?sid=`). The client
-//! opens the held SSE stream, then POSTs each outbound Noise message; the server
-//! pushes each outbound message down the SSE stream as a base64 `data:` event.
-//! Keepalive `:` comments flow every 8s (under the ~10s egress-proxy silence
-//! cutoff) so the held GET is never torn down for silence.
+//! This module is only the HTTP *adapter*: it turns one physical `/poll`+`/push`
+//! connection into the [`LinkSink`]/[`LinkSource`] halves the reliable layer
+//! ([`super::reliable`]) drives, and wires axum's `/poll`/`/push` routes to a
+//! [`SessionRegistry`]. All the reliable-delivery and reconnect logic lives in
+//! `reliable`; the `sid` stays constant for the life of the logical session, so
+//! a dropped SSE stream is re-attached rather than starting over.
 //!
-//! Message framing: one Noise message per SSE `data:` event (base64) going down,
-//! one raw POST body going up.
+//! Wire framing: one reliability [`Segment`](super::reliable::Segment) per SSE
+//! `data:` event (base64) going down, one raw POST body going up. Keepalive `:`
+//! comments flow every 8s (under the ~10s egress-proxy silence cutoff).
 
-use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::convert::Infallible;
-use std::future::Future;
-use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result};
 use async_trait::async_trait;
 use axum::body::Bytes;
 use axum::extract::{Query, State};
@@ -27,23 +28,26 @@ use axum::Router;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use futures::stream::{Stream, StreamExt};
-use tokio::sync::mpsc;
-use tokio_stream::wrappers::ReceiverStream;
 
+use super::reliable::{
+    ClientTransport, Dialer, LinkSink, LinkSource, PushResult, SessionRegistry,
+    DEFAULT_SESSION_GRACE,
+};
 use super::Transport;
 
-const CHAN_CAP: usize = 64;
+/// The handler-facing per-session transport (survives `/poll` reconnects).
+pub use super::reliable::ServerTransport;
+
 const KEEPALIVE_SECS: u64 = 8;
 
 // ---------------------------------------------------------------------------
 // Client
 // ---------------------------------------------------------------------------
 
+/// Reliable client transport over HTTP. Wraps the reconnecting reliable client
+/// pump; a dropped `/poll` stream reconnects transparently under the covers.
 pub struct HttpClientTransport {
-    http: reqwest::Client,
-    push_url: String,
-    rx: mpsc::Receiver<Vec<u8>>,
-    reader: tokio::task::JoinHandle<()>,
+    inner: ClientTransport,
 }
 
 impl HttpClientTransport {
@@ -66,61 +70,87 @@ impl HttpClientTransport {
     }
 
     pub async fn connect(base_url: &str) -> Result<Self> {
-        let http = Self::build_client()?;
-        let sid = uuid::Uuid::new_v4().to_string();
-        let base = base_url.trim_end_matches('/');
-        let poll_url = format!("{base}/poll?sid={sid}");
-        let push_url = format!("{base}/push?sid={sid}");
-
-        // Open the held SSE stream; the response headers arrive once the server
-        // has registered the session, so it is safe to POST after this returns.
-        let resp = http
-            .get(&poll_url)
-            .send()
-            .await
-            .context("open /poll")?
-            .error_for_status()
-            .context("/poll status")?;
-
-        let (tx, rx) = mpsc::channel::<Vec<u8>>(CHAN_CAP);
-        let mut body = resp.bytes_stream();
-        let reader = tokio::spawn(async move {
-            let mut buf: Vec<u8> = Vec::new();
-            while let Some(chunk) = body.next().await {
-                let Ok(chunk) = chunk else { break };
-                buf.extend_from_slice(&chunk);
-                while let Some(idx) = find_sep(&buf) {
-                    let block: Vec<u8> = buf.drain(..idx + 2).collect();
-                    if let Some(msg) = parse_sse_data(&block[..idx]) {
-                        if tx.send(msg).await.is_err() {
-                            return;
-                        }
-                    }
-                }
-            }
-        });
-
-        Ok(Self {
-            http,
-            push_url,
-            rx,
-            reader,
-        })
+        Self::over_dialer(Arc::new(HttpDialer::new(base_url)?)).await
     }
-}
 
-impl Drop for HttpClientTransport {
-    fn drop(&mut self) {
-        self.reader.abort();
+    /// Build a client over an arbitrary [`Dialer`] (the HTTP one, or a test
+    /// wrapper around it). Opens the first connection before returning so the
+    /// session is registered server-side and the handshake can proceed.
+    pub async fn over_dialer(dialer: Arc<dyn Dialer>) -> Result<Self> {
+        let first = dialer.dial(0).await.context("open initial /poll")?;
+        let inner = ClientTransport::spawn(dialer, first);
+        Ok(HttpClientTransport { inner })
     }
 }
 
 #[async_trait]
 impl Transport for HttpClientTransport {
     async fn send(&mut self, msg: Vec<u8>) -> Result<()> {
+        self.inner.send(msg).await
+    }
+    async fn recv(&mut self) -> Result<Option<Vec<u8>>> {
+        self.inner.recv().await
+    }
+}
+
+/// Dials fresh `/poll`+`/push` connections for a fixed `sid`. Public so tests
+/// can wrap it (e.g. to inject a mid-stream disconnect) and drive the real
+/// reliable client pump over the real HTTP path.
+pub struct HttpDialer {
+    http: reqwest::Client,
+    base: String,
+    sid: String,
+}
+
+impl HttpDialer {
+    /// Build a dialer for `base_url` with a fresh random `sid`.
+    pub fn new(base_url: &str) -> Result<Self> {
+        Ok(HttpDialer {
+            http: HttpClientTransport::build_client()?,
+            base: base_url.trim_end_matches('/').to_string(),
+            sid: uuid::Uuid::new_v4().to_string(),
+        })
+    }
+}
+
+#[async_trait]
+impl Dialer for HttpDialer {
+    async fn dial(&self, ack: u64) -> Result<(Box<dyn LinkSink>, Box<dyn LinkSource>)> {
+        let poll_url = format!("{}/poll?sid={}&ack={}", self.base, self.sid, ack);
+        let push_url = format!("{}/push?sid={}", self.base, self.sid);
+        let resp = self
+            .http
+            .get(&poll_url)
+            .send()
+            .await
+            .context("GET /poll")?
+            .error_for_status()
+            .context("/poll status")?;
+        let source = SseSource {
+            body: resp.bytes_stream().boxed(),
+            buf: Vec::new(),
+            pending: VecDeque::new(),
+        };
+        let sink = PushSink {
+            http: self.http.clone(),
+            push_url,
+        };
+        Ok((Box::new(sink), Box::new(source)))
+    }
+}
+
+/// Outbound half: each segment is one `POST /push` body.
+struct PushSink {
+    http: reqwest::Client,
+    push_url: String,
+}
+
+#[async_trait]
+impl LinkSink for PushSink {
+    async fn send(&mut self, segment: Vec<u8>) -> Result<()> {
         self.http
             .post(&self.push_url)
-            .body(msg)
+            .body(segment)
             .send()
             .await
             .context("POST /push")?
@@ -128,9 +158,33 @@ impl Transport for HttpClientTransport {
             .context("/push status")?;
         Ok(())
     }
+}
 
-    async fn recv(&mut self) -> Result<Option<Vec<u8>>> {
-        Ok(self.rx.recv().await)
+/// Inbound half: parse SSE `data:` events off the held `/poll` stream, yielding
+/// one decoded (base64) segment per event.
+struct SseSource {
+    body: futures::stream::BoxStream<'static, reqwest::Result<Bytes>>,
+    buf: Vec<u8>,
+    pending: VecDeque<Vec<u8>>,
+}
+
+#[async_trait]
+impl LinkSource for SseSource {
+    async fn recv(&mut self) -> Option<Vec<u8>> {
+        loop {
+            if let Some(seg) = self.pending.pop_front() {
+                return Some(seg);
+            }
+            let chunk = self.body.next().await?;
+            let Ok(chunk) = chunk else { return None };
+            self.buf.extend_from_slice(&chunk);
+            while let Some(idx) = find_sep(&self.buf) {
+                let block: Vec<u8> = self.buf.drain(..idx + 2).collect();
+                if let Some(seg) = parse_sse_data(&block[..idx]) {
+                    self.pending.push_back(seg);
+                }
+            }
+        }
     }
 }
 
@@ -155,50 +209,36 @@ fn parse_sse_data(block: &[u8]) -> Option<Vec<u8>> {
 // Server
 // ---------------------------------------------------------------------------
 
-type Handler = dyn Fn(ServerTransport) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync;
-
-#[derive(Clone)]
-struct ServerState {
-    sessions: Arc<Mutex<HashMap<String, mpsc::Sender<Vec<u8>>>>>,
-    handler: Arc<Handler>,
-}
-
-/// Server-side view of one session: send pushes down the client's SSE stream,
-/// recv reads messages the client POSTed up.
-pub struct ServerTransport {
-    to_client: mpsc::Sender<Vec<u8>>,
-    from_client: mpsc::Receiver<Vec<u8>>,
-}
-
-#[async_trait]
-impl Transport for ServerTransport {
-    async fn send(&mut self, msg: Vec<u8>) -> Result<()> {
-        self.to_client
-            .send(msg)
-            .await
-            .map_err(|_| anyhow!("client SSE stream closed"))
-    }
-
-    async fn recv(&mut self) -> Result<Option<Vec<u8>>> {
-        Ok(self.from_client.recv().await)
-    }
-}
-
-/// Build a router exposing `/poll` + `/push`; each new session id spawns
-/// `handler` with a `ServerTransport` for that session.
+/// Build a router exposing `/poll` + `/push` with the default session grace;
+/// each new `sid` spawns `handler` with a [`ServerTransport`] that survives
+/// `/poll` reconnects.
 pub fn transport_router<F, Fut>(handler: F) -> Router
 where
     F: Fn(ServerTransport) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = ()> + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
 {
-    let state = ServerState {
-        sessions: Arc::new(Mutex::new(HashMap::new())),
-        handler: Arc::new(move |t| Box::pin(handler(t)) as Pin<Box<dyn Future<Output = ()> + Send>>),
-    };
+    transport_router_with_grace(DEFAULT_SESSION_GRACE, handler)
+}
+
+/// As [`transport_router`], with an explicit idle-session grace period (used by
+/// tests that need a short expiry).
+pub fn transport_router_with_grace<F, Fut>(grace: Duration, handler: F) -> Router
+where
+    F: Fn(ServerTransport) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let registry = SessionRegistry::new(grace, handler);
     Router::new()
         .route("/poll", get(poll))
         .route("/push", post(push))
-        .with_state(state)
+        .with_state(registry)
+}
+
+#[derive(serde::Deserialize)]
+struct PollQuery {
+    sid: String,
+    #[serde(default)]
+    ack: u64,
 }
 
 #[derive(serde::Deserialize)]
@@ -207,32 +247,17 @@ struct SidQuery {
 }
 
 async fn poll(
-    State(state): State<ServerState>,
-    Query(q): Query<SidQuery>,
+    State(registry): State<Arc<SessionRegistry>>,
+    Query(q): Query<PollQuery>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let (to_client_tx, to_client_rx) = mpsc::channel::<Vec<u8>>(CHAN_CAP);
-    let (from_client_tx, from_client_rx) = mpsc::channel::<Vec<u8>>(CHAN_CAP);
-
-    state
-        .sessions
-        .lock()
-        .unwrap()
-        .insert(q.sid.clone(), from_client_tx);
-
-    let transport = ServerTransport {
-        to_client: to_client_tx,
-        from_client: from_client_rx,
-    };
-    let handler = state.handler.clone();
-    let sessions = state.sessions.clone();
-    let sid = q.sid.clone();
-    tokio::spawn(async move {
-        (handler)(transport).await;
-        sessions.lock().unwrap().remove(&sid);
-    });
-
-    let stream = ReceiverStream::new(to_client_rx)
-        .map(|msg| Ok(Event::default().data(BASE64.encode(&msg))));
+    let attachment = registry.attach(&q.sid, q.ack);
+    let guard = attachment.guard; // dropped when the SSE stream is dropped
+    let stream =
+        tokio_stream::wrappers::ReceiverStream::new(attachment.sink_rx).map(move |seg| {
+            // Hold the detach guard alive for the life of the stream.
+            let _ = &guard;
+            Ok(Event::default().data(BASE64.encode(&seg)))
+        });
     Sse::new(stream).keep_alive(
         KeepAlive::new()
             .interval(Duration::from_secs(KEEPALIVE_SECS))
@@ -241,17 +266,16 @@ async fn poll(
 }
 
 async fn push(
-    State(state): State<ServerState>,
+    State(registry): State<Arc<SessionRegistry>>,
     Query(q): Query<SidQuery>,
     body: Bytes,
 ) -> StatusCode {
-    let tx = state.sessions.lock().unwrap().get(&q.sid).cloned();
-    match tx {
-        Some(tx) => match tx.send(body.to_vec()).await {
-            Ok(()) => StatusCode::OK,
-            Err(_) => StatusCode::GONE,
-        },
-        None => StatusCode::NOT_FOUND,
+    match registry.push(&q.sid, body.to_vec()) {
+        PushResult::Ok => StatusCode::OK,
+        // Full: the client should retry this idempotent (seq-tagged) POST.
+        PushResult::Full => StatusCode::SERVICE_UNAVAILABLE,
+        PushResult::Gone => StatusCode::GONE,
+        PushResult::NotFound => StatusCode::NOT_FOUND,
     }
 }
 

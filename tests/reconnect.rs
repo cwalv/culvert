@@ -1,0 +1,448 @@
+//! Reconnect / resume across a transport drop.
+//!
+//! These drive the *real* reliable client pump ([`ClientTransport`]) and server
+//! [`SessionRegistry`] — the same code the HTTP transport uses — over an
+//! in-memory link whose current connection can be **severed** on command. That
+//! mimics an SSE `/poll` stream dropping mid-session (a network blip or the
+//! proxy's premature 200): the `sid` stays constant, the client re-dials, and
+//! the server re-attaches and replays. The layers above (Noise, mux) are
+//! oblivious, so the byte stream must survive intact, in order, and de-duplicated.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{bail, Result};
+use async_trait::async_trait;
+
+use culvert::keys;
+use culvert::mux::Mux;
+use culvert::proto::INITIAL_CREDIT;
+use culvert::secure::SecureChannel;
+use culvert::transport::http::{transport_router, HttpClientTransport, HttpDialer};
+use culvert::transport::reliable::{
+    ClientTransport, Dialer, LinkSink, LinkSource, PushResult, ServerTransport, SessionRegistry,
+};
+use culvert::transport::Transport;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::{mpsc, Notify};
+
+const TEST_TIMEOUT: Duration = Duration::from_secs(20);
+
+// ---------------------------------------------------------------------------
+// In-memory severable link, wired to the real SessionRegistry
+// ---------------------------------------------------------------------------
+
+/// Per-connection control: lets the test cut the current connection.
+struct ConnCtl {
+    severed: AtomicBool,
+    notify: Notify,
+}
+
+/// A dialer that "connects" to an in-process [`SessionRegistry`] by attaching a
+/// fresh sink and pushing bodies — exactly the two operations the HTTP `/poll`
+/// and `/push` handlers perform. The current connection can be severed.
+#[derive(Clone)]
+struct MemDialer {
+    registry: Arc<SessionRegistry>,
+    sid: String,
+    current: Arc<Mutex<Option<Arc<ConnCtl>>>>,
+}
+
+impl MemDialer {
+    fn new(registry: Arc<SessionRegistry>, sid: &str) -> Self {
+        MemDialer {
+            registry,
+            sid: sid.to_string(),
+            current: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Cut the currently-open connection: recv returns EOF, sends fail. The
+    /// pump will re-dial with its last-delivered ack.
+    fn sever(&self) {
+        if let Some(ctl) = self.current.lock().unwrap().clone() {
+            ctl.severed.store(true, Ordering::SeqCst);
+            ctl.notify.notify_waiters();
+        }
+    }
+}
+
+#[async_trait]
+impl Dialer for MemDialer {
+    async fn dial(&self, ack: u64) -> Result<(Box<dyn LinkSink>, Box<dyn LinkSource>)> {
+        let attachment = self.registry.attach(&self.sid, ack);
+        let ctl = Arc::new(ConnCtl {
+            severed: AtomicBool::new(false),
+            notify: Notify::new(),
+        });
+        *self.current.lock().unwrap() = Some(ctl.clone());
+        let sink = MemSink {
+            registry: self.registry.clone(),
+            sid: self.sid.clone(),
+            ctl: ctl.clone(),
+        };
+        let source = MemSource {
+            rx: attachment.sink_rx,
+            ctl,
+            _guard: attachment.guard,
+        };
+        Ok((Box::new(sink), Box::new(source)))
+    }
+}
+
+struct MemSink {
+    registry: Arc<SessionRegistry>,
+    sid: String,
+    ctl: Arc<ConnCtl>,
+}
+
+#[async_trait]
+impl LinkSink for MemSink {
+    async fn send(&mut self, segment: Vec<u8>) -> Result<()> {
+        if self.ctl.severed.load(Ordering::SeqCst) {
+            bail!("connection severed");
+        }
+        match self.registry.push(&self.sid, segment) {
+            PushResult::Ok => Ok(()),
+            _ => bail!("push failed"),
+        }
+    }
+}
+
+struct MemSource {
+    rx: mpsc::Receiver<Vec<u8>>,
+    ctl: Arc<ConnCtl>,
+    /// Dropped on reconnect, which fires the server-side detach.
+    _guard: culvert::transport::reliable::DetachGuard,
+}
+
+#[async_trait]
+impl LinkSource for MemSource {
+    async fn recv(&mut self) -> Option<Vec<u8>> {
+        if self.ctl.severed.load(Ordering::SeqCst) {
+            return None;
+        }
+        tokio::select! {
+            biased;
+            _ = self.ctl.notify.notified() => None,
+            v = self.rx.recv() => v,
+        }
+    }
+}
+
+async fn client_over(dialer: MemDialer) -> ClientTransport {
+    let first = dialer.dial(0).await.expect("initial dial");
+    ClientTransport::spawn(Arc::new(dialer), first)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+/// A stream of request/reply messages over the secure channel survives a
+/// mid-session disconnect, arriving in order with no duplicates.
+async fn secure_stream_survives_reconnect() {
+    let server_kp = keys::generate().unwrap();
+    let client_kp = keys::generate().unwrap();
+    let server_priv = server_kp.private.clone();
+    let client_pub = client_kp.public.clone();
+
+    // Server session: Noise responder that echoes each message with a counter
+    // prefix so duplicates or reordering would be detectable.
+    let registry = SessionRegistry::new(Duration::from_secs(30), move |t: ServerTransport| {
+        let server_priv = server_priv.clone();
+        let client_pub = client_pub.clone();
+        async move {
+            let mut chan = SecureChannel::responder(Box::new(t), &server_priv, &client_pub)
+                .await
+                .expect("responder handshake");
+            while let Ok(Some(msg)) = chan.recv().await {
+                let mut reply = b"echo:".to_vec();
+                reply.extend_from_slice(&msg);
+                if chan.send(&reply).await.is_err() {
+                    break;
+                }
+            }
+        }
+    });
+
+    let dialer = MemDialer::new(registry, "sess-secure");
+    let severer = dialer.clone();
+    let client_t = client_over(dialer).await;
+    let mut chan =
+        SecureChannel::initiator(Box::new(client_t), &client_kp.private, &server_kp.public)
+            .await
+            .expect("initiator handshake");
+
+    // Sever the link a couple of times while the exchange is in flight.
+    let severs = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        severer.sever();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        severer.sever();
+    });
+
+    const N: usize = 40;
+    for i in 0..N {
+        let msg = format!("msg-{i}");
+        chan.send(msg.as_bytes()).await.expect("send survives drop");
+        let reply = chan.recv().await.expect("recv ok").expect("reply present");
+        assert_eq!(reply, format!("echo:{msg}").into_bytes(), "message {i}");
+        tokio::time::sleep(Duration::from_millis(3)).await;
+    }
+
+    // Dedup: after the last expected reply, no stray/duplicate message arrives.
+    let stray = tokio::time::timeout(Duration::from_millis(200), chan.recv()).await;
+    assert!(stray.is_err(), "no duplicate/extra message should be delivered");
+
+    severs.await.unwrap();
+}
+
+#[tokio::test]
+async fn secure_channel_stream_survives_reconnect() {
+    tokio::time::timeout(TEST_TIMEOUT, secure_stream_survives_reconnect())
+        .await
+        .expect("test timed out");
+}
+
+/// A bulk byte transfer over a mux stream (larger than the credit window, so it
+/// spans many frames and credit round-trips) survives a disconnect mid-transfer
+/// with the byte stream intact and in order.
+async fn mux_byte_stream_survives_reconnect() {
+    let server_kp = keys::generate().unwrap();
+    let client_kp = keys::generate().unwrap();
+    let server_priv = server_kp.private.clone();
+    let client_pub = client_kp.public.clone();
+
+    // Server: Noise responder + mux; echo every accepted stream.
+    let registry = SessionRegistry::new(Duration::from_secs(30), move |t: ServerTransport| {
+        let server_priv = server_priv.clone();
+        let client_pub = client_pub.clone();
+        async move {
+            let chan = SecureChannel::responder(Box::new(t), &server_priv, &client_pub)
+                .await
+                .expect("responder handshake");
+            let mux = Arc::new(Mux::start(chan, false));
+            while let Some((_dial, stream)) = mux.accept().await {
+                tokio::spawn(async move {
+                    let (mut r, mut w) = tokio::io::split(stream);
+                    let _ = tokio::io::copy(&mut r, &mut w).await;
+                });
+            }
+        }
+    });
+
+    let dialer = MemDialer::new(registry, "sess-mux");
+    let severer = dialer.clone();
+    let client_t = client_over(dialer).await;
+    let chan = SecureChannel::initiator(Box::new(client_t), &client_kp.private, &server_kp.public)
+        .await
+        .expect("initiator handshake");
+    let mux = Arc::new(Mux::start(chan, true));
+
+    let payload: Vec<u8> = (0..(INITIAL_CREDIT as usize * 3 + 777))
+        .map(|i| (i % 251) as u8)
+        .collect();
+    let payload_for_writer = payload.clone();
+
+    let stream = mux.open("echo").await;
+    let (mut rd, mut wr) = tokio::io::split(stream);
+
+    let writer = tokio::spawn(async move {
+        wr.write_all(&payload_for_writer).await.unwrap();
+        wr.shutdown().await.unwrap();
+    });
+
+    // Read the echo back, severing the link once we're mid-transfer so the
+    // reconnect happens with bytes still in flight.
+    let mut received = vec![0u8; payload.len()];
+    let mut off = 0usize;
+    let mut severed_once = false;
+    while off < received.len() {
+        let n = rd.read(&mut received[off..]).await.expect("read echo");
+        assert!(n > 0, "unexpected EOF at {off}/{}", received.len());
+        off += n;
+        if !severed_once && off > payload.len() / 4 {
+            severer.sever();
+            severed_once = true;
+        }
+    }
+
+    assert_eq!(received, payload, "echoed byte stream survived intact and in order");
+    writer.await.unwrap();
+}
+
+#[tokio::test]
+async fn mux_stream_survives_reconnect() {
+    tokio::time::timeout(TEST_TIMEOUT, mux_byte_stream_survives_reconnect())
+        .await
+        .expect("test timed out");
+}
+
+// ---------------------------------------------------------------------------
+// Real HTTP-path reconnect: a severable wrapper around the real HttpDialer,
+// driving the real axum /poll + /push + reqwest SSE stream.
+// ---------------------------------------------------------------------------
+
+/// Wraps an inner [`Dialer`], recording each connection's control so the test
+/// can sever the live one (dropping the SSE stream and failing pushes).
+struct SeverableDialer {
+    inner: Arc<dyn Dialer>,
+    current: Arc<Mutex<Option<Arc<ConnCtl>>>>,
+}
+
+impl SeverableDialer {
+    fn sever(&self) {
+        if let Some(ctl) = self.current.lock().unwrap().clone() {
+            ctl.severed.store(true, Ordering::SeqCst);
+            ctl.notify.notify_waiters();
+        }
+    }
+}
+
+#[async_trait]
+impl Dialer for SeverableDialer {
+    async fn dial(&self, ack: u64) -> Result<(Box<dyn LinkSink>, Box<dyn LinkSource>)> {
+        let (sink, source) = self.inner.dial(ack).await?;
+        let ctl = Arc::new(ConnCtl {
+            severed: AtomicBool::new(false),
+            notify: Notify::new(),
+        });
+        *self.current.lock().unwrap() = Some(ctl.clone());
+        Ok((
+            Box::new(SeverableSink { inner: sink, ctl: ctl.clone() }),
+            Box::new(SeverableSource { inner: Some(source), ctl }),
+        ))
+    }
+}
+
+struct SeverableSink {
+    inner: Box<dyn LinkSink>,
+    ctl: Arc<ConnCtl>,
+}
+
+#[async_trait]
+impl LinkSink for SeverableSink {
+    async fn send(&mut self, segment: Vec<u8>) -> Result<()> {
+        if self.ctl.severed.load(Ordering::SeqCst) {
+            bail!("severed");
+        }
+        self.inner.send(segment).await
+    }
+}
+
+struct SeverableSource {
+    inner: Option<Box<dyn LinkSource>>,
+    ctl: Arc<ConnCtl>,
+}
+
+#[async_trait]
+impl LinkSource for SeverableSource {
+    async fn recv(&mut self) -> Option<Vec<u8>> {
+        if self.ctl.severed.load(Ordering::SeqCst) {
+            self.inner = None; // drop the real SSE stream -> server sees the GET close
+            return None;
+        }
+        let inner = self.inner.as_mut()?;
+        tokio::select! {
+            biased;
+            _ = self.ctl.notify.notified() => { self.inner = None; None }
+            v = inner.recv() => v,
+        }
+    }
+}
+
+/// The real HTTP path (axum `/poll`+`/push`, reqwest SSE) survives a mid-session
+/// SSE drop: the client re-GETs the same `sid` and the server resumes.
+async fn http_path_survives_reconnect() {
+    let server_kp = keys::generate().unwrap();
+    let client_kp = keys::generate().unwrap();
+    let server_priv = server_kp.private.clone();
+    let client_pub = client_kp.public.clone();
+
+    let router = transport_router(move |t: ServerTransport| {
+        let server_priv = server_priv.clone();
+        let client_pub = client_pub.clone();
+        async move {
+            let mut chan = SecureChannel::responder(Box::new(t), &server_priv, &client_pub)
+                .await
+                .expect("responder handshake");
+            while let Ok(Some(msg)) = chan.recv().await {
+                let mut reply = b"echo:".to_vec();
+                reply.extend_from_slice(&msg);
+                if chan.send(&reply).await.is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    let base = format!("http://{addr}");
+    let dialer = Arc::new(SeverableDialer {
+        inner: Arc::new(HttpDialer::new(&base).unwrap()),
+        current: Arc::new(Mutex::new(None)),
+    });
+    let severer = dialer.clone();
+    let client_t = HttpClientTransport::over_dialer(dialer).await.unwrap();
+    let mut chan =
+        SecureChannel::initiator(Box::new(client_t), &client_kp.private, &server_kp.public)
+            .await
+            .expect("initiator handshake");
+
+    let severs = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        severer.sever();
+    });
+
+    const N: usize = 30;
+    for i in 0..N {
+        let msg = format!("http-{i}");
+        chan.send(msg.as_bytes()).await.expect("send survives drop");
+        let reply = chan.recv().await.expect("recv ok").expect("reply present");
+        assert_eq!(reply, format!("echo:{msg}").into_bytes(), "message {i}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    severs.await.unwrap();
+}
+
+#[tokio::test]
+async fn http_poll_reconnect_resumes_session() {
+    tokio::time::timeout(TEST_TIMEOUT, http_path_survives_reconnect())
+        .await
+        .expect("test timed out");
+}
+
+/// An idle session is torn down after the grace period elapses with no
+/// reconnect: once expired, a `push` for its `sid` reports the session gone.
+#[tokio::test]
+async fn idle_session_expires_after_grace() {
+    let grace = Duration::from_millis(300);
+    let registry = SessionRegistry::new(grace, move |mut t: ServerTransport| async move {
+        // Keep the session alive until the pump signals EOF (expiry teardown).
+        while let Ok(Some(_)) = t.recv().await {}
+    });
+
+    // Attach once, then drop the connection (guard + sink) to simulate the
+    // client vanishing without a reconnect.
+    let attachment = registry.attach("idle-sess", 0);
+    drop(attachment);
+
+    // Before grace elapses the session still exists.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        matches!(registry.push("idle-sess", vec![0]), PushResult::Ok | PushResult::Full),
+        "session should still exist before grace elapses"
+    );
+
+    // After the grace period with no reconnect, it is gone.
+    tokio::time::sleep(grace + Duration::from_millis(300)).await;
+    assert!(
+        matches!(registry.push("idle-sess", vec![0]), PushResult::NotFound),
+        "idle session should expire and be removed after the grace period"
+    );
+}

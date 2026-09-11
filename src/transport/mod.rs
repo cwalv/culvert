@@ -22,3 +22,4 @@ pub trait Transport: Send {
 
 pub mod http;
 pub mod mem;
+pub mod reliable;
