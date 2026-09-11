@@ -1,23 +1,9 @@
-// Scaffold note: some items (mux frames, the in-memory transport, parts of the
-// secure channel) are exercised only by tests until the transport/mux/forwarder
-// milestones land. Silence dead-code warnings until then.
-#![allow(dead_code)]
-
-mod cli;
-mod connect;
-mod forward;
-mod keys;
-mod mux;
-mod proto;
-mod secure;
-mod serve;
-mod transport;
-
 use anyhow::Result;
 use clap::Parser;
 use tracing_subscriber::EnvFilter;
 
-use cli::{Cli, Command};
+use culvert::cli::{Cli, Command};
+use culvert::{connect, keys, serve};
 
 #[tokio::main]
 async fn main() -> Result<()> {

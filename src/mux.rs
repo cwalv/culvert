@@ -35,8 +35,11 @@ use crate::secure::SecureChannel;
 /// Per-stream state visible to the mux's read loop (routing table entry).
 struct StreamHandle {
     /// Delivers `Data` payloads (in order) to the local `Stream` reader.
-    /// Dropping this closes the stream's read side (EOF).
-    inbound_tx: mpsc::UnboundedSender<Vec<u8>>,
+    /// `None` once the peer has sent `Close` (half-close: its write side is
+    /// done, so no more `Data` will arrive for this id) — dropping the old
+    /// sender is what surfaces as EOF to the local reader. `send_credit`
+    /// stays live so a still-open local write direction keeps working.
+    inbound_tx: Option<mpsc::UnboundedSender<Vec<u8>>>,
     /// Remaining send-window for this stream, replenished by inbound `Credit`
     /// frames from the peer.
     send_credit: Arc<Semaphore>,
@@ -52,7 +55,10 @@ pub struct Stream {
     read_buf: Vec<u8>,
     write_fut: Option<Pin<Box<dyn Future<Output = io::Result<usize>> + Send>>>,
     streams: Arc<StdMutex<HashMap<StreamId, StreamHandle>>>,
-    close_sent: bool,
+    /// Whether we've told the peer our write direction is done (half-close).
+    /// Set by `poll_shutdown` and (if not already set) by `Drop`; guards
+    /// against sending `Close` twice.
+    write_close_sent: bool,
 }
 
 impl Stream {
@@ -71,7 +77,7 @@ impl Stream {
             read_buf: Vec::new(),
             write_fut: None,
             streams,
-            close_sent: false,
+            write_close_sent: false,
         }
     }
 
@@ -79,23 +85,26 @@ impl Stream {
         self.id
     }
 
-    /// Best-effort local teardown: stop routing to this stream and tell the
-    /// peer, exactly once.
-    fn close_locally(&mut self) {
-        if !self.close_sent {
-            self.streams.lock().unwrap().remove(&self.id);
+    /// Tell the peer our write direction is done (half-close), exactly once.
+    /// Does NOT touch local routing — we may still be reading.
+    fn send_close_frame(&mut self) {
+        if !self.write_close_sent {
             let _ = self.write_tx.send(Frame::Close {
                 id: self.id,
                 error: None,
             });
-            self.close_sent = true;
+            self.write_close_sent = true;
         }
     }
 }
 
 impl Drop for Stream {
     fn drop(&mut self) {
-        self.close_locally();
+        // The Stream itself is going away: we're done both reading and
+        // writing, so this is the point a half-close (if any) graduates to a
+        // full local teardown of the routing table entry.
+        self.send_close_frame();
+        self.streams.lock().unwrap().remove(&self.id);
     }
 }
 
@@ -169,7 +178,9 @@ impl AsyncWrite for Stream {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        self.close_locally();
+        // Half-close: tell the peer we're done writing. Local routing (and
+        // our own read direction) stays intact until the Stream is dropped.
+        self.send_close_frame();
         Poll::Ready(Ok(()))
     }
 }
@@ -218,7 +229,7 @@ impl Mux {
         self.streams.lock().unwrap().insert(
             id,
             StreamHandle {
-                inbound_tx,
+                inbound_tx: Some(inbound_tx),
                 send_credit: send_credit.clone(),
             },
         );
@@ -271,7 +282,7 @@ async fn run_loop(
                                 let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
                                 streams.lock().unwrap().insert(
                                     id,
-                                    StreamHandle { inbound_tx, send_credit: send_credit.clone() },
+                                    StreamHandle { inbound_tx: Some(inbound_tx), send_credit: send_credit.clone() },
                                 );
                                 let stream = Stream::new(id, write_tx.clone(), send_credit, inbound_rx, streams.clone());
                                 if accept_tx.send((dial, stream)).is_err() {
@@ -279,11 +290,11 @@ async fn run_loop(
                                 }
                             }
                             Frame::Data { id, bytes } => {
-                                let tx = streams.lock().unwrap().get(&id).map(|h| h.inbound_tx.clone());
+                                let tx = streams.lock().unwrap().get(&id).and_then(|h| h.inbound_tx.clone());
                                 if let Some(tx) = tx {
                                     let _ = tx.send(bytes);
                                 }
-                                // Unknown/closed stream id: peer raced a Close; drop silently.
+                                // Unknown/half-closed stream id: peer raced a Close; drop silently.
                             }
                             Frame::Credit { id, bytes } => {
                                 let sem = streams.lock().unwrap().get(&id).map(|h| h.send_credit.clone());
@@ -292,9 +303,14 @@ async fn run_loop(
                                 }
                             }
                             Frame::Close { id, .. } => {
-                                // Dropping the handle drops inbound_tx, which surfaces as EOF
-                                // to the local Stream's reader.
-                                streams.lock().unwrap().remove(&id);
+                                // Half-close: the peer's write direction for this stream is
+                                // done. Drop (only) the inbound sender so the local reader
+                                // sees EOF once it drains what's already queued; leave the
+                                // routing entry (and send_credit) alive in case we're still
+                                // writing to them.
+                                if let Some(handle) = streams.lock().unwrap().get_mut(&id) {
+                                    handle.inbound_tx = None;
+                                }
                             }
                             Frame::Ping => {
                                 // Liveness only; the HTTP transport already keeps the

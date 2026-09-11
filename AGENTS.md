@@ -47,6 +47,32 @@ Those three constraints explain every design choice below — keep them in mind:
   crypto is RustCrypto via `snow`, framing is `postcard`. Do NOT add deps that
   need a C build system (`aws-lc-rs`, `native-tls`/openssl, etc.).
 
+## Preliminary / manual testing
+
+Beyond `cargo test`, smoke-test the running binary from the bottom up. Mint throwaway
+keys first: `culvert keygen -o /tmp/server && culvert keygen -o /tmp/client`.
+
+1. **Server HTTP surface** — run
+   `culvert serve --listen 127.0.0.1:8787 --base-path / --our-key /tmp/server.key --peer-pub /tmp/client.pub`,
+   then in another shell:
+   - `curl -s localhost:8787/healthz` → `culvert ok`.
+   - `curl -sN --max-time 10 localhost:8787/poll` → a hello event immediately, then
+     a `: ka` keepalive at ~8s. If it hangs silently, buffering is broken.
+2. **Local loopback end-to-end** (no cell, no nginx) — server as above but add a
+   `--forward` pointing at a local target (e.g. a `nc -lU /tmp/echo.sock` echo or an
+   existing service); run `culvert connect http://127.0.0.1:8787 --our-key /tmp/client.key
+   --peer-pub /tmp/server.pub --forward '...'`; connect to the client-side listener and
+   verify bytes round-trip. This exercises handshake + mux + forwarder without any proxy.
+3. **Through nginx** — `curl -s https://culvert.cwa.lv/healthz` and
+   `curl -sN --max-time 10 https://culvert.cwa.lv/poll` (validates DNS, cert, and that
+   `proxy_buffering off` is live).
+4. **The cell leg (only testable from inside the cell)** — from the cell,
+   `curl -N https://culvert.cwa.lv/poll` against a running server: confirm the egress
+   proxy holds the SSE stream (hello + 8s keepalives, no premature `200`). This is the
+   one assumption that can't be verified off-cell.
+
+Kill any manually-started `serve`/`connect` when done — never leave one running.
+
 ## Architecture (four layers, bottom to top)
 
 1. **Transport** (`src/transport/`) — moves opaque, message-oriented frames

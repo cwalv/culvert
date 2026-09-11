@@ -1,21 +1,20 @@
-use std::convert::Infallible;
-use std::time::Duration;
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use axum::body::Bytes;
-use axum::response::sse::{Event, KeepAlive, Sse};
-use axum::routing::{get, post};
+use axum::routing::get;
 use axum::Router;
-use futures::stream::{self, Stream, StreamExt};
 
 use crate::cli::ServeArgs;
-use crate::forward::Forward;
+use crate::forward::{self, Forward};
 use crate::keys;
+use crate::mux::Mux;
+use crate::secure::SecureChannel;
+use crate::transport::http::{transport_router, ServerTransport};
 
 pub async fn run(args: ServeArgs) -> Result<()> {
     // Validate keys and forwards up front so misconfiguration fails fast.
-    let _our = keys::load_secret(&args.our_key)?;
-    let _peer = keys::load_public(&args.peer_pub)?;
+    let our_key = keys::load_secret(&args.our_key)?;
+    let peer_pub = keys::load_public(&args.peer_pub)?;
     let forwards: Vec<Forward> = args
         .forwards
         .iter()
@@ -23,7 +22,7 @@ pub async fn run(args: ServeArgs) -> Result<()> {
         .collect::<Result<_>>()?;
 
     let base = normalize_base(&args.base_path);
-    let app = build_router(&base);
+    let app = build_router(&base, our_key, peer_pub, forwards.clone());
 
     let listener = tokio::net::TcpListener::bind(&args.listen)
         .await
@@ -34,7 +33,7 @@ pub async fn run(args: ServeArgs) -> Result<()> {
         listen = %args.listen,
         base = %shown_base,
         forwards = forwards.len(),
-        "culvert serve: HTTP transport listening (M2: /healthz + /poll + /push; noise+mux next)"
+        "culvert serve: listening (noise + mux + forwarder wired)"
     );
     for f in &forwards {
         tracing::info!("  forward: listen {:?} => peer dials {:?}", f.listen, f.dial_on_peer);
@@ -50,11 +49,14 @@ fn normalize_base(base: &str) -> String {
     trimmed.to_string()
 }
 
-fn build_router(base: &str) -> Router {
-    let routes = Router::new()
-        .route("/healthz", get(healthz))
-        .route("/poll", get(poll))
-        .route("/push", post(push));
+fn build_router(base: &str, our_key: Vec<u8>, peer_pub: Vec<u8>, forwards: Vec<Forward>) -> Router {
+    let handler = move |t: ServerTransport| {
+        let our_key = our_key.clone();
+        let peer_pub = peer_pub.clone();
+        let forwards = forwards.clone();
+        async move { handle_session(t, our_key, peer_pub, forwards).await }
+    };
+    let routes = transport_router(handler).route("/healthz", get(healthz));
     if base.is_empty() {
         routes
     } else {
@@ -62,28 +64,31 @@ fn build_router(base: &str) -> Router {
     }
 }
 
+/// One client session: complete the Noise handshake, start the mux, then run
+/// both directions of the forwarder — this side's own `--forward` listeners,
+/// and dialing out for every `Open` the client sends.
+async fn handle_session(t: ServerTransport, our_key: Vec<u8>, peer_pub: Vec<u8>, forwards: Vec<Forward>) {
+    let chan = match SecureChannel::responder(Box::new(t), &our_key, &peer_pub).await {
+        Ok(chan) => chan,
+        Err(e) => {
+            tracing::warn!("noise responder handshake failed: {e:#}");
+            return;
+        }
+    };
+    let mux = Arc::new(Mux::start(chan, false));
+    let listen_side = forward::run_listen_side(mux.clone(), forwards);
+    let accept_side = forward::run_accept_side(mux);
+    let (listen_res, accept_res) = tokio::join!(listen_side, accept_side);
+    if let Err(e) = listen_res {
+        tracing::warn!("forward listen side ended: {e:#}");
+    }
+    if let Err(e) = accept_res {
+        tracing::warn!("forward accept side ended: {e:#}");
+    }
+}
+
 async fn healthz() -> &'static str {
     "culvert ok\n"
-}
-
-/// A held SSE stream: one hello event, then keepalive comments every 8s (under
-/// the ~10s egress-proxy silence cutoff). Curl this through nginx to confirm the
-/// path is unbuffered — you should see `culvert-online` immediately and a `:ka`
-/// comment every 8s, not a silent hang.
-async fn poll() -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let hello = stream::once(async {
-        Ok(Event::default().event("culvert").data("culvert-online"))
-    });
-    let body = hello.chain(stream::pending::<Result<Event, Infallible>>());
-    Sse::new(body).keep_alive(
-        KeepAlive::new()
-            .interval(Duration::from_secs(8))
-            .text("ka"),
-    )
-}
-
-async fn push(body: Bytes) -> String {
-    format!("received {} bytes\n", body.len())
 }
 
 #[cfg(test)]

@@ -78,12 +78,20 @@ culvert connect https://YOUR.DOMAIN/culvert \
 
 ## Status
 
-**M1 (current):** project scaffold, CLI, `keygen`, and the Noise secure-channel
-core with an end-to-end handshake + encryption + key-pinning test over an
-in-memory transport. `serve` / `connect` validate keys and forward specs, then
-no-op. `cargo test` proves the crypto spine.
+**M4 (current):** the full stack is wired end to end — `serve` and `connect`
+complete the Noise handshake over the real HTTP (SSE-down/POST-up) transport,
+start a stream multiplexer with credit-based backpressure over the secure
+channel, and run the socket forwarder (bind/accept locally + open a mux
+stream, or accept a peer `Open` + dial locally), relaying with
+`copy_bidirectional`. An integration test drives a client-side Unix socket
+through HTTP + Noise + mux + forwarder to a server-side echo Unix socket and
+back, exercising credit replenishment on a payload several times
+`INITIAL_CREDIT`. `cargo test` covers the crypto spine, the HTTP transport,
+the mux (including concurrent streams and backpressure), the forward-spec
+parser, and this end-to-end path.
 
-Next: **M2** SSE/POST transport (real proxy traversal) → **M3** mux + backpressure
-→ **M4** the socket forwarder. A local proxy simulator (modeling the egress
-silence-kill *and* an nginx-style buffering stage) lands with M2 so the keepalive
-logic is proven off-cell.
+Remaining before this is production-ready: a proxy simulator exercising the
+~10s silence-kill + nginx-buffering shape from the README's topology (the
+`Ping` keepalive frame is defined but not yet actively driven by the mux —
+today's ~8s SSE keepalive comment is what keeps the held GET alive), and
+hardening around reconnect/retry when the HTTP transport drops mid-session.
