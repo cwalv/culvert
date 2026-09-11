@@ -5,12 +5,18 @@
 //! as SSE events (down) and POST bodies (up), so a message boundary maps cleanly
 //! onto each layer.
 //!
-//! Implementations to come:
-//!   - `sse`: long-poll SSE down + POST up (the proxy-friendly default) — M2.
-//!   - `mem`: in-memory duplex for tests (below).
+//! A [`Transport`] can [`split`](Transport::split) into independent
+//! [`TransportSink`]/[`TransportSource`] halves so the send and receive
+//! directions can be driven from separate tasks concurrently (used by the mux to
+//! avoid head-of-line blocking). Every concrete transport here is channel-backed,
+//! so the two halves are genuinely independent.
 
-use anyhow::Result;
+use std::sync::Arc;
+
+use anyhow::{anyhow, Result};
 use async_trait::async_trait;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 
 #[async_trait]
 pub trait Transport: Send {
@@ -18,6 +24,77 @@ pub trait Transport: Send {
     async fn send(&mut self, msg: Vec<u8>) -> Result<()>;
     /// Receive the next message, or `None` when the channel is closed.
     async fn recv(&mut self) -> Result<Option<Vec<u8>>>;
+    /// Split into independent send/receive halves for concurrent use.
+    fn split(self: Box<Self>) -> (Box<dyn TransportSink>, Box<dyn TransportSource>);
+}
+
+/// The send half of a split [`Transport`].
+#[async_trait]
+pub trait TransportSink: Send {
+    async fn send(&mut self, msg: Vec<u8>) -> Result<()>;
+}
+
+/// The receive half of a split [`Transport`].
+#[async_trait]
+pub trait TransportSource: Send {
+    async fn recv(&mut self) -> Result<Option<Vec<u8>>>;
+}
+
+/// Aborts a background task when the last holder drops. Shared by both halves of
+/// a transport that owns a pump task, so the pump lives until neither half remains.
+pub struct AbortOnDrop(pub JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Channel-backed send half shared by every concrete transport.
+pub struct ChannelSink {
+    tx: mpsc::Sender<Vec<u8>>,
+    _keepalive: Option<Arc<AbortOnDrop>>,
+}
+
+/// Channel-backed receive half shared by every concrete transport.
+pub struct ChannelSource {
+    rx: mpsc::Receiver<Vec<u8>>,
+    _keepalive: Option<Arc<AbortOnDrop>>,
+}
+
+impl ChannelSink {
+    pub fn new(tx: mpsc::Sender<Vec<u8>>, keepalive: Option<Arc<AbortOnDrop>>) -> Self {
+        ChannelSink {
+            tx,
+            _keepalive: keepalive,
+        }
+    }
+}
+
+impl ChannelSource {
+    pub fn new(rx: mpsc::Receiver<Vec<u8>>, keepalive: Option<Arc<AbortOnDrop>>) -> Self {
+        ChannelSource {
+            rx,
+            _keepalive: keepalive,
+        }
+    }
+}
+
+#[async_trait]
+impl TransportSink for ChannelSink {
+    async fn send(&mut self, msg: Vec<u8>) -> Result<()> {
+        self.tx
+            .send(msg)
+            .await
+            .map_err(|_| anyhow!("transport sink closed"))
+    }
+}
+
+#[async_trait]
+impl TransportSource for ChannelSource {
+    async fn recv(&mut self) -> Result<Option<Vec<u8>>> {
+        Ok(self.rx.recv().await)
+    }
 }
 
 pub mod http;

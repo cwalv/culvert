@@ -13,9 +13,13 @@
 //! the sender's window by emitting `Credit` frames as it drains bytes to the
 //! local consumer.
 //!
-//! A single task owns the `SecureChannel` and both reads incoming frames and
-//! drains a queue of outgoing frames (one `Frame` per Noise message), so
-//! concurrent streams never interleave partial writes on the wire.
+//! Send and receive run in **two independent tasks** over the split
+//! [`SecureChannel`]: a writer drains the outgoing frame queue (one `Frame` per
+//! Noise message, so concurrent streams never interleave partial writes) and a
+//! reader dispatches incoming frames. Decoupling them means a slow outbound
+//! send (a blocked upstream POST) never stalls inbound processing — crucially,
+//! inbound `Credit` frames keep flowing to unblock writers, so there is no
+//! head-of-line blocking between the two directions.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -30,7 +34,7 @@ use tokio::sync::{mpsc, Mutex as AsyncMutex, Semaphore};
 use tokio::task::JoinHandle;
 
 use crate::proto::{Frame, StreamId, INITIAL_CREDIT, MAX_CHUNK};
-use crate::secure::SecureChannel;
+use crate::secure::{SecureChannel, SecureReader, SecureWriter};
 
 /// Per-stream state visible to the mux's read loop (routing table entry).
 struct StreamHandle {
@@ -191,21 +195,30 @@ pub struct Mux {
     next_id: AtomicU32,
     streams: Arc<StdMutex<HashMap<StreamId, StreamHandle>>>,
     accept_rx: AsyncMutex<mpsc::UnboundedReceiver<(String, Stream)>>,
-    _task: JoinHandle<()>,
+    writer_task: JoinHandle<()>,
+    reader_task: JoinHandle<()>,
+}
+
+impl Drop for Mux {
+    fn drop(&mut self) {
+        self.writer_task.abort();
+        self.reader_task.abort();
+    }
 }
 
 impl Mux {
-    /// Spawns the read/write loop over `secure` and returns a handle to open
-    /// and accept streams. `is_initiator` picks this side's id parity.
+    /// Spawns the writer and reader tasks over `secure` and returns a handle to
+    /// open and accept streams. `is_initiator` picks this side's id parity.
     pub fn start(secure: SecureChannel, is_initiator: bool) -> Mux {
         let (write_tx, write_rx) = mpsc::unbounded_channel();
         let (accept_tx, accept_rx) = mpsc::unbounded_channel();
         let streams: Arc<StdMutex<HashMap<StreamId, StreamHandle>>> =
             Arc::new(StdMutex::new(HashMap::new()));
 
-        let task = tokio::spawn(run_loop(
-            secure,
-            write_rx,
+        let (writer, reader) = secure.into_split();
+        let writer_task = tokio::spawn(writer_loop(writer, write_rx));
+        let reader_task = tokio::spawn(reader_loop(
+            reader,
             streams.clone(),
             accept_tx,
             write_tx.clone(),
@@ -216,7 +229,8 @@ impl Mux {
             next_id: AtomicU32::new(if is_initiator { 1 } else { 2 }),
             streams,
             accept_rx: AsyncMutex::new(accept_rx),
-            _task: task,
+            writer_task,
+            reader_task,
         }
     }
 
@@ -250,76 +264,84 @@ impl Mux {
     }
 }
 
-async fn run_loop(
-    mut secure: SecureChannel,
-    mut write_rx: mpsc::UnboundedReceiver<Frame>,
+/// Drains the outgoing frame queue onto the wire, one `Frame` per Noise
+/// message. Being the sole writer, it can never interleave partial frames.
+async fn writer_loop(mut writer: SecureWriter, mut write_rx: mpsc::UnboundedReceiver<Frame>) {
+    while let Some(frame) = write_rx.recv().await {
+        if writer.send(&frame.encode()).await.is_err() {
+            break; // transport gone
+        }
+    }
+    // All senders dropped (Mux + every Stream gone) or the transport died.
+}
+
+/// Reads incoming frames and dispatches them. Runs concurrently with the writer,
+/// so inbound `Credit` frames are processed even while an outbound send is slow.
+async fn reader_loop(
+    mut reader: SecureReader,
     streams: Arc<StdMutex<HashMap<StreamId, StreamHandle>>>,
     accept_tx: mpsc::UnboundedSender<(String, Stream)>,
     write_tx: mpsc::UnboundedSender<Frame>,
 ) {
     loop {
-        tokio::select! {
-            outgoing = write_rx.recv() => {
-                match outgoing {
-                    Some(frame) => {
-                        if secure.send(&frame.encode()).await.is_err() {
-                            break;
-                        }
-                    }
-                    // All senders dropped: the Mux and every Stream are gone.
-                    None => break,
+        let bytes = match reader.recv().await {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) | Err(_) => break,
+        };
+        let Ok(frame) = Frame::decode(&bytes) else {
+            continue; // drop malformed frames rather than tear down the mux
+        };
+        match frame {
+            Frame::Open { id, dial } => {
+                let send_credit = Arc::new(Semaphore::new(INITIAL_CREDIT as usize));
+                let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
+                streams.lock().unwrap().insert(
+                    id,
+                    StreamHandle {
+                        inbound_tx: Some(inbound_tx),
+                        send_credit: send_credit.clone(),
+                    },
+                );
+                let stream =
+                    Stream::new(id, write_tx.clone(), send_credit, inbound_rx, streams.clone());
+                if accept_tx.send((dial, stream)).is_err() {
+                    break; // owner dropped the mux; stop pumping
                 }
             }
-            incoming = secure.recv() => {
-                match incoming {
-                    Ok(Some(bytes)) => {
-                        let Ok(frame) = Frame::decode(&bytes) else {
-                            continue; // drop malformed frames rather than tear down the mux
-                        };
-                        match frame {
-                            Frame::Open { id, dial } => {
-                                let send_credit = Arc::new(Semaphore::new(INITIAL_CREDIT as usize));
-                                let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
-                                streams.lock().unwrap().insert(
-                                    id,
-                                    StreamHandle { inbound_tx: Some(inbound_tx), send_credit: send_credit.clone() },
-                                );
-                                let stream = Stream::new(id, write_tx.clone(), send_credit, inbound_rx, streams.clone());
-                                if accept_tx.send((dial, stream)).is_err() {
-                                    break; // owner dropped the mux; stop pumping
-                                }
-                            }
-                            Frame::Data { id, bytes } => {
-                                let tx = streams.lock().unwrap().get(&id).and_then(|h| h.inbound_tx.clone());
-                                if let Some(tx) = tx {
-                                    let _ = tx.send(bytes);
-                                }
-                                // Unknown/half-closed stream id: peer raced a Close; drop silently.
-                            }
-                            Frame::Credit { id, bytes } => {
-                                let sem = streams.lock().unwrap().get(&id).map(|h| h.send_credit.clone());
-                                if let Some(sem) = sem {
-                                    sem.add_permits(bytes as usize);
-                                }
-                            }
-                            Frame::Close { id, .. } => {
-                                // Half-close: the peer's write direction for this stream is
-                                // done. Drop (only) the inbound sender so the local reader
-                                // sees EOF once it drains what's already queued; leave the
-                                // routing entry (and send_credit) alive in case we're still
-                                // writing to them.
-                                if let Some(handle) = streams.lock().unwrap().get_mut(&id) {
-                                    handle.inbound_tx = None;
-                                }
-                            }
-                            Frame::Ping => {
-                                // Liveness only; the HTTP transport already keeps the
-                                // connection alive below this layer.
-                            }
-                        }
-                    }
-                    Ok(None) | Err(_) => break,
+            Frame::Data { id, bytes } => {
+                let tx = streams
+                    .lock()
+                    .unwrap()
+                    .get(&id)
+                    .and_then(|h| h.inbound_tx.clone());
+                if let Some(tx) = tx {
+                    let _ = tx.send(bytes);
                 }
+                // Unknown/half-closed stream id: peer raced a Close; drop silently.
+            }
+            Frame::Credit { id, bytes } => {
+                let sem = streams
+                    .lock()
+                    .unwrap()
+                    .get(&id)
+                    .map(|h| h.send_credit.clone());
+                if let Some(sem) = sem {
+                    sem.add_permits(bytes as usize);
+                }
+            }
+            Frame::Close { id, .. } => {
+                // Half-close: the peer's write direction for this stream is
+                // done. Drop (only) the inbound sender so the local reader
+                // sees EOF once it drains what's already queued; leave the
+                // routing entry (and send_credit) alive in case we're still
+                // writing to them.
+                if let Some(handle) = streams.lock().unwrap().get_mut(&id) {
+                    handle.inbound_tx = None;
+                }
+            }
+            Frame::Ping => {
+                // Liveness only; the HTTP transport already keeps the
+                // connection alive below this layer.
             }
         }
     }
@@ -428,5 +450,66 @@ mod tests {
         assert_eq!(got_b, payload_b);
         tokio::time::timeout(Duration::from_secs(5), w1).await.unwrap().unwrap();
         tokio::time::timeout(Duration::from_secs(5), w2).await.unwrap().unwrap();
+    }
+
+    /// Full-duplex bulk transfer on a single stream: both sides write a payload
+    /// several times the credit window *at the same time* while reading the
+    /// other's. Because send and receive are decoupled (Task 2), a writer
+    /// blocked on credit never stalls the reader that delivers the inbound
+    /// `Credit` frames — so this makes progress and does not deadlock. Under the
+    /// old single-task design a slow send could wedge inbound credit here.
+    #[tokio::test]
+    async fn bidirectional_throughput_does_not_deadlock() {
+        let (client_mux, server_mux) = mux_pair().await;
+
+        let client_stream = client_mux.open("duplex").await;
+        let (_dial, server_stream) =
+            tokio::time::timeout(Duration::from_secs(5), server_mux.accept())
+                .await
+                .unwrap()
+                .unwrap();
+
+        let c2s: Vec<u8> = (0..(INITIAL_CREDIT as usize * 3 + 123))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let s2c: Vec<u8> = (0..(INITIAL_CREDIT as usize * 3 + 456))
+            .map(|i| ((i * 7) % 251) as u8)
+            .collect();
+
+        async fn duplex(
+            stream: Stream,
+            to_send: Vec<u8>,
+            expect_len: usize,
+        ) -> Vec<u8> {
+            let (mut rd, mut wr) = tokio::io::split(stream);
+            let writer = tokio::spawn(async move {
+                wr.write_all(&to_send).await.unwrap();
+                wr.shutdown().await.unwrap();
+            });
+            let mut got = vec![0u8; expect_len];
+            rd.read_exact(&mut got).await.unwrap();
+            writer.await.unwrap();
+            got
+        }
+
+        let s2c_len = s2c.len();
+        let c2s_len = c2s.len();
+        let c2s_expected = c2s.clone();
+        let s2c_expected = s2c.clone();
+
+        let client = tokio::spawn(duplex(client_stream, c2s, s2c_len));
+        let server = tokio::spawn(duplex(server_stream, s2c, c2s_len));
+
+        let got_on_client = tokio::time::timeout(Duration::from_secs(10), client)
+            .await
+            .expect("client side deadlocked")
+            .unwrap();
+        let got_on_server = tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .expect("server side deadlocked")
+            .unwrap();
+
+        assert_eq!(got_on_client, s2c_expected, "server->client stream intact");
+        assert_eq!(got_on_server, c2s_expected, "client->server stream intact");
     }
 }

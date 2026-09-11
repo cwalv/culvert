@@ -33,7 +33,7 @@ use super::reliable::{
     ClientTransport, Dialer, LinkSink, LinkSource, PushResult, SessionRegistry,
     DEFAULT_SESSION_GRACE,
 };
-use super::Transport;
+use super::{Transport, TransportSink, TransportSource};
 
 /// The handler-facing per-session transport (survives `/poll` reconnects).
 pub use super::reliable::ServerTransport;
@@ -90,6 +90,9 @@ impl Transport for HttpClientTransport {
     }
     async fn recv(&mut self) -> Result<Option<Vec<u8>>> {
         self.inner.recv().await
+    }
+    fn split(self: Box<Self>) -> (Box<dyn TransportSink>, Box<dyn TransportSource>) {
+        Box::new(self.inner).split()
     }
 }
 

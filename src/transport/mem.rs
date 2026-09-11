@@ -5,7 +5,7 @@ use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use tokio::sync::mpsc;
 
-use super::Transport;
+use super::{ChannelSink, ChannelSource, Transport, TransportSink, TransportSource};
 
 pub struct MemTransport {
     tx: mpsc::Sender<Vec<u8>>,
@@ -34,5 +34,13 @@ impl Transport for MemTransport {
 
     async fn recv(&mut self) -> Result<Option<Vec<u8>>> {
         Ok(self.rx.recv().await)
+    }
+
+    fn split(self: Box<Self>) -> (Box<dyn TransportSink>, Box<dyn TransportSource>) {
+        let MemTransport { tx, rx } = *self;
+        (
+            Box::new(ChannelSink::new(tx, None)),
+            Box::new(ChannelSource::new(rx, None)),
+        )
     }
 }

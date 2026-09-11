@@ -133,9 +133,6 @@ trips byte-intact.
   `serve`/`connect`; Unix-socket integration test through the whole stack.
 
 Known gaps before production-hardening (none block a first real run):
-- **Head-of-line blocking** — one task owns the secure channel and sends
-  serially, so a slow upstream POST briefly stalls all streams' frames (incl.
-  credit). Fine for control-plane/interactive; would throttle bulk transfer.
 - **Chatty credit** (one `Credit` per read delivery) and **cooperative flow
   control** (a peer ignoring credit could grow the unbounded inbound buffer —
   acceptable since both ends are our own mutually-authenticated code).

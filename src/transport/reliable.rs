@@ -44,7 +44,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use super::Transport;
+use super::{AbortOnDrop, ChannelSink, ChannelSource, Transport, TransportSink, TransportSource};
 
 /// Cap on each side's unacked resend buffer. Sized well above the maximum
 /// in-flight the mux can produce under its own credit windows; reaching it means
@@ -243,13 +243,9 @@ pub trait Dialer: Send + Sync + 'static {
 pub struct ClientTransport {
     outbound_tx: mpsc::Sender<Vec<u8>>,
     deliver_rx: mpsc::Receiver<Vec<u8>>,
-    pump: JoinHandle<()>,
-}
-
-impl Drop for ClientTransport {
-    fn drop(&mut self) {
-        self.pump.abort();
-    }
+    /// The reconnect pump, aborted once neither this handle nor any split half
+    /// remains.
+    pump: Arc<AbortOnDrop>,
 }
 
 #[async_trait]
@@ -264,6 +260,18 @@ impl Transport for ClientTransport {
 
     async fn recv(&mut self) -> Result<Option<Vec<u8>>> {
         Ok(self.deliver_rx.recv().await)
+    }
+
+    fn split(self: Box<Self>) -> (Box<dyn TransportSink>, Box<dyn TransportSource>) {
+        let ClientTransport {
+            outbound_tx,
+            deliver_rx,
+            pump,
+        } = *self;
+        (
+            Box::new(ChannelSink::new(outbound_tx, Some(pump.clone()))),
+            Box::new(ChannelSource::new(deliver_rx, Some(pump))),
+        )
     }
 }
 
@@ -280,7 +288,7 @@ impl ClientTransport {
         ClientTransport {
             outbound_tx,
             deliver_rx,
-            pump,
+            pump: Arc::new(AbortOnDrop(pump)),
         }
     }
 }
@@ -389,6 +397,17 @@ impl Transport for ServerTransport {
 
     async fn recv(&mut self) -> Result<Option<Vec<u8>>> {
         Ok(self.deliver_rx.recv().await)
+    }
+
+    fn split(self: Box<Self>) -> (Box<dyn TransportSink>, Box<dyn TransportSource>) {
+        let ServerTransport {
+            outbound_tx,
+            deliver_rx,
+        } = *self;
+        (
+            Box::new(ChannelSink::new(outbound_tx, None)),
+            Box::new(ChannelSource::new(deliver_rx, None)),
+        )
     }
 }
 

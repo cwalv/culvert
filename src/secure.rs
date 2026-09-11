@@ -10,10 +10,12 @@
 //! Both proxies on the path (the cell's egress proxy, our nginx) see only the
 //! ciphertext this layer produces.
 
+use std::sync::{Arc, Mutex};
+
 use anyhow::{anyhow, bail, Context, Result};
 use snow::{Builder, TransportState};
 
-use crate::transport::Transport;
+use crate::transport::{Transport, TransportSink, TransportSource};
 
 pub const NOISE_PARAMS: &str = "Noise_XK_25519_ChaChaPoly_BLAKE2s";
 
@@ -118,6 +120,70 @@ impl SecureChannel {
         };
         let mut buf = vec![0u8; ciphertext.len()];
         let n = self.noise.read_message(&ciphertext, &mut buf)?;
+        buf.truncate(n);
+        Ok(Some(buf))
+    }
+
+    /// Split into independent send/receive halves that can run in separate
+    /// tasks. Noise transport mode keeps independent per-direction cipher
+    /// states, so the shared [`TransportState`] is locked only for the fast
+    /// encrypt/decrypt call and released before any transport I/O await — the
+    /// two directions never block each other on the wire.
+    pub fn into_split(self) -> (SecureWriter, SecureReader) {
+        let (sink, source) = self.transport.split();
+        let noise = Arc::new(Mutex::new(self.noise));
+        (
+            SecureWriter {
+                noise: noise.clone(),
+                sink,
+            },
+            SecureReader { noise, source },
+        )
+    }
+}
+
+/// The send half of a split [`SecureChannel`].
+pub struct SecureWriter {
+    noise: Arc<Mutex<TransportState>>,
+    sink: Box<dyn TransportSink>,
+}
+
+/// The receive half of a split [`SecureChannel`].
+pub struct SecureReader {
+    noise: Arc<Mutex<TransportState>>,
+    source: Box<dyn TransportSource>,
+}
+
+impl SecureWriter {
+    pub async fn send(&mut self, plaintext: &[u8]) -> Result<()> {
+        if plaintext.len() > NOISE_MSG_MAX - TAG_LEN {
+            bail!(
+                "message too large for one noise frame: {} bytes (max {})",
+                plaintext.len(),
+                NOISE_MSG_MAX - TAG_LEN
+            );
+        }
+        // Lock only for the encrypt; release before the transport I/O await.
+        let ciphertext = {
+            let mut noise = self.noise.lock().unwrap();
+            let mut buf = vec![0u8; plaintext.len() + TAG_LEN];
+            let n = noise.write_message(plaintext, &mut buf)?;
+            buf.truncate(n);
+            buf
+        };
+        self.sink.send(ciphertext).await
+    }
+}
+
+impl SecureReader {
+    pub async fn recv(&mut self) -> Result<Option<Vec<u8>>> {
+        let Some(ciphertext) = self.source.recv().await? else {
+            return Ok(None);
+        };
+        // Lock only for the decrypt; the transport read already happened above.
+        let mut noise = self.noise.lock().unwrap();
+        let mut buf = vec![0u8; ciphertext.len()];
+        let n = noise.read_message(&ciphertext, &mut buf)?;
         buf.truncate(n);
         Ok(Some(buf))
     }
