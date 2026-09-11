@@ -1,3 +1,5 @@
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -10,6 +12,8 @@ use crate::keys;
 use crate::mux::Mux;
 use crate::secure::SecureChannel;
 use crate::transport::http::{transport_router, ServerTransport};
+use crate::transport::ws::{ws_router, WsServerTransport};
+use crate::transport::Transport;
 
 pub async fn run(args: ServeArgs) -> Result<()> {
     // Validate keys and forwards up front so misconfiguration fails fast.
@@ -49,14 +53,32 @@ fn normalize_base(base: &str) -> String {
     trimmed.to_string()
 }
 
+/// A [`ServerTransport`] (`/poll`+`/push`, reconnectable) and a
+/// [`WsServerTransport`] (`/ws`, one connection per session) both end up here
+/// boxed as a plain [`Transport`] — the session handler (Noise + mux +
+/// forwarder) below is oblivious to which one it got.
+type SessionHandler = dyn Fn(Box<dyn Transport>) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync;
+
 fn build_router(base: &str, our_key: Vec<u8>, peer_pub: Vec<u8>, forwards: Vec<Forward>) -> Router {
-    let handler = move |t: ServerTransport| {
+    let handler: Arc<SessionHandler> = Arc::new(move |t: Box<dyn Transport>| {
         let our_key = our_key.clone();
         let peer_pub = peer_pub.clone();
         let forwards = forwards.clone();
-        async move { handle_session(t, our_key, peer_pub, forwards).await }
+        Box::pin(async move { handle_session(t, our_key, peer_pub, forwards).await })
+    });
+
+    let poll_handler = {
+        let handler = handler.clone();
+        move |t: ServerTransport| (handler)(Box::new(t))
     };
-    let routes = transport_router(handler).route("/healthz", get(healthz));
+    let ws_handler = {
+        let handler = handler.clone();
+        move |t: WsServerTransport| (handler)(Box::new(t))
+    };
+
+    let routes = transport_router(poll_handler)
+        .merge(ws_router(ws_handler))
+        .route("/healthz", get(healthz));
     if base.is_empty() {
         routes
     } else {
@@ -66,9 +88,10 @@ fn build_router(base: &str, our_key: Vec<u8>, peer_pub: Vec<u8>, forwards: Vec<F
 
 /// One client session: complete the Noise handshake, start the mux, then run
 /// both directions of the forwarder — this side's own `--forward` listeners,
-/// and dialing out for every `Open` the client sends.
-async fn handle_session(t: ServerTransport, our_key: Vec<u8>, peer_pub: Vec<u8>, forwards: Vec<Forward>) {
-    let chan = match SecureChannel::responder(Box::new(t), &our_key, &peer_pub).await {
+/// and dialing out for every `Open` the client sends. Runs identically
+/// whether the transport underneath is `/poll`+`/push` or `/ws`.
+async fn handle_session(t: Box<dyn Transport>, our_key: Vec<u8>, peer_pub: Vec<u8>, forwards: Vec<Forward>) {
+    let chan = match SecureChannel::responder(t, &our_key, &peer_pub).await {
         Ok(chan) => chan,
         Err(e) => {
             tracing::warn!("noise responder handshake failed: {e:#}");

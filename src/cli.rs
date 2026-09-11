@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -55,6 +55,11 @@ pub struct ConnectArgs {
     /// Forward spec, e.g. "unix:/local.sock => peer:unix:/remote.sock" (repeatable).
     #[arg(long = "forward")]
     pub forwards: Vec<String>,
+    /// Which transport to use. `auto` tries WebSocket first and falls back to
+    /// SSE/POST if it can't be established (proxy refuses CONNECT, WS upgrade
+    /// fails, etc).
+    #[arg(long, value_enum, default_value_t = TransportKind::Auto)]
+    pub transport: TransportKind,
 }
 
 #[derive(Args, Debug)]
@@ -62,4 +67,15 @@ pub struct KeygenArgs {
     /// Output basename; writes <out>.key (private) and <out>.pub (public).
     #[arg(short, long)]
     pub out: String,
+}
+
+/// Transport selection for `culvert connect`.
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransportKind {
+    /// Try WebSocket first, fall back to SSE/POST if it can't be established.
+    Auto,
+    /// WebSocket only; fail if it can't be established.
+    Ws,
+    /// SSE/POST only.
+    Sse,
 }
