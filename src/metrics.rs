@@ -149,10 +149,7 @@ impl Metrics {
     /// Snapshot of every known forward's summary, for periodic logging.
     pub fn all(&self) -> Vec<(String, String)> {
         let map = self.forwards.lock().expect("metrics registry poisoned");
-        let mut out: Vec<_> = map
-            .iter()
-            .map(|(k, v)| (k.clone(), v.summary()))
-            .collect();
+        let mut out: Vec<_> = map.iter().map(|(k, v)| (k.clone(), v.summary())).collect();
         out.sort_by(|a, b| a.0.cmp(&b.0));
         out
     }

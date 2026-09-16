@@ -73,7 +73,11 @@ pub const DEFAULT_SESSION_GRACE: Duration = Duration::from_secs(30);
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Segment {
     /// A sequenced payload plus a piggybacked ack of the sender's receive side.
-    Data { seq: u64, ack: u64, payload: Vec<u8> },
+    Data {
+        seq: u64,
+        ack: u64,
+        payload: Vec<u8>,
+    },
     /// A standalone acknowledgement carrying no payload.
     Ack { ack: u64 },
 }

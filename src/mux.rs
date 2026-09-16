@@ -247,7 +247,13 @@ impl Mux {
                 send_credit: send_credit.clone(),
             },
         );
-        let stream = Stream::new(id, self.write_tx.clone(), send_credit, inbound_rx, self.streams.clone());
+        let stream = Stream::new(
+            id,
+            self.write_tx.clone(),
+            send_credit,
+            inbound_rx,
+            self.streams.clone(),
+        );
         // Best-effort: if the mux loop already died the stream will simply
         // observe a closed channel on first read/write.
         let _ = self.write_tx.send(Frame::Open {
@@ -302,8 +308,13 @@ async fn reader_loop(
                         send_credit: send_credit.clone(),
                     },
                 );
-                let stream =
-                    Stream::new(id, write_tx.clone(), send_credit, inbound_rx, streams.clone());
+                let stream = Stream::new(
+                    id,
+                    write_tx.clone(),
+                    send_credit,
+                    inbound_rx,
+                    streams.clone(),
+                );
                 if accept_tx.send((dial, stream)).is_err() {
                     break; // owner dropped the mux; stop pumping
                 }
@@ -384,7 +395,10 @@ mod tests {
         let client_chan = c.expect("client handshake");
         let server_chan = s.expect("server handshake");
 
-        (Mux::start(client_chan, true), Mux::start(server_chan, false))
+        (
+            Mux::start(client_chan, true),
+            Mux::start(server_chan, false),
+        )
     }
 
     #[tokio::test]
@@ -392,10 +406,11 @@ mod tests {
         let (client_mux, server_mux) = mux_pair().await;
 
         let mut client_stream = client_mux.open("test-endpoint").await;
-        let (dial, mut server_stream) = tokio::time::timeout(Duration::from_secs(5), server_mux.accept())
-            .await
-            .expect("accept timed out")
-            .expect("accept returned None");
+        let (dial, mut server_stream) =
+            tokio::time::timeout(Duration::from_secs(5), server_mux.accept())
+                .await
+                .expect("accept timed out")
+                .expect("accept returned None");
         assert_eq!(dial, "test-endpoint");
 
         // 3x the initial window, so the writer must block at least twice on
@@ -411,10 +426,13 @@ mod tests {
         });
 
         let mut received = vec![0u8; payload.len()];
-        tokio::time::timeout(Duration::from_secs(5), server_stream.read_exact(&mut received))
-            .await
-            .expect("read timed out")
-            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            server_stream.read_exact(&mut received),
+        )
+        .await
+        .expect("read timed out")
+        .unwrap();
 
         assert_eq!(received, payload);
         tokio::time::timeout(Duration::from_secs(5), writer)
@@ -468,8 +486,14 @@ mod tests {
 
         assert_eq!(got_a, payload_a);
         assert_eq!(got_b, payload_b);
-        tokio::time::timeout(Duration::from_secs(5), w1).await.unwrap().unwrap();
-        tokio::time::timeout(Duration::from_secs(5), w2).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), w1)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), w2)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     /// Full-duplex bulk transfer on a single stream: both sides write a payload
@@ -540,8 +564,16 @@ mod tests {
         let (tx_a, rx_b) = tokio_mpsc::channel(cap);
         let (tx_b, rx_a) = tokio_mpsc::channel(cap);
         (
-            LatencyTransport { tx: tx_a, rx: rx_a, delay },
-            LatencyTransport { tx: tx_b, rx: rx_b, delay },
+            LatencyTransport {
+                tx: tx_a,
+                rx: rx_a,
+                delay,
+            },
+            LatencyTransport {
+                tx: tx_b,
+                rx: rx_b,
+                delay,
+            },
         )
     }
 

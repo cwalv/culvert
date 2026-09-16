@@ -200,10 +200,8 @@ mod tests {
         let client = crate::keys::generate().unwrap();
         let (a, b) = mem::duplex();
 
-        let client_fut =
-            SecureChannel::initiator(Box::new(a), &client.private, &server.public);
-        let server_fut =
-            SecureChannel::responder(Box::new(b), &server.private, &client.public);
+        let client_fut = SecureChannel::initiator(Box::new(a), &client.private, &server.public);
+        let server_fut = SecureChannel::responder(Box::new(b), &server.private, &client.public);
         let (c, s) = tokio::join!(client_fut, server_fut);
         let mut client_chan = c.expect("client handshake");
         let mut server_chan = s.expect("server handshake");
@@ -225,11 +223,12 @@ mod tests {
         let (a, b) = mem::duplex();
 
         // client uses its real key, but the server pins a different one.
-        let client_fut =
-            SecureChannel::initiator(Box::new(a), &client.private, &server.public);
-        let server_fut =
-            SecureChannel::responder(Box::new(b), &server.private, &attacker.public);
+        let client_fut = SecureChannel::initiator(Box::new(a), &client.private, &server.public);
+        let server_fut = SecureChannel::responder(Box::new(b), &server.private, &attacker.public);
         let (_c, s) = tokio::join!(client_fut, server_fut);
-        assert!(s.is_err(), "server must reject a client whose key is not pinned");
+        assert!(
+            s.is_err(),
+            "server must reject a client whose key is not pinned"
+        );
     }
 }

@@ -40,7 +40,11 @@ pub async fn run(args: ServeArgs) -> Result<()> {
         "culvert serve: listening (noise + mux + forwarder wired)"
     );
     for f in &forwards {
-        tracing::info!("  forward: listen {:?} => peer dials {:?}", f.listen, f.dial_on_peer);
+        tracing::info!(
+            "  forward: listen {:?} => peer dials {:?}",
+            f.listen,
+            f.dial_on_peer
+        );
     }
 
     axum::serve(listener, app).await.context("axum serve")?;
@@ -57,7 +61,8 @@ fn normalize_base(base: &str) -> String {
 /// [`WsServerTransport`] (`/ws`, one connection per session) both end up here
 /// boxed as a plain [`Transport`] — the session handler (Noise + mux +
 /// forwarder) below is oblivious to which one it got.
-type SessionHandler = dyn Fn(Box<dyn Transport>) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync;
+type SessionHandler =
+    dyn Fn(Box<dyn Transport>) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync;
 
 fn build_router(base: &str, our_key: Vec<u8>, peer_pub: Vec<u8>, forwards: Vec<Forward>) -> Router {
     let handler: Arc<SessionHandler> = Arc::new(move |t: Box<dyn Transport>| {
@@ -90,7 +95,12 @@ fn build_router(base: &str, our_key: Vec<u8>, peer_pub: Vec<u8>, forwards: Vec<F
 /// both directions of the forwarder — this side's own `--forward` listeners,
 /// and dialing out for every `Open` the client sends. Runs identically
 /// whether the transport underneath is `/poll`+`/push` or `/ws`.
-async fn handle_session(t: Box<dyn Transport>, our_key: Vec<u8>, peer_pub: Vec<u8>, forwards: Vec<Forward>) {
+async fn handle_session(
+    t: Box<dyn Transport>,
+    our_key: Vec<u8>,
+    peer_pub: Vec<u8>,
+    forwards: Vec<Forward>,
+) {
     let chan = match SecureChannel::responder(t, &our_key, &peer_pub).await {
         Ok(chan) => chan,
         Err(e) => {
@@ -99,14 +109,18 @@ async fn handle_session(t: Box<dyn Transport>, our_key: Vec<u8>, peer_pub: Vec<u
         }
     };
     let mux = Arc::new(Mux::start(chan, false));
-    let listen_side = forward::run_listen_side(mux.clone(), forwards);
-    let accept_side = forward::run_accept_side(mux);
-    let (listen_res, accept_res) = tokio::join!(listen_side, accept_side);
-    if let Err(e) = listen_res {
-        tracing::warn!("forward listen side ended: {e:#}");
-    }
-    if let Err(e) = accept_res {
-        tracing::warn!("forward accept side ended: {e:#}");
+    // select! (not join!): when this client's mux tears down the accept side
+    // returns, and cancelling the listen side closes this session's forward
+    // listeners with it. join! would leave a disconnected client's listen side
+    // accepting (and probing) against a dead mux forever, leaking one
+    // forwarder per departed session.
+    let res = tokio::select! {
+        r = forward::run_listen_side(mux.clone(), forwards) => r.map(|()| "listen"),
+        r = forward::run_accept_side(mux) => r.map(|()| "accept"),
+    };
+    match res {
+        Ok(side) => tracing::debug!("session ended ({side} side returned)"),
+        Err(e) => tracing::warn!("forward side ended: {e:#}"),
     }
 }
 

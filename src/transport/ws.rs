@@ -172,8 +172,10 @@ async fn client_writer<S>(
 /// Forwards inbound binary frames upward; drops other frame types (Ping/Pong
 /// are answered automatically at the protocol level; Text/Close are not
 /// transport messages) and ends the pump on close or error.
-async fn client_reader<S>(mut read: SplitStream<WebSocketStream<S>>, deliver_tx: mpsc::Sender<Vec<u8>>)
-where
+async fn client_reader<S>(
+    mut read: SplitStream<WebSocketStream<S>>,
+    deliver_tx: mpsc::Sender<Vec<u8>>,
+) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     while let Some(msg) = read.next().await {
@@ -288,7 +290,10 @@ async fn connect_via_proxy(proxy_url: &str, host: &str, port: u16) -> Result<Tcp
     let status_line = buf.split(|&b| b == b'\n').next().unwrap_or(&[]);
     let status_line = String::from_utf8_lossy(status_line);
     if !status_line.contains("200") {
-        bail!("proxy CONNECT to {host}:{port} failed: {}", status_line.trim());
+        bail!(
+            "proxy CONNECT to {host}:{port} failed: {}",
+            status_line.trim()
+        );
     }
     Ok(stream)
 }
@@ -391,9 +396,16 @@ impl Transport for WsServerTransport {
 /// Drains outbound app messages onto the wire as binary frames. The server
 /// sends no keepalive of its own — only the client dials out through the
 /// egress proxy that needs one.
-async fn server_writer(mut write: SplitSink<WebSocket, AxumMessage>, mut outbound_rx: mpsc::Receiver<Vec<u8>>) {
+async fn server_writer(
+    mut write: SplitSink<WebSocket, AxumMessage>,
+    mut outbound_rx: mpsc::Receiver<Vec<u8>>,
+) {
     while let Some(payload) = outbound_rx.recv().await {
-        if write.send(AxumMessage::Binary(payload.into())).await.is_err() {
+        if write
+            .send(AxumMessage::Binary(payload.into()))
+            .await
+            .is_err()
+        {
             return;
         }
     }

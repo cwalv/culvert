@@ -255,12 +255,11 @@ async fn poll(
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let attachment = registry.attach(&q.sid, q.ack);
     let guard = attachment.guard; // dropped when the SSE stream is dropped
-    let stream =
-        tokio_stream::wrappers::ReceiverStream::new(attachment.sink_rx).map(move |seg| {
-            // Hold the detach guard alive for the life of the stream.
-            let _ = &guard;
-            Ok(Event::default().data(BASE64.encode(&seg)))
-        });
+    let stream = tokio_stream::wrappers::ReceiverStream::new(attachment.sink_rx).map(move |seg| {
+        // Hold the detach guard alive for the life of the stream.
+        let _ = &guard;
+        Ok(Event::default().data(BASE64.encode(&seg)))
+    });
     Sse::new(stream).keep_alive(
         KeepAlive::new()
             .interval(Duration::from_secs(KEEPALIVE_SECS))

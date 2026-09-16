@@ -87,8 +87,7 @@ pub async fn bind_listener(ep: &Endpoint) -> Result<Listener> {
     match ep {
         Endpoint::Unix(path) => {
             let _ = std::fs::remove_file(path);
-            let listener =
-                UnixListener::bind(path).with_context(|| format!("bind unix {path}"))?;
+            let listener = UnixListener::bind(path).with_context(|| format!("bind unix {path}"))?;
             Ok(Listener::Unix(listener))
         }
         Endpoint::Tcp(hostport) => {
@@ -139,13 +138,21 @@ pub async fn dial(ep: &Endpoint) -> Result<Box<dyn Socket>> {
 /// life of the process (or until every listener errors out).
 ///
 /// Also records per-forward telemetry (connections, bytes) and, per forward,
-/// spawns an idle-gated dial-check probe (see [`spawn_idle_probe`]).
+/// runs an idle-gated dial-check probe (see [`idle_probe`]).
 pub async fn run_listen_side(mux: Arc<Mux>, forwards: Vec<Forward>) -> Result<()> {
+    // Callers select! this against the accept side, where the first future to
+    // finish ends the session — so with nothing to listen on, pend forever
+    // rather than return.
     if forwards.is_empty() {
-        return Ok(());
+        std::future::pending::<()>().await;
     }
     spawn_telemetry_logger();
-    let mut tasks = Vec::with_capacity(forwards.len());
+    // A JoinSet (not detached spawns) so that dropping this future — e.g. the
+    // reconnect loop cancelling a dead session's forwarder — aborts the accept
+    // loops and idle probes with it, closing the listeners and releasing the
+    // dead mux. Detached tasks here would leak per reconnect and keep probing
+    // a torn-down mux.
+    let mut tasks = tokio::task::JoinSet::new();
     for fwd in forwards {
         let listener = bind_listener(&fwd.listen).await?;
         let mux = mux.clone();
@@ -155,9 +162,9 @@ pub async fn run_listen_side(mux: Arc<Mux>, forwards: Vec<Forward>) -> Result<()
         // no live connection. Real traffic (on_open/on_close) suppresses it, so
         // it adds no traffic except in quiet times.
         if probe_enabled() {
-            spawn_idle_probe(mux.clone(), dial_spec.clone(), stat);
+            tasks.spawn(idle_probe(mux.clone(), dial_spec.clone(), stat));
         }
-        tasks.push(tokio::spawn(async move {
+        tasks.spawn(async move {
             loop {
                 let sock = match listener.accept().await {
                     Ok(sock) => sock,
@@ -181,11 +188,9 @@ pub async fn run_listen_side(mux: Arc<Mux>, forwards: Vec<Forward>) -> Result<()
                     }
                 });
             }
-        }));
+        });
     }
-    for task in tasks {
-        let _ = task.await;
-    }
+    while tasks.join_next().await.is_some() {}
     Ok(())
 }
 
@@ -246,7 +251,9 @@ fn env_secs(key: &str, default: u64) -> u64 {
 
 /// Idle dial-check probing is on by default; `CULVERT_PROBE=0` disables it.
 fn probe_enabled() -> bool {
-    std::env::var("CULVERT_PROBE").map(|v| v != "0").unwrap_or(true)
+    std::env::var("CULVERT_PROBE")
+        .map(|v| v != "0")
+        .unwrap_or(true)
 }
 
 /// Map a dial error to a compact class for telemetry.
@@ -272,11 +279,11 @@ fn classify_dial_error(e: &anyhow::Error) -> String {
 /// `probe:<spec>` stream; the peer dials the target and returns a status payload.
 /// Records the result and warns on failure. Adds no traffic while the forward is
 /// in use.
-fn spawn_idle_probe(mux: Arc<Mux>, dial_spec: String, stat: &'static metrics::ForwardStat) {
+async fn idle_probe(mux: Arc<Mux>, dial_spec: String, stat: &'static metrics::ForwardStat) {
     let idle = Duration::from_secs(env_secs("CULVERT_PROBE_IDLE_SECS", 60));
     let interval = Duration::from_secs(env_secs("CULVERT_PROBE_INTERVAL_SECS", 20).max(1));
     let timeout = Duration::from_secs(env_secs("CULVERT_PROBE_TIMEOUT_SECS", 10).max(1));
-    tokio::spawn(async move {
+    {
         loop {
             tokio::time::sleep(interval).await;
             if !stat.is_idle(idle) {
@@ -305,7 +312,7 @@ fn spawn_idle_probe(mux: Arc<Mux>, dial_spec: String, stat: &'static metrics::Fo
             }
             stat.on_probe(&result);
         }
-    });
+    }
 }
 
 /// Start the periodic per-forward telemetry logger once per process.
