@@ -1,9 +1,11 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 
+use crate::metrics;
 use crate::mux::Mux;
 
 /// A forwardable endpoint: a Unix-domain socket path or a TCP host:port.
@@ -135,15 +137,26 @@ pub async fn dial(ep: &Endpoint) -> Result<Box<dyn Socket>> {
 /// accepted connection, open a mux stream telling the peer to dial
 /// `dial_on_peer`, and relay bytes until either side closes. Runs for the
 /// life of the process (or until every listener errors out).
+///
+/// Also records per-forward telemetry (connections, bytes) and, per forward,
+/// spawns an idle-gated dial-check probe (see [`spawn_idle_probe`]).
 pub async fn run_listen_side(mux: Arc<Mux>, forwards: Vec<Forward>) -> Result<()> {
     if forwards.is_empty() {
         return Ok(());
     }
+    spawn_telemetry_logger();
     let mut tasks = Vec::with_capacity(forwards.len());
     for fwd in forwards {
         let listener = bind_listener(&fwd.listen).await?;
         let mux = mux.clone();
         let dial_spec = fwd.dial_on_peer.to_spec();
+        let stat = metrics::registry().forward(&dial_spec);
+        // Idle-gated active dial-check: fills the silence when this forward has
+        // no live connection. Real traffic (on_open/on_close) suppresses it, so
+        // it adds no traffic except in quiet times.
+        if probe_enabled() {
+            spawn_idle_probe(mux.clone(), dial_spec.clone(), stat);
+        }
         tasks.push(tokio::spawn(async move {
             loop {
                 let sock = match listener.accept().await {
@@ -156,10 +169,15 @@ pub async fn run_listen_side(mux: Arc<Mux>, forwards: Vec<Forward>) -> Result<()
                 let mux = mux.clone();
                 let dial_spec = dial_spec.clone();
                 tokio::spawn(async move {
+                    stat.on_open();
                     let mut stream = mux.open(dial_spec).await;
                     let mut sock = sock;
-                    if let Err(e) = tokio::io::copy_bidirectional(&mut sock, &mut stream).await {
-                        tracing::debug!("forward relay ended: {e:#}");
+                    match tokio::io::copy_bidirectional(&mut sock, &mut stream).await {
+                        Ok((to_peer, from_peer)) => stat.on_close(to_peer, from_peer),
+                        Err(e) => {
+                            tracing::debug!("forward relay ended: {e:#}");
+                            stat.on_close(0, 0);
+                        }
                     }
                 });
             }
@@ -174,9 +192,26 @@ pub async fn run_listen_side(mux: Arc<Mux>, forwards: Vec<Forward>) -> Result<()
 /// Run the accepting side: for every peer-initiated `Open`, dial the
 /// requested endpoint locally and relay bytes until either side closes.
 /// Returns once the mux itself is torn down (peer disconnected).
+///
+/// A dial spec prefixed `probe:` is an idle dial-check: dial the target, report
+/// reachability as a short status payload (`ok` / `err:<class>`), and do NOT
+/// relay. The non-probe relay path below is unchanged.
 pub async fn run_accept_side(mux: Arc<Mux>) -> Result<()> {
+    spawn_telemetry_logger();
     while let Some((dial_spec, mut stream)) = mux.accept().await {
         tokio::spawn(async move {
+            if let Some(real) = dial_spec.strip_prefix("probe:") {
+                let status = match Endpoint::parse(real) {
+                    Ok(ep) => match dial(&ep).await {
+                        Ok(_sock) => "ok".to_string(), // reachable; drop sock -> close
+                        Err(e) => format!("err:{}", classify_dial_error(&e)),
+                    },
+                    Err(_) => "err:parse".to_string(),
+                };
+                let _ = stream.write_all(status.as_bytes()).await;
+                let _ = stream.shutdown().await;
+                return;
+            }
             let ep = match Endpoint::parse(&dial_spec) {
                 Ok(ep) => ep,
                 Err(e) => {
@@ -184,10 +219,13 @@ pub async fn run_accept_side(mux: Arc<Mux>) -> Result<()> {
                     return;
                 }
             };
+            let stat = metrics::registry().forward(&dial_spec);
             let mut sock = match dial(&ep).await {
                 Ok(sock) => sock,
                 Err(e) => {
+                    let reason = classify_dial_error(&e);
                     tracing::warn!("dial {dial_spec} failed: {e:#}");
+                    stat.on_dial_failure(&reason);
                     return;
                 }
             };
@@ -197,6 +235,99 @@ pub async fn run_accept_side(mux: Arc<Mux>) -> Result<()> {
         });
     }
     Ok(())
+}
+
+fn env_secs(key: &str, default: u64) -> u64 {
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+/// Idle dial-check probing is on by default; `CULVERT_PROBE=0` disables it.
+fn probe_enabled() -> bool {
+    std::env::var("CULVERT_PROBE").map(|v| v != "0").unwrap_or(true)
+}
+
+/// Map a dial error to a compact class for telemetry.
+fn classify_dial_error(e: &anyhow::Error) -> String {
+    if let Some(io) = e.root_cause().downcast_ref::<std::io::Error>() {
+        use std::io::ErrorKind::*;
+        return match io.kind() {
+            ConnectionRefused => "refused",
+            TimedOut => "timeout",
+            NotFound => "notfound",
+            ConnectionReset => "reset",
+            PermissionDenied => "denied",
+            AddrNotAvailable => "addrunavail",
+            _ => "other",
+        }
+        .to_string();
+    }
+    "other".to_string()
+}
+
+/// Per-forward idle-gated dial-check. Every `CULVERT_PROBE_INTERVAL_SECS`, if the
+/// forward has had no live connection for `CULVERT_PROBE_IDLE_SECS`, open a
+/// `probe:<spec>` stream; the peer dials the target and returns a status payload.
+/// Records the result and warns on failure. Adds no traffic while the forward is
+/// in use.
+fn spawn_idle_probe(mux: Arc<Mux>, dial_spec: String, stat: &'static metrics::ForwardStat) {
+    let idle = Duration::from_secs(env_secs("CULVERT_PROBE_IDLE_SECS", 60));
+    let interval = Duration::from_secs(env_secs("CULVERT_PROBE_INTERVAL_SECS", 20).max(1));
+    let timeout = Duration::from_secs(env_secs("CULVERT_PROBE_TIMEOUT_SECS", 10).max(1));
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(interval).await;
+            if !stat.is_idle(idle) {
+                continue;
+            }
+            let mut s = mux.open(format!("probe:{dial_spec}")).await;
+            let mut buf = Vec::new();
+            let result = match tokio::time::timeout(timeout, s.read_to_end(&mut buf)).await {
+                Ok(Ok(_)) => {
+                    let status = String::from_utf8_lossy(&buf);
+                    if status.is_empty() {
+                        "err:noresponse".to_string()
+                    } else {
+                        status.into_owned()
+                    }
+                }
+                Ok(Err(_)) => "err:io".to_string(),
+                Err(_) => "err:timeout".to_string(),
+            };
+            if result == "ok" {
+                tracing::debug!("forward probe {dial_spec}: ok");
+            } else {
+                tracing::warn!(
+                    "forward probe {dial_spec}: {result} (target unreachable while forward idle)"
+                );
+            }
+            stat.on_probe(&result);
+        }
+    });
+}
+
+/// Start the periodic per-forward telemetry logger once per process.
+fn spawn_telemetry_logger() {
+    use std::sync::OnceLock;
+    static STARTED: OnceLock<()> = OnceLock::new();
+    if STARTED.set(()).is_err() {
+        return; // already started
+    }
+    let secs = env_secs("CULVERT_TELEMETRY_SECS", 60);
+    if secs == 0 {
+        return;
+    }
+    tokio::spawn(async move {
+        let period = Duration::from_secs(secs);
+        loop {
+            tokio::time::sleep(period).await;
+            for (spec, summary) in metrics::registry().all() {
+                tracing::info!(forward = %spec, "telemetry: {summary}");
+            }
+        }
+    });
 }
 
 #[cfg(test)]

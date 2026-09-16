@@ -7,6 +7,7 @@ pub mod cli;
 pub mod connect;
 pub mod forward;
 pub mod keys;
+pub mod metrics;
 pub mod mux;
 pub mod proto;
 pub mod secure;
