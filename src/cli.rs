@@ -40,6 +40,11 @@ pub struct ServeArgs {
     /// Forward spec, e.g. "unix:/local.sock => peer:unix:/remote.sock" (repeatable).
     #[arg(long = "forward")]
     pub forwards: Vec<String>,
+    /// Endpoint the peer may ask this side to dial, e.g. "tcp:127.0.0.1:3000"
+    /// or "unix:/run/app.sock" (repeatable). Deny by default: with none given,
+    /// every peer-requested dial is refused.
+    #[arg(long = "allow-dial")]
+    pub allow_dial: Vec<String>,
 }
 
 #[derive(Args, Debug)]
@@ -55,6 +60,11 @@ pub struct ConnectArgs {
     /// Forward spec, e.g. "unix:/local.sock => peer:unix:/remote.sock" (repeatable).
     #[arg(long = "forward")]
     pub forwards: Vec<String>,
+    /// Endpoint the peer may ask this side to dial, e.g. "tcp:127.0.0.1:3000"
+    /// or "unix:/run/app.sock" (repeatable). Deny by default: with none given,
+    /// every peer-requested dial is refused.
+    #[arg(long = "allow-dial")]
+    pub allow_dial: Vec<String>,
     /// Which transport to use. `auto` tries WebSocket first and falls back to
     /// SSE/POST if it can't be established (proxy refuses CONNECT, WS upgrade
     /// fails, etc).

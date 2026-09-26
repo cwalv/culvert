@@ -42,6 +42,38 @@ impl Endpoint {
     }
 }
 
+/// The endpoints this side's accept path may dial on the peer's behalf.
+///
+/// Deny by default. The peer is authenticated (Noise), not trusted: an agent
+/// on the far end processes adversarial data and can be steered, and it holds
+/// its key legitimately. So a tunnel grants exactly the listed endpoints —
+/// never "anything this host can reach" (a Docker socket, the LAN, ...).
+/// Matching is exact on the parsed endpoint: `tcp:localhost:3000` does not
+/// match an allowed `tcp:127.0.0.1:3000`, and no unix path is normalized.
+#[derive(Debug, Clone, Default)]
+pub struct DialPolicy {
+    allowed: Vec<Endpoint>,
+}
+
+impl DialPolicy {
+    /// Parse `--allow-dial` specs (`unix:/path` or `tcp:host:port`).
+    pub fn parse(specs: &[String]) -> Result<Self> {
+        let allowed = specs
+            .iter()
+            .map(|s| Endpoint::parse(s.trim()).with_context(|| format!("--allow-dial '{s}'")))
+            .collect::<Result<_>>()?;
+        Ok(DialPolicy { allowed })
+    }
+
+    pub fn allows(&self, ep: &Endpoint) -> bool {
+        self.allowed.contains(ep)
+    }
+
+    pub fn allowed(&self) -> &[Endpoint] {
+        &self.allowed
+    }
+}
+
 /// A single forward: this side binds a listener at `listen`, and for each
 /// accepted connection the peer dials `dial_on_peer` on its side.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -198,15 +230,24 @@ pub async fn run_listen_side(mux: Arc<Mux>, forwards: Vec<Forward>) -> Result<()
 /// requested endpoint locally and relay bytes until either side closes.
 /// Returns once the mux itself is torn down (peer disconnected).
 ///
+/// Only endpoints `policy` allows are dialed; any other request is refused
+/// (the stream is dropped, closing it) before anything local is touched.
+///
 /// A dial spec prefixed `probe:` is an idle dial-check: dial the target, report
 /// reachability as a short status payload (`ok` / `err:<class>`), and do NOT
-/// relay. The non-probe relay path below is unchanged.
-pub async fn run_accept_side(mux: Arc<Mux>) -> Result<()> {
+/// relay. Probes obey the same policy (`err:denied`), so they can't be used to
+/// map what this host can reach.
+pub async fn run_accept_side(mux: Arc<Mux>, policy: Arc<DialPolicy>) -> Result<()> {
     spawn_telemetry_logger();
     while let Some((dial_spec, mut stream)) = mux.accept().await {
+        let policy = policy.clone();
         tokio::spawn(async move {
             if let Some(real) = dial_spec.strip_prefix("probe:") {
                 let status = match Endpoint::parse(real) {
+                    Ok(ep) if !policy.allows(&ep) => {
+                        tracing::warn!("refused probe of non-allowed endpoint '{real}'");
+                        "err:denied".to_string()
+                    }
                     Ok(ep) => match dial(&ep).await {
                         Ok(_sock) => "ok".to_string(), // reachable; drop sock -> close
                         Err(e) => format!("err:{}", classify_dial_error(&e)),
@@ -224,6 +265,13 @@ pub async fn run_accept_side(mux: Arc<Mux>) -> Result<()> {
                     return;
                 }
             };
+            if !policy.allows(&ep) {
+                // One shared stat, not one per requested spec: a peer choosing
+                // arbitrary specs must not grow the registry.
+                tracing::warn!("refused dial of non-allowed endpoint '{dial_spec}'");
+                metrics::registry().forward("denied").on_dial_failure("denied");
+                return;
+            }
             let stat = metrics::registry().forward(&dial_spec);
             let mut sock = match dial(&ep).await {
                 Ok(sock) => sock,
@@ -340,6 +388,38 @@ fn spawn_telemetry_logger() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dial_policy_denies_by_default() {
+        let p = DialPolicy::parse(&[]).unwrap();
+        assert!(!p.allows(&Endpoint::Tcp("127.0.0.1:3000".into())));
+        assert!(!p.allows(&Endpoint::Unix("/var/run/docker.sock".into())));
+    }
+
+    #[test]
+    fn dial_policy_matches_exactly() {
+        let p = DialPolicy::parse(&[
+            "tcp:127.0.0.1:3000".to_string(),
+            " unix:/tmp/chost-sink.sock ".to_string(),
+        ])
+        .unwrap();
+        assert!(p.allows(&Endpoint::Tcp("127.0.0.1:3000".into())));
+        assert!(p.allows(&Endpoint::Unix("/tmp/chost-sink.sock".into())));
+        // Same service, different spelling: not allowed.
+        assert!(!p.allows(&Endpoint::Tcp("localhost:3000".into())));
+        assert!(!p.allows(&Endpoint::Tcp("127.0.0.1:3001".into())));
+        // No path normalization: traversal to another socket is not a match.
+        assert!(!p.allows(&Endpoint::Unix("/tmp/../var/run/docker.sock".into())));
+        assert!(!p.allows(&Endpoint::Unix("/tmp/chost-sink.sock/".into())));
+        // Kind matters.
+        assert!(!p.allows(&Endpoint::Unix("127.0.0.1:3000".into())));
+    }
+
+    #[test]
+    fn dial_policy_rejects_bad_specs() {
+        assert!(DialPolicy::parse(&["docker.sock".to_string()]).is_err());
+        assert!(DialPolicy::parse(&["tcp:nohostport".to_string()]).is_err());
+    }
 
     #[test]
     fn parses_unix_to_peer_unix() {

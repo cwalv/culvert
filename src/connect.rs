@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 
 use crate::cli::{ConnectArgs, TransportKind};
-use crate::forward::{self, Forward};
+use crate::forward::{self, DialPolicy, Forward};
 use crate::keys;
 use crate::mux::Mux;
 use crate::secure::SecureChannel;
@@ -29,9 +29,11 @@ pub async fn run(args: ConnectArgs) -> Result<()> {
         .iter()
         .map(|s| Forward::parse(s))
         .collect::<Result<_>>()?;
+    let policy = Arc::new(DialPolicy::parse(&args.allow_dial)?);
+    crate::serve::log_dial_policy(&policy);
 
     if !reconnect_enabled() {
-        return run_session(&args, &our_key, &peer_pub, forwards).await;
+        return run_session(&args, &our_key, &peer_pub, forwards, policy).await;
     }
 
     let min_backoff = Duration::from_millis(500);
@@ -39,7 +41,7 @@ pub async fn run(args: ConnectArgs) -> Result<()> {
     let mut backoff = min_backoff;
     loop {
         let started = Instant::now();
-        match run_session(&args, &our_key, &peer_pub, forwards.clone()).await {
+        match run_session(&args, &our_key, &peer_pub, forwards.clone(), policy.clone()).await {
             Ok(()) => tracing::warn!("culvert connect: tunnel dropped"),
             Err(e) => tracing::warn!("culvert connect: session failed: {e:#}"),
         }
@@ -61,6 +63,7 @@ async fn run_session(
     our_key: &[u8],
     peer_pub: &[u8],
     forwards: Vec<Forward>,
+    policy: Arc<DialPolicy>,
 ) -> Result<()> {
     let (transport, selected): (Box<dyn Transport>, &str) = match args.transport {
         TransportKind::Ws => (
@@ -109,7 +112,7 @@ async fn run_session(
     // aborts the accept loops and probes, closing the local listeners) so the
     // reconnect loop can re-dial and rebind cleanly.
     tokio::select! {
-        r = forward::run_accept_side(mux.clone()) => r.context("forward accept side"),
+        r = forward::run_accept_side(mux.clone(), policy) => r.context("forward accept side"),
         r = forward::run_listen_side(mux.clone(), forwards) => r.context("forward listen side"),
     }
 }

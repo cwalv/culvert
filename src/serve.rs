@@ -7,7 +7,7 @@ use axum::routing::get;
 use axum::Router;
 
 use crate::cli::ServeArgs;
-use crate::forward::{self, Forward};
+use crate::forward::{self, DialPolicy, Forward};
 use crate::keys;
 use crate::mux::Mux;
 use crate::secure::SecureChannel;
@@ -24,9 +24,10 @@ pub async fn run(args: ServeArgs) -> Result<()> {
         .iter()
         .map(|s| Forward::parse(s))
         .collect::<Result<_>>()?;
+    let policy = Arc::new(DialPolicy::parse(&args.allow_dial)?);
 
     let base = normalize_base(&args.base_path);
-    let app = build_router(&base, our_key, peer_pub, forwards.clone());
+    let app = build_router(&base, our_key, peer_pub, forwards.clone(), policy.clone());
 
     let listener = tokio::net::TcpListener::bind(&args.listen)
         .await
@@ -46,6 +47,7 @@ pub async fn run(args: ServeArgs) -> Result<()> {
             f.dial_on_peer
         );
     }
+    log_dial_policy(&policy);
 
     axum::serve(listener, app).await.context("axum serve")?;
     Ok(())
@@ -64,12 +66,19 @@ fn normalize_base(base: &str) -> String {
 type SessionHandler =
     dyn Fn(Box<dyn Transport>) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync;
 
-fn build_router(base: &str, our_key: Vec<u8>, peer_pub: Vec<u8>, forwards: Vec<Forward>) -> Router {
+fn build_router(
+    base: &str,
+    our_key: Vec<u8>,
+    peer_pub: Vec<u8>,
+    forwards: Vec<Forward>,
+    policy: Arc<DialPolicy>,
+) -> Router {
     let handler: Arc<SessionHandler> = Arc::new(move |t: Box<dyn Transport>| {
         let our_key = our_key.clone();
         let peer_pub = peer_pub.clone();
         let forwards = forwards.clone();
-        Box::pin(async move { handle_session(t, our_key, peer_pub, forwards).await })
+        let policy = policy.clone();
+        Box::pin(async move { handle_session(t, our_key, peer_pub, forwards, policy).await })
     });
 
     let poll_handler = {
@@ -100,6 +109,7 @@ async fn handle_session(
     our_key: Vec<u8>,
     peer_pub: Vec<u8>,
     forwards: Vec<Forward>,
+    policy: Arc<DialPolicy>,
 ) {
     let chan = match SecureChannel::responder(t, &our_key, &peer_pub).await {
         Ok(chan) => chan,
@@ -116,11 +126,22 @@ async fn handle_session(
     // forwarder per departed session.
     let res = tokio::select! {
         r = forward::run_listen_side(mux.clone(), forwards) => r.map(|()| "listen"),
-        r = forward::run_accept_side(mux) => r.map(|()| "accept"),
+        r = forward::run_accept_side(mux, policy) => r.map(|()| "accept"),
     };
     match res {
         Ok(side) => tracing::debug!("session ended ({side} side returned)"),
         Err(e) => tracing::warn!("forward side ended: {e:#}"),
+    }
+}
+
+/// Log what the peer may dial here; an empty policy refuses every request,
+/// which is correct for a side with nothing to expose but worth saying.
+pub(crate) fn log_dial_policy(policy: &DialPolicy) {
+    if policy.allowed().is_empty() {
+        tracing::warn!("no --allow-dial: every peer-requested dial will be refused");
+    }
+    for ep in policy.allowed() {
+        tracing::info!("  allow-dial: {}", ep.to_spec());
     }
 }
 
