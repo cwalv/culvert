@@ -235,8 +235,10 @@ pub async fn run_listen_side(mux: Arc<Mux>, forwards: Vec<Forward>) -> Result<()
 ///
 /// A dial spec prefixed `probe:` is an idle dial-check: dial the target, report
 /// reachability as a short status payload (`ok` / `err:<class>`), and do NOT
-/// relay. Probes obey the same policy (`err:denied`), so they can't be used to
-/// map what this host can reach.
+/// relay. Probes obey the same policy (`err:notallowed`), so they can't be used
+/// to map what this host can reach. `err:notallowed` is deliberately distinct
+/// from `err:denied`, which is the OS refusing the dial (EACCES) on an allowed
+/// endpoint — the two mean opposite fixes.
 pub async fn run_accept_side(mux: Arc<Mux>, policy: Arc<DialPolicy>) -> Result<()> {
     spawn_telemetry_logger();
     while let Some((dial_spec, mut stream)) = mux.accept().await {
@@ -246,7 +248,7 @@ pub async fn run_accept_side(mux: Arc<Mux>, policy: Arc<DialPolicy>) -> Result<(
                 let status = match Endpoint::parse(real) {
                     Ok(ep) if !policy.allows(&ep) => {
                         tracing::warn!("refused probe of non-allowed endpoint '{real}'");
-                        "err:denied".to_string()
+                        "err:notallowed".to_string()
                     }
                     Ok(ep) => match dial(&ep).await {
                         Ok(_sock) => "ok".to_string(), // reachable; drop sock -> close
@@ -269,7 +271,7 @@ pub async fn run_accept_side(mux: Arc<Mux>, policy: Arc<DialPolicy>) -> Result<(
                 // One shared stat, not one per requested spec: a peer choosing
                 // arbitrary specs must not grow the registry.
                 tracing::warn!("refused dial of non-allowed endpoint '{dial_spec}'");
-                metrics::registry().forward("denied").on_dial_failure("denied");
+                metrics::registry().forward("notallowed").on_dial_failure("notallowed");
                 return;
             }
             let stat = metrics::registry().forward(&dial_spec);
