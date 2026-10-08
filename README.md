@@ -40,8 +40,9 @@ other procs ──▶ /tmp/x.sock      [culvert serve]      this box, behind ngi
 2. **Secure channel** — `Noise_XK_25519_ChaChaPoly_BLAKE2s`: each side pins the
    other's static public key (mutual auth) with ephemeral forward secrecy. The
    proxies see only ciphertext. *[M1 ✓]*
-3. **Mux** — per-stream `Open / Data / Credit / Close` + `Ping` keepalive (~8s),
-   with credit-based backpressure. *[M3]*
+3. **Mux** — per-stream `Open / Data / Credit / Close` with credit-based
+   backpressure, plus a `Ping` both ways every 4s: a peer silent for 12s is
+   declared dead and every forwarded connection is closed. *[M3]*
 4. **Forwarder** — binds listeners, maps each connection to a stream, dials the
    target endpoint on the peer. *[M4]*
 

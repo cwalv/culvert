@@ -13,8 +13,10 @@ problem: a process in a **locked-down cell** that can only egress through an
 (b) MITM-terminates TLS, and (c) accepts **no inbound** connections.
 
 Those three constraints explain every design choice below — keep them in mind:
-- **~10s silence cutoff** → the held SSE stream emits a keepalive comment every
-  **8s**; a silent hold gets finalized by the proxy with a premature `200`.
+- **~10s silence cutoff** → the mux sends a `Ping` both ways every **4s**, the
+  client's WebSocket pings every 4s, and the held SSE stream emits a keepalive
+  comment every **8s**; a silent hold gets finalized by the proxy with a
+  premature `200`.
 - **TLS is MITM'd** → confidentiality comes from the Noise layer *inside* the
   HTTP body, never from the outer TLS.
 - **No inbound** → the cell is always the client and dials out; the server pushes
@@ -22,9 +24,10 @@ Those three constraints explain every design choice below — keep them in mind:
 
 ## Hard rules
 
-- Work ONLY in this repo (`/home/cwa/culvert`). It is a **standalone git repo** —
-  do NOT use beads/`bd`, `rwv`, or touch anything under `~/workweaves` or
-  `~/primaryweave`. It will be relocated into another project later.
+- The repo lives in the project-aop weave (`github/cwalv/culvert` inside a
+  project-aop workweave). Work ONLY in the worktree you were given; never touch
+  `/home/cwa/culvert` (a legacy clone) or any other workweave. Tracker and
+  weave operations (`bd`, `rwv`) belong to the session that dispatched you.
 - **Never** use `git --force`, `git ... --no-verify`, or bypass a precondition.
   Satisfy it or stop and ask.
 - **No detached / background / self-respawning loops or long-running processes.**
@@ -37,7 +40,7 @@ Those three constraints explain every design choice below — keep them in mind:
   `Claude-Session: https://claude.ai/code/session_01NEumArH3vdfmGrKbywqYSo`
 
 - If genuinely blocked, STOP and report what's done + committed and the blocker.
-  Don't thrash. Comment progress through commits (this repo has no beads).
+  Don't thrash. Report progress through commits.
 
 ## Build / test
 
@@ -71,6 +74,13 @@ keys first: `culvert keygen -o /tmp/server && culvert keygen -o /tmp/client`.
    proxy holds the SSE stream (hello + 8s keepalives, no premature `200`). This is the
    one assumption that can't be verified off-cell.
 
+5. **Liveness** — with step 2 running and a forwarded connection open on each
+   side, `kill -9` the client: the server-side sockets get EOF at once (ws) or
+   within 12s (sse). Then `kill -STOP` a fresh client: the server-side sockets
+   get EOF within 12s; on `kill -CONT` the client's own sockets close at once
+   and it reconnects, its new session owning the forwards. Never run this
+   against the deployed services.
+
 Kill any manually-started `serve`/`connect` when done — never leave one running.
 
 ## Architecture (four layers, bottom to top)
@@ -102,9 +112,8 @@ Kill any manually-started `serve`/`connect` when done — never leave one runnin
    before the shared session logic (Noise + mux + forwarder) ever sees it.
    Unlike `http`'s reconnect/resume layer below, `ws` carries none of its own:
    a WebSocket is already an ordered, reliable, full-duplex stream for its
-   lifetime, so a dropped WS ends the session outright (`connect --transport
-   auto` does not resume one, it is a fresh `connect` invocation that
-   renegotiates).
+   lifetime, so a dropped WS ends the session outright (`connect`'s reconnect
+   loop then dials a fresh session and renegotiates).
 
    A **reliable-delivery layer** (`src/transport/reliable.rs`) sits *below* Noise
    and *above* the raw HTTP link: it makes delivery lossless, in-order, gap-free,
@@ -120,7 +129,11 @@ Kill any manually-started `serve`/`connect` when done — never leave one runnin
    (`SessionRegistry`) keeps each session — its `SecureChannel` + `Mux` +
    forwarder + resend buffer — alive across `/poll` requests, re-attaching the
    SSE sink by `sid` and expiring an idle session only after a grace period
-   (`DEFAULT_SESSION_GRACE` = 30 s) with no reconnect.
+   (`DEFAULT_SESSION_GRACE` = 30 s) with no reconnect (the mux deadline below
+   usually ends a vanished client's session first). A resume (`ack > 0`) of a
+   `sid` the server does not hold — it restarted, or the session expired — gets
+   `410 Gone`: nothing can be replayed into a fresh session, so the client pump
+   ends (`SessionGone`), the session ends, and `connect` starts a new one.
 2. **Secure channel** (`src/secure.rs`) — `Noise_XK_25519_ChaChaPoly_BLAKE2s`.
    `SecureChannel::initiator(transport, local_priv, remote_pub)` /
    `::responder(transport, local_priv, expected_peer_pub)`, then `send`/`recv`.
@@ -132,18 +145,38 @@ Kill any manually-started `serve`/`connect` when done — never leave one runnin
    `MAX_CHUNK=16KiB` per Data payload; `INITIAL_CREDIT=256KiB` send window.
    **Credit-based backpressure is required**: a sender may only send up to its
    remaining credit; the receiver replenishes with `Credit` as it drains bytes to
-   its local socket. Stream handles should be `AsyncRead + AsyncWrite` so the
+   its local socket. Stream handles are `AsyncRead + AsyncWrite` so the
    forwarder can `tokio::io::copy_bidirectional`.
+
+   **Liveness** (`mux::Keepalive`): each side sends `Ping` every 4 s. Once the
+   peer has sent its first `Ping`, 12 s with no inbound frame declares it dead;
+   a peer that never pings is never timed out (so an older peer is safe either
+   way round). The mux **goes down** when the transport ends, a frame fails to
+   decrypt, the peer falls silent, or `Mux::close` is called, and going down
+   fails every stream, open or opened later: reads error once drained, writes
+   error, `accept` returns `None`. A forwarded local socket therefore sees EOF
+   (and refuses further writes) within the dead-peer bound of any drop.
 4. **Forwarder** — binds the `--forward` listeners (`unix:`/`tcp:` per
    `forward::{Endpoint, Forward}`), maps each accepted connection to a mux stream
    carrying the peer-side dial spec; the peer dials that endpoint and copies bytes.
+   The listeners and idle probes live inside the listen-side future, so dropping
+   it closes them synchronously.
+
+**Session** (`src/session.rs`) ties layers 2-4 together identically on both
+ends: `establish` runs the Noise handshake under a 10 s deadline
+(`HANDSHAKE_TIMEOUT`; the client bounds each transport dial the same way) and
+starts the mux; `run` forwards both ways until the mux goes down or a stop
+signal fires, then closes the mux so stray relays fail too. The server keeps
+**one live session**: every authenticated session is the one pinned peer, so a
+new one stops its predecessor and waits for it to release its listeners before
+binding its own (see `serve.rs`).
 
 ## Milestone status
 
-All milestones through 0.3.0 landed. `cargo build` + `cargo test` (34 tests) +
-`cargo clippy --all-targets` are clean, and a live loopback — real `serve` +
-`connect` over localhost, forwarding a Unix socket to an echo server, 300 KiB
-(> `INITIAL_CREDIT`) — round-trips byte-intact.
+All milestones through 0.3.0 and the liveness work landed. `cargo build` +
+`cargo test` (51 tests) + `cargo clippy --all-targets` are clean, and a live
+loopback — real `serve` + `connect` over localhost, forwarding a Unix socket to
+an echo server, 300 KiB (> `INITIAL_CREDIT`) — round-trips byte-intact.
 
 - **M1** — scaffold, `keygen`, Noise secure-channel core.
 - **M2** — HTTP SSE/POST transport; Noise runs end-to-end over real HTTP.
@@ -163,15 +196,29 @@ All milestones through 0.3.0 landed. `cargo build` + `cargo test` (34 tests) +
   `/ws` alongside `/poll`+`/push`. **Deploy note:** nginx needs WS-upgrade
   headers (`Upgrade`/`Connection: upgrade`) on the culvert location to carry
   `/ws` through in production — see `deploy/nginx-culvert.conf`.
+- **Liveness** — mux `Ping` + dead-peer deadline on both sides, failing every
+  stream when the mux goes down, a handshake deadline, one live server session
+  per peer key, and `410 Gone` for an unresumable SSE `sid`. `tests/liveness.rs`
+  drives the real stack through a TCP relay that can cut, black-hole or
+  retarget the link.
 
 Known gaps before production-hardening (none block a first real run):
 - **Chatty credit** (one `Credit` per read delivery) and **cooperative flow
   control** (a peer ignoring credit could grow the unbounded inbound buffer —
   acceptable since both ends are our own mutually-authenticated code).
-- **`Ping` frame defined but not actively driven** — the HTTP transport's own 8s
-  SSE keepalive already satisfies the silence constraint.
+- **Dead-peer detection needs both ends current**: pre-liveness builds (up to
+  13a38ed, including the cell's b394fb3 client) never send a mux `Ping`, so a
+  server never times such a client out and a client facing such a server arms
+  no deadline. Mixed versions keep working, just without detection.
+- **Pre-liveness SSE clients cannot recover from a server restart**: they retry
+  the `410 Gone` resume forever instead of starting a new session (before, the
+  resume was accepted and wedged). Production uses `--transport ws`, whose
+  drop ends the session and reconnects.
 
 ## Deployment (reference)
+
+Rollout order is free: a new server and an older client, or a new client and an
+older server, interoperate (the older side simply gets no dead-peer detection).
 
 `culvert serve --listen 10.12.26.45:8787 --base-path /` on the box `chost`; nginx
 on a different host reverse-proxies `https://culvert.cwa.lv/` (wildcard `*.cwa.lv`
