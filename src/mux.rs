@@ -13,13 +13,12 @@
 //! the sender's window by emitting `Credit` frames as it drains bytes to the
 //! local consumer.
 //!
-//! Send and receive run in **two independent tasks** over the split
+//! Send, receive and keepalive run **concurrently** over the split
 //! [`SecureChannel`]: a writer drains the outgoing frame queue (one `Frame` per
-//! Noise message, so concurrent streams never interleave partial writes) and a
-//! reader dispatches incoming frames. Decoupling them means a slow outbound
-//! send (a blocked upstream POST) never stalls inbound processing — crucially,
-//! inbound `Credit` frames keep flowing to unblock writers, so there is no
-//! head-of-line blocking between the two directions.
+//! Noise message, so concurrent streams never interleave partial writes), a
+//! reader dispatches incoming frames, and a pinger feeds `Ping` into the queue.
+//! A slow outbound send never stalls inbound processing, so inbound `Credit`
+//! keeps unblocking writers (no head-of-line blocking between directions).
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -28,6 +27,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::task::{ready, Context as TaskContext, Poll};
+use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{mpsc, Mutex as AsyncMutex, Semaphore};
@@ -36,17 +36,83 @@ use tokio::task::JoinHandle;
 use crate::proto::{Frame, StreamId, INITIAL_CREDIT, MAX_CHUNK};
 use crate::secure::{SecureChannel, SecureReader, SecureWriter};
 
+/// Mux-level liveness, independent of the transport underneath. Each side
+/// sends `Ping` every `interval`; once the peer has sent its first `Ping`, a
+/// gap of `timeout` with no inbound frame at all declares the peer dead. A
+/// peer that never pings is never timed out.
+#[derive(Debug, Clone, Copy)]
+pub struct Keepalive {
+    pub interval: Duration,
+    pub timeout: Duration,
+}
+
+impl Default for Keepalive {
+    /// `interval` stays under the egress proxy's ~10 s silence cutoff;
+    /// `timeout` tolerates two lost pings.
+    fn default() -> Self {
+        Keepalive {
+            interval: Duration::from_secs(4),
+            timeout: Duration::from_secs(12),
+        }
+    }
+}
+
+type Inbound = io::Result<Vec<u8>>;
+
 /// Per-stream state visible to the mux's read loop (routing table entry).
 struct StreamHandle {
     /// Delivers `Data` payloads (in order) to the local `Stream` reader.
-    /// `None` once the peer has sent `Close` (half-close: its write side is
-    /// done, so no more `Data` will arrive for this id) — dropping the old
-    /// sender is what surfaces as EOF to the local reader. `send_credit`
-    /// stays live so a still-open local write direction keeps working.
-    inbound_tx: Option<mpsc::UnboundedSender<Vec<u8>>>,
+    /// `None` once the peer has sent `Close` (half-close: dropping the sender
+    /// surfaces as EOF to the local reader) or the mux has gone down.
+    inbound_tx: Option<mpsc::UnboundedSender<Inbound>>,
     /// Remaining send-window for this stream, replenished by inbound `Credit`
-    /// frames from the peer.
+    /// frames from the peer. Closed when the mux goes down.
     send_credit: Arc<Semaphore>,
+}
+
+impl StreamHandle {
+    fn fail(&mut self) {
+        if let Some(tx) = self.inbound_tx.take() {
+            let _ = tx.send(Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "tunnel down",
+            )));
+        }
+        self.send_credit.close();
+    }
+}
+
+/// The routing table. Once `down`, every present and future stream is failed:
+/// reads error after draining what already arrived, writes error.
+#[derive(Default)]
+struct Table {
+    streams: HashMap<StreamId, StreamHandle>,
+    down: bool,
+}
+
+type SharedTable = Arc<StdMutex<Table>>;
+
+impl Table {
+    fn register(&mut self, id: StreamId) -> (Arc<Semaphore>, mpsc::UnboundedReceiver<Inbound>) {
+        let send_credit = Arc::new(Semaphore::new(INITIAL_CREDIT as usize));
+        let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
+        let mut handle = StreamHandle {
+            inbound_tx: Some(inbound_tx),
+            send_credit: send_credit.clone(),
+        };
+        if self.down {
+            handle.fail();
+        }
+        self.streams.insert(id, handle);
+        (send_credit, inbound_rx)
+    }
+
+    fn fail_all(&mut self) {
+        self.down = true;
+        for handle in self.streams.values_mut() {
+            handle.fail();
+        }
+    }
 }
 
 /// A logical multiplexed byte stream. Implements [`AsyncRead`] + [`AsyncWrite`]
@@ -55,24 +121,17 @@ pub struct Stream {
     id: StreamId,
     write_tx: mpsc::UnboundedSender<Frame>,
     send_credit: Arc<Semaphore>,
-    inbound_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    inbound_rx: mpsc::UnboundedReceiver<Inbound>,
     read_buf: Vec<u8>,
     write_fut: Option<Pin<Box<dyn Future<Output = io::Result<usize>> + Send>>>,
-    streams: Arc<StdMutex<HashMap<StreamId, StreamHandle>>>,
-    /// Whether we've told the peer our write direction is done (half-close).
-    /// Set by `poll_shutdown` and (if not already set) by `Drop`; guards
-    /// against sending `Close` twice.
+    table: SharedTable,
+    /// Whether `Close` (our half-close) has been sent; it is sent exactly once.
     write_close_sent: bool,
 }
 
 impl Stream {
-    fn new(
-        id: StreamId,
-        write_tx: mpsc::UnboundedSender<Frame>,
-        send_credit: Arc<Semaphore>,
-        inbound_rx: mpsc::UnboundedReceiver<Vec<u8>>,
-        streams: Arc<StdMutex<HashMap<StreamId, StreamHandle>>>,
-    ) -> Self {
+    fn new(id: StreamId, write_tx: mpsc::UnboundedSender<Frame>, table: SharedTable) -> Self {
+        let (send_credit, inbound_rx) = table.lock().unwrap().register(id);
         Stream {
             id,
             write_tx,
@@ -80,7 +139,7 @@ impl Stream {
             inbound_rx,
             read_buf: Vec::new(),
             write_fut: None,
-            streams,
+            table,
             write_close_sent: false,
         }
     }
@@ -89,8 +148,6 @@ impl Stream {
         self.id
     }
 
-    /// Tell the peer our write direction is done (half-close), exactly once.
-    /// Does NOT touch local routing — we may still be reading.
     fn send_close_frame(&mut self) {
         if !self.write_close_sent {
             let _ = self.write_tx.send(Frame::Close {
@@ -104,11 +161,8 @@ impl Stream {
 
 impl Drop for Stream {
     fn drop(&mut self) {
-        // The Stream itself is going away: we're done both reading and
-        // writing, so this is the point a half-close (if any) graduates to a
-        // full local teardown of the routing table entry.
         self.send_close_frame();
-        self.streams.lock().unwrap().remove(&self.id);
+        self.table.lock().unwrap().streams.remove(&self.id);
     }
 }
 
@@ -123,8 +177,7 @@ impl AsyncRead for Stream {
                 let n = self.read_buf.len().min(buf.remaining());
                 buf.put_slice(&self.read_buf[..n]);
                 self.read_buf.drain(..n);
-                // Replenish the peer's send window for what we just delivered
-                // to the local consumer.
+                // Replenish the peer's send window for what was just delivered.
                 if n > 0 {
                     let _ = self.write_tx.send(Frame::Credit {
                         id: self.id,
@@ -134,7 +187,8 @@ impl AsyncRead for Stream {
                 return Poll::Ready(Ok(()));
             }
             match self.inbound_rx.poll_recv(cx) {
-                Poll::Ready(Some(chunk)) => self.read_buf = chunk,
+                Poll::Ready(Some(Ok(chunk))) => self.read_buf = chunk,
+                Poll::Ready(Some(Err(e))) => return Poll::Ready(Err(e)),
                 Poll::Ready(None) => return Poll::Ready(Ok(())), // peer closed: EOF
                 Poll::Pending => return Poll::Pending,
             }
@@ -163,15 +217,15 @@ impl AsyncWrite for Stream {
             let credit = self.send_credit.clone();
             let write_tx = self.write_tx.clone();
             self.write_fut = Some(Box::pin(async move {
-                // Blocks here until the peer has granted enough credit —
-                // this IS the backpressure.
-                let permit = credit.acquire_many_owned(n as u32).await.map_err(|_| {
-                    io::Error::new(io::ErrorKind::BrokenPipe, "mux stream credit closed")
-                })?;
+                // Blocking here until the peer grants credit IS the backpressure.
+                let permit = credit
+                    .acquire_many_owned(n as u32)
+                    .await
+                    .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "tunnel down"))?;
                 permit.forget(); // consumed until an explicit Credit frame replenishes it
                 write_tx
                     .send(Frame::Data { id, bytes: chunk })
-                    .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "mux closed"))?;
+                    .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "tunnel down"))?;
                 Ok(n)
             }));
         }
@@ -182,80 +236,61 @@ impl AsyncWrite for Stream {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        // Half-close: tell the peer we're done writing. Local routing (and
-        // our own read direction) stays intact until the Stream is dropped.
+        // Half-close only: our read direction stays open until the Stream drops.
         self.send_close_frame();
         Poll::Ready(Ok(()))
     }
 }
 
 /// Owns a `SecureChannel` and multiplexes many `Stream`s over it.
+///
+/// The mux goes down when the transport ends, a frame fails to decrypt, the
+/// peer falls silent past [`Keepalive::timeout`], or [`Mux::close`] is called.
+/// Going down fails every stream (open or opened later) and ends `accept`.
 pub struct Mux {
     write_tx: mpsc::UnboundedSender<Frame>,
     next_id: AtomicU32,
-    streams: Arc<StdMutex<HashMap<StreamId, StreamHandle>>>,
+    table: SharedTable,
     accept_rx: AsyncMutex<mpsc::UnboundedReceiver<(String, Stream)>>,
-    writer_task: JoinHandle<()>,
-    reader_task: JoinHandle<()>,
+    driver: JoinHandle<()>,
 }
 
 impl Drop for Mux {
     fn drop(&mut self) {
-        self.writer_task.abort();
-        self.reader_task.abort();
+        self.close();
     }
 }
 
 impl Mux {
-    /// Spawns the writer and reader tasks over `secure` and returns a handle to
-    /// open and accept streams. `is_initiator` picks this side's id parity.
-    pub fn start(secure: SecureChannel, is_initiator: bool) -> Mux {
+    /// Spawns the driver over `secure` and returns a handle to open and accept
+    /// streams. `is_initiator` picks this side's id parity.
+    pub fn start(secure: SecureChannel, is_initiator: bool, keepalive: Keepalive) -> Mux {
         let (write_tx, write_rx) = mpsc::unbounded_channel();
         let (accept_tx, accept_rx) = mpsc::unbounded_channel();
-        let streams: Arc<StdMutex<HashMap<StreamId, StreamHandle>>> =
-            Arc::new(StdMutex::new(HashMap::new()));
-
-        let (writer, reader) = secure.into_split();
-        let writer_task = tokio::spawn(writer_loop(writer, write_rx));
-        let reader_task = tokio::spawn(reader_loop(
-            reader,
-            streams.clone(),
-            accept_tx,
+        let table = SharedTable::default();
+        let driver = tokio::spawn(drive(
+            secure,
+            write_rx,
             write_tx.clone(),
+            table.clone(),
+            accept_tx,
+            keepalive,
         ));
-
         Mux {
             write_tx,
             next_id: AtomicU32::new(if is_initiator { 1 } else { 2 }),
-            streams,
+            table,
             accept_rx: AsyncMutex::new(accept_rx),
-            writer_task,
-            reader_task,
+            driver,
         }
     }
 
     /// Open a new logical stream; the peer will see `Open{dial}` and (in the
-    /// forwarder) dial that endpoint on its side.
+    /// forwarder) dial that endpoint on its side. On a downed mux the stream
+    /// is born failed.
     pub async fn open(&self, dial: impl Into<String>) -> Stream {
         let id = self.next_id.fetch_add(2, Ordering::Relaxed);
-        let send_credit = Arc::new(Semaphore::new(INITIAL_CREDIT as usize));
-        let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
-        self.streams.lock().unwrap().insert(
-            id,
-            StreamHandle {
-                inbound_tx: Some(inbound_tx),
-                send_credit: send_credit.clone(),
-            },
-        );
-        let stream = Stream::new(
-            id,
-            self.write_tx.clone(),
-            send_credit,
-            inbound_rx,
-            self.streams.clone(),
-        );
-        // Best-effort: if the mux loop already died the stream will simply
-        // observe a closed channel on first read/write.
+        let stream = Stream::new(id, self.write_tx.clone(), self.table.clone());
         let _ = self.write_tx.send(Frame::Open {
             id,
             dial: dial.into(),
@@ -264,76 +299,123 @@ impl Mux {
     }
 
     /// Wait for the next peer-initiated `Open`, returning its dial spec and a
-    /// stream handle to relay to/from the locally dialed endpoint.
+    /// stream handle to relay to/from the locally dialed endpoint. `None` once
+    /// the mux is down.
     pub async fn accept(&self) -> Option<(String, Stream)> {
         self.accept_rx.lock().await.recv().await
     }
+
+    /// Take the mux down now.
+    pub fn close(&self) {
+        self.driver.abort();
+        self.table.lock().unwrap().fail_all();
+    }
+
+    pub fn is_down(&self) -> bool {
+        self.table.lock().unwrap().down
+    }
+}
+
+/// Runs the writer, reader and pinger concurrently in one task; whichever
+/// ends first takes the mux down.
+async fn drive(
+    secure: SecureChannel,
+    write_rx: mpsc::UnboundedReceiver<Frame>,
+    write_tx: mpsc::UnboundedSender<Frame>,
+    table: SharedTable,
+    accept_tx: mpsc::UnboundedSender<(String, Stream)>,
+    keepalive: Keepalive,
+) {
+    let (writer, reader) = secure.into_split();
+    let why = tokio::select! {
+        why = write_loop(writer, write_rx) => why,
+        why = read_loop(reader, &table, &accept_tx, &write_tx, keepalive.timeout) => why,
+        why = ping_loop(&write_tx, keepalive.interval) => why,
+    };
+    tracing::info!("mux down: {why}");
+    table.lock().unwrap().fail_all();
 }
 
 /// Drains the outgoing frame queue onto the wire, one `Frame` per Noise
 /// message. Being the sole writer, it can never interleave partial frames.
-async fn writer_loop(mut writer: SecureWriter, mut write_rx: mpsc::UnboundedReceiver<Frame>) {
+async fn write_loop(
+    mut writer: SecureWriter,
+    mut write_rx: mpsc::UnboundedReceiver<Frame>,
+) -> String {
     while let Some(frame) = write_rx.recv().await {
-        if writer.send(&frame.encode()).await.is_err() {
-            break; // transport gone
+        if let Err(e) = writer.send(&frame.encode()).await {
+            return format!("send failed: {e:#}");
         }
     }
-    // All senders dropped (Mux + every Stream gone) or the transport died.
+    "frame queue closed".into()
 }
 
-/// Reads incoming frames and dispatches them. Runs concurrently with the writer,
-/// so inbound `Credit` frames are processed even while an outbound send is slow.
-async fn reader_loop(
-    mut reader: SecureReader,
-    streams: Arc<StdMutex<HashMap<StreamId, StreamHandle>>>,
-    accept_tx: mpsc::UnboundedSender<(String, Stream)>,
-    write_tx: mpsc::UnboundedSender<Frame>,
-) {
+async fn ping_loop(write_tx: &mpsc::UnboundedSender<Frame>, interval: Duration) -> String {
+    let mut tick = tokio::time::interval(interval);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        let bytes = match reader.recv().await {
+        tick.tick().await;
+        if write_tx.send(Frame::Ping).is_err() {
+            return "frame queue closed".into();
+        }
+    }
+}
+
+/// Reads incoming frames and dispatches them. Runs concurrently with the
+/// writer, so inbound `Credit` frames are processed even while an outbound
+/// send is slow.
+async fn read_loop(
+    mut reader: SecureReader,
+    table: &SharedTable,
+    accept_tx: &mpsc::UnboundedSender<(String, Stream)>,
+    write_tx: &mpsc::UnboundedSender<Frame>,
+    timeout: Duration,
+) -> String {
+    let mut peer_pings = false;
+    loop {
+        let next = if peer_pings {
+            match tokio::time::timeout(timeout, reader.recv()).await {
+                Ok(next) => next,
+                Err(_) => return format!("peer silent for {timeout:?}"),
+            }
+        } else {
+            reader.recv().await
+        };
+        let bytes = match next {
             Ok(Some(bytes)) => bytes,
-            Ok(None) | Err(_) => break,
+            Ok(None) => return "transport closed".into(),
+            Err(e) => return format!("receive failed: {e:#}"),
         };
         let Ok(frame) = Frame::decode(&bytes) else {
             continue; // drop malformed frames rather than tear down the mux
         };
         match frame {
             Frame::Open { id, dial } => {
-                let send_credit = Arc::new(Semaphore::new(INITIAL_CREDIT as usize));
-                let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
-                streams.lock().unwrap().insert(
-                    id,
-                    StreamHandle {
-                        inbound_tx: Some(inbound_tx),
-                        send_credit: send_credit.clone(),
-                    },
-                );
-                let stream = Stream::new(
-                    id,
-                    write_tx.clone(),
-                    send_credit,
-                    inbound_rx,
-                    streams.clone(),
-                );
+                if table.lock().unwrap().down {
+                    return "closed".into();
+                }
+                let stream = Stream::new(id, write_tx.clone(), table.clone());
                 if accept_tx.send((dial, stream)).is_err() {
-                    break; // owner dropped the mux; stop pumping
+                    return "mux dropped".into();
                 }
             }
             Frame::Data { id, bytes } => {
-                let tx = streams
+                let tx = table
                     .lock()
                     .unwrap()
+                    .streams
                     .get(&id)
                     .and_then(|h| h.inbound_tx.clone());
                 if let Some(tx) = tx {
-                    let _ = tx.send(bytes);
+                    let _ = tx.send(Ok(bytes));
                 }
                 // Unknown/half-closed stream id: peer raced a Close; drop silently.
             }
             Frame::Credit { id, bytes } => {
-                let sem = streams
+                let sem = table
                     .lock()
                     .unwrap()
+                    .streams
                     .get(&id)
                     .map(|h| h.send_credit.clone());
                 if let Some(sem) = sem {
@@ -341,19 +423,13 @@ async fn reader_loop(
                 }
             }
             Frame::Close { id, .. } => {
-                // Half-close: the peer's write direction for this stream is
-                // done. Drop (only) the inbound sender so the local reader
-                // sees EOF once it drains what's already queued; leave the
-                // routing entry (and send_credit) alive in case we're still
-                // writing to them.
-                if let Some(handle) = streams.lock().unwrap().get_mut(&id) {
+                // Half-close: only the peer's write direction is done; our
+                // write direction (send_credit) stays live.
+                if let Some(handle) = table.lock().unwrap().streams.get_mut(&id) {
                     handle.inbound_tx = None;
                 }
             }
-            Frame::Ping => {
-                // Liveness only; the HTTP transport already keeps the
-                // connection alive below this layer.
-            }
+            Frame::Ping => peer_pings = true,
         }
     }
 }
@@ -396,8 +472,8 @@ mod tests {
         let server_chan = s.expect("server handshake");
 
         (
-            Mux::start(client_chan, true),
-            Mux::start(server_chan, false),
+            Mux::start(client_chan, true, Keepalive::default()),
+            Mux::start(server_chan, false, Keepalive::default()),
         )
     }
 
@@ -612,8 +688,8 @@ mod tests {
         let server_fut = SecureChannel::responder(Box::new(b), &server.private, &client.public);
         let (c, s) = tokio::join!(client_fut, server_fut);
         (
-            Mux::start(c.expect("client handshake"), true),
-            Mux::start(s.expect("server handshake"), false),
+            Mux::start(c.expect("client handshake"), true, Keepalive::default()),
+            Mux::start(s.expect("server handshake"), false, Keepalive::default()),
         )
     }
 
@@ -664,5 +740,86 @@ mod tests {
 
         assert_eq!(got_on_client, s2c_expected, "server->client stream intact");
         assert_eq!(got_on_server, c2s_expected, "client->server stream intact");
+    }
+
+    const FAST: Keepalive = Keepalive {
+        interval: Duration::from_millis(100),
+        timeout: Duration::from_millis(500),
+    };
+
+    /// A client mux over `keepalive`, plus the server's raw secure channel so
+    /// a test can play a peer that misbehaves at the frame level.
+    async fn mux_and_raw_peer(keepalive: Keepalive) -> (Mux, SecureChannel) {
+        let server = crate::keys::generate().unwrap();
+        let client = crate::keys::generate().unwrap();
+        let (a, b) = crate::transport::mem::duplex();
+        let (c, s) = tokio::join!(
+            SecureChannel::initiator(Box::new(a), &client.private, &server.public),
+            SecureChannel::responder(Box::new(b), &server.private, &client.public),
+        );
+        (Mux::start(c.unwrap(), true, keepalive), s.unwrap())
+    }
+
+    async fn expect_failed(stream: &mut Stream) {
+        let mut buf = [0u8; 16];
+        let read = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf))
+            .await
+            .expect("read on a downed mux must not hang");
+        assert!(
+            read.is_err(),
+            "read on a downed mux must error, got {read:?}"
+        );
+        let write = tokio::time::timeout(Duration::from_secs(5), stream.write_all(b"late"))
+            .await
+            .expect("write on a downed mux must not hang");
+        assert!(write.is_err(), "write on a downed mux must error");
+    }
+
+    #[tokio::test]
+    async fn transport_end_fails_every_stream_on_both_sides() {
+        let (client_mux, server_mux) = mux_pair().await;
+        let mut client_stream = client_mux.open("idle").await;
+        let (_dial, mut server_stream) =
+            tokio::time::timeout(Duration::from_secs(5), server_mux.accept())
+                .await
+                .unwrap()
+                .unwrap();
+
+        server_mux.close();
+
+        expect_failed(&mut server_stream).await;
+        expect_failed(&mut client_stream).await;
+        expect_failed(&mut client_mux.open("after").await).await;
+        let accept = tokio::time::timeout(Duration::from_secs(5), client_mux.accept()).await;
+        assert!(
+            matches!(accept, Ok(None)),
+            "accept must end on a downed mux"
+        );
+    }
+
+    #[tokio::test]
+    async fn frozen_peer_is_declared_dead() {
+        let (mux, mut peer) = mux_and_raw_peer(FAST).await;
+        let mut stream = mux.open("idle").await;
+        peer.send(&Frame::Ping.encode()).await.unwrap();
+        // The peer now neither reads nor sends, but keeps the link open.
+        let started = tokio::time::Instant::now();
+        expect_failed(&mut stream).await;
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(mux.is_down());
+        drop(peer);
+    }
+
+    #[tokio::test]
+    async fn peer_that_never_pings_is_not_timed_out() {
+        let (mux, peer) = mux_and_raw_peer(FAST).await;
+        let (_sink, mut source) = peer.into_split();
+        let drain = tokio::spawn(async move { while let Ok(Some(_)) = source.recv().await {} });
+        tokio::time::sleep(FAST.timeout * 4).await;
+        assert!(
+            !mux.is_down(),
+            "a peer that never pings must not be timed out"
+        );
+        drain.abort();
     }
 }

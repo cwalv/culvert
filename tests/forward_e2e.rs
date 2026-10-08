@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use culvert::forward::{self, DialPolicy, Endpoint, Forward};
 use culvert::keys;
-use culvert::mux::Mux;
+use culvert::mux::{Keepalive, Mux};
 use culvert::proto::INITIAL_CREDIT;
 use culvert::secure::SecureChannel;
 use culvert::transport::http::{transport_router, HttpClientTransport, ServerTransport};
@@ -68,7 +68,7 @@ async fn run_test(allow_echo: bool) {
             let chan = SecureChannel::responder(Box::new(t), &server_priv, &client_pub)
                 .await
                 .expect("server noise handshake");
-            let mux = Arc::new(Mux::start(chan, false));
+            let mux = Arc::new(Mux::start(chan, false, Keepalive::default()));
             let _ = forward::run_accept_side(mux, policy).await;
         }
     });
@@ -85,7 +85,7 @@ async fn run_test(allow_echo: bool) {
     let chan = SecureChannel::initiator(Box::new(transport), &client_kp.private, &server_kp.public)
         .await
         .expect("client noise handshake");
-    let mux = Arc::new(Mux::start(chan, true));
+    let mux = Arc::new(Mux::start(chan, true, Keepalive::default()));
 
     let forwards = vec![Forward {
         listen: Endpoint::Unix(client_path.to_str().unwrap().to_string()),

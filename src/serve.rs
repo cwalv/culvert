@@ -1,19 +1,24 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use axum::routing::get;
 use axum::Router;
+use tokio::sync::{oneshot, Mutex as AsyncMutex};
 
 use crate::cli::ServeArgs;
-use crate::forward::{self, DialPolicy, Forward};
+use crate::forward::{DialPolicy, Forward};
 use crate::keys;
-use crate::mux::Mux;
-use crate::secure::SecureChannel;
+use crate::session::{self, Role, SessionConfig};
 use crate::transport::http::{transport_router, ServerTransport};
 use crate::transport::ws::{ws_router, WsServerTransport};
 use crate::transport::Transport;
+
+/// How long a new session waits for the one it replaces to release its
+/// listeners before binding its own anyway.
+const TAKEOVER_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub async fn run(args: ServeArgs) -> Result<()> {
     // Validate keys and forwards up front so misconfiguration fails fast.
@@ -27,7 +32,8 @@ pub async fn run(args: ServeArgs) -> Result<()> {
     let policy = Arc::new(DialPolicy::parse(&args.allow_dial)?);
 
     let base = normalize_base(&args.base_path);
-    let app = build_router(&base, our_key, peer_pub, forwards.clone(), policy.clone());
+    let cfg = SessionConfig::new(our_key, peer_pub, forwards.clone(), policy.clone());
+    let app = router(&base, cfg);
 
     let listener = tokio::net::TcpListener::bind(&args.listen)
         .await
@@ -66,19 +72,14 @@ fn normalize_base(base: &str) -> String {
 type SessionHandler =
     dyn Fn(Box<dyn Transport>) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync;
 
-fn build_router(
-    base: &str,
-    our_key: Vec<u8>,
-    peer_pub: Vec<u8>,
-    forwards: Vec<Forward>,
-    policy: Arc<DialPolicy>,
-) -> Router {
+/// The server's routes (`/poll`, `/push`, `/ws`, `/healthz`) under `base`.
+pub fn router(base: &str, cfg: SessionConfig) -> Router {
+    let cfg = Arc::new(cfg);
+    let current = Arc::new(Current::default());
     let handler: Arc<SessionHandler> = Arc::new(move |t: Box<dyn Transport>| {
-        let our_key = our_key.clone();
-        let peer_pub = peer_pub.clone();
-        let forwards = forwards.clone();
-        let policy = policy.clone();
-        Box::pin(async move { handle_session(t, our_key, peer_pub, forwards, policy).await })
+        let cfg = cfg.clone();
+        let current = current.clone();
+        Box::pin(async move { handle_session(t, &cfg, &current).await })
     });
 
     let poll_handler = {
@@ -100,38 +101,56 @@ fn build_router(
     }
 }
 
-/// One client session: complete the Noise handshake, start the mux, then run
-/// both directions of the forwarder — this side's own `--forward` listeners,
-/// and dialing out for every `Open` the client sends. Runs identically
-/// whether the transport underneath is `/poll`+`/push` or `/ws`.
-async fn handle_session(
-    t: Box<dyn Transport>,
-    our_key: Vec<u8>,
-    peer_pub: Vec<u8>,
-    forwards: Vec<Forward>,
-    policy: Arc<DialPolicy>,
-) {
-    let chan = match SecureChannel::responder(t, &our_key, &peer_pub).await {
-        Ok(chan) => chan,
+/// The pinned peer's live session. Every authenticated session is that one
+/// peer, so a new one supersedes the last: it stops the previous session and
+/// waits for it to release its listeners before binding its own.
+#[derive(Default)]
+struct Current(AsyncMutex<Option<Active>>);
+
+struct Active {
+    stop: oneshot::Sender<()>,
+    released: oneshot::Receiver<()>,
+}
+
+/// One client session; runs identically whether the transport underneath is
+/// `/poll`+`/push` or `/ws`.
+async fn handle_session(t: Box<dyn Transport>, cfg: &SessionConfig, current: &Current) {
+    let mux = match session::establish(t, cfg, Role::Responder).await {
+        Ok(mux) => mux,
         Err(e) => {
-            tracing::warn!("noise responder handshake failed: {e:#}");
+            tracing::warn!("session rejected: {e:#}");
             return;
         }
     };
-    let mux = Arc::new(Mux::start(chan, false));
-    // select! (not join!): when this client's mux tears down the accept side
-    // returns, and cancelling the listen side closes this session's forward
-    // listeners with it. join! would leave a disconnected client's listen side
-    // accepting (and probing) against a dead mux forever, leaking one
-    // forwarder per departed session.
-    let res = tokio::select! {
-        r = forward::run_listen_side(mux.clone(), forwards) => r.map(|()| "listen"),
-        r = forward::run_accept_side(mux, policy) => r.map(|()| "accept"),
-    };
-    match res {
-        Ok(side) => tracing::debug!("session ended ({side} side returned)"),
-        Err(e) => tracing::warn!("forward side ended: {e:#}"),
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let (released_tx, released_rx) = oneshot::channel::<()>();
+    {
+        let mut slot = current.0.lock().await;
+        let next = Active {
+            stop: stop_tx,
+            released: released_rx,
+        };
+        if let Some(prev) = slot.replace(next) {
+            if prev.stop.send(()).is_ok() {
+                tracing::info!("peer reconnected: ending its previous session");
+            }
+            if tokio::time::timeout(TAKEOVER_TIMEOUT, prev.released)
+                .await
+                .is_err()
+            {
+                tracing::warn!("previous session did not release within {TAKEOVER_TIMEOUT:?}");
+            }
+        }
     }
+    tracing::info!("session established");
+    let stop = async {
+        let _ = stop_rx.await;
+    };
+    match session::run(mux, cfg, stop).await {
+        Ok(()) => tracing::info!("session ended"),
+        Err(e) => tracing::warn!("session ended: {e:#}"),
+    }
+    drop(released_tx);
 }
 
 /// Log what the peer may dial here; an empty policy refuses every request,

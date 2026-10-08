@@ -16,7 +16,7 @@ use anyhow::{bail, Result};
 use async_trait::async_trait;
 
 use culvert::keys;
-use culvert::mux::Mux;
+use culvert::mux::{Keepalive, Mux};
 use culvert::proto::INITIAL_CREDIT;
 use culvert::secure::SecureChannel;
 use culvert::transport::http::{transport_router, HttpClientTransport, HttpDialer};
@@ -225,7 +225,7 @@ async fn mux_byte_stream_survives_reconnect() {
             let chan = SecureChannel::responder(Box::new(t), &server_priv, &client_pub)
                 .await
                 .expect("responder handshake");
-            let mux = Arc::new(Mux::start(chan, false));
+            let mux = Arc::new(Mux::start(chan, false, Keepalive::default()));
             while let Some((_dial, stream)) = mux.accept().await {
                 tokio::spawn(async move {
                     let (mut r, mut w) = tokio::io::split(stream);
@@ -241,7 +241,7 @@ async fn mux_byte_stream_survives_reconnect() {
     let chan = SecureChannel::initiator(Box::new(client_t), &client_kp.private, &server_kp.public)
         .await
         .expect("initiator handshake");
-    let mux = Arc::new(Mux::start(chan, true));
+    let mux = Arc::new(Mux::start(chan, true, Keepalive::default()));
 
     let payload: Vec<u8> = (0..(INITIAL_CREDIT as usize * 3 + 777))
         .map(|i| (i % 251) as u8)

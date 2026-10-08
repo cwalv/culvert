@@ -15,7 +15,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::oneshot;
 
 use culvert::keys;
-use culvert::mux::{Mux, Stream};
+use culvert::mux::{Keepalive, Mux, Stream};
 use culvert::proto::INITIAL_CREDIT;
 use culvert::secure::SecureChannel;
 use culvert::transport::http::{transport_router, HttpClientTransport, ServerTransport};
@@ -75,7 +75,7 @@ async fn bulk_bidirectional_transfer_over_ws() {
                 let chan = SecureChannel::responder(Box::new(t), &server_priv, &client_pub)
                     .await
                     .expect("server noise handshake");
-                let mux = Arc::new(Mux::start(chan, false));
+                let mux = Arc::new(Mux::start(chan, false, Keepalive::default()));
                 let (_dial, server_stream) = mux.accept().await.expect("accept stream");
                 let got_c2s = duplex(server_stream, s2c, c2s_len).await;
                 let _ = result_tx.lock().unwrap().take().unwrap().send(got_c2s);
@@ -91,7 +91,7 @@ async fn bulk_bidirectional_transfer_over_ws() {
         let chan = SecureChannel::initiator(Box::new(transport), &client_kp.private, &server_kp.public)
             .await
             .expect("client noise handshake");
-        let mux = Arc::new(Mux::start(chan, true));
+        let mux = Arc::new(Mux::start(chan, true, Keepalive::default()));
 
         let client_stream = mux.open("duplex").await;
         let got_s2c = duplex(client_stream, c2s, s2c_len).await;

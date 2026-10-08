@@ -12,4 +12,5 @@ pub mod mux;
 pub mod proto;
 pub mod secure;
 pub mod serve;
+pub mod session;
 pub mod transport;

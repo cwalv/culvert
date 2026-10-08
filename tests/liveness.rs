@@ -1,0 +1,694 @@
+//! Session liveness through the real stack (`serve::router`, the ws/sse
+//! client transports, `session::establish`/`run`, the forwarder), with a
+//! controllable TCP relay standing in for the egress proxy: it can cut every
+//! live connection, black-hole them (open but silent), or point new
+//! connections at a different server.
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use futures::StreamExt;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
+use tokio::time::{timeout, Instant};
+
+use culvert::forward::{DialPolicy, Endpoint, Forward};
+use culvert::keys;
+use culvert::mux::Keepalive;
+use culvert::proto::{Frame, StreamId};
+use culvert::secure::SecureChannel;
+use culvert::serve;
+use culvert::session::{self, Role, SessionConfig};
+use culvert::transport::http::HttpClientTransport;
+use culvert::transport::ws::{ws_router, WsClientTransport, WsServerTransport};
+use culvert::transport::Transport;
+
+const TEST_TIMEOUT: Duration = Duration::from_secs(30);
+const FAST: Keepalive = Keepalive {
+    interval: Duration::from_millis(200),
+    timeout: Duration::from_secs(1),
+};
+const BOUND: Duration = Duration::from_secs(5);
+
+// ---------------------------------------------------------------------------
+// Fixture
+// ---------------------------------------------------------------------------
+
+struct Fixture {
+    dir: PathBuf,
+    server: snow::Keypair,
+    client: snow::Keypair,
+}
+
+impl Fixture {
+    fn new(name: &str) -> Fixture {
+        let dir = std::env::temp_dir().join(format!("culvert-live-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Fixture {
+            dir,
+            server: keys::generate().unwrap(),
+            client: keys::generate().unwrap(),
+        }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.join(name)
+    }
+
+    fn server_cfg(&self, forwards: Vec<Forward>, allow: &[&Path]) -> SessionConfig {
+        SessionConfig::new(
+            self.server.private.clone(),
+            self.client.public.clone(),
+            forwards,
+            policy(allow),
+        )
+    }
+
+    fn client_cfg(&self, forwards: Vec<Forward>, allow: &[&Path]) -> SessionConfig {
+        SessionConfig::new(
+            self.client.private.clone(),
+            self.server.public.clone(),
+            forwards,
+            policy(allow),
+        )
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn policy(allow: &[&Path]) -> Arc<DialPolicy> {
+    let specs: Vec<String> = allow
+        .iter()
+        .map(|p| format!("unix:{}", p.display()))
+        .collect();
+    Arc::new(DialPolicy::parse(&specs).unwrap())
+}
+
+fn unix(p: &Path) -> Endpoint {
+    Endpoint::Unix(p.to_str().unwrap().to_string())
+}
+
+fn unix_forward(listen: &Path, dial_on_peer: &Path) -> Forward {
+    Forward {
+        listen: unix(listen),
+        dial_on_peer: unix(dial_on_peer),
+    }
+}
+
+async fn spawn_server(cfg: SessionConfig) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, serve::router("", cfg)).await });
+    addr
+}
+
+#[derive(Clone, Copy)]
+enum Kind {
+    Ws,
+    Sse,
+}
+
+/// A client session as `culvert connect` runs one, minus the reconnect loop.
+fn spawn_client(url: String, kind: Kind, cfg: SessionConfig) -> JoinHandle<anyhow::Result<()>> {
+    tokio::spawn(async move {
+        let t: Box<dyn Transport> = match kind {
+            Kind::Ws => Box::new(WsClientTransport::connect(&url).await?),
+            Kind::Sse => Box::new(HttpClientTransport::connect(&url).await?),
+        };
+        let mux = session::establish(t, &cfg, Role::Initiator).await?;
+        session::run(mux, &cfg, std::future::pending()).await
+    })
+}
+
+/// Echoes every connection; reports each connection's end (EOF or error).
+fn echo_server(path: &Path) -> mpsc::UnboundedReceiver<()> {
+    let listener = UnixListener::bind(path).unwrap();
+    let (ended_tx, ended_rx) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let ended_tx = ended_tx.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                loop {
+                    match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if sock.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let _ = ended_tx.send(());
+            });
+        }
+    });
+    ended_rx
+}
+
+async fn wait_for_path(path: &Path) {
+    let deadline = Instant::now() + BOUND;
+    while !path.exists() {
+        assert!(Instant::now() < deadline, "{} never bound", path.display());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn connect_unix(path: &Path) -> UnixStream {
+    wait_for_path(path).await;
+    let deadline = Instant::now() + BOUND;
+    loop {
+        match UnixStream::connect(path).await {
+            Ok(s) => return s,
+            Err(e) => assert!(Instant::now() < deadline, "connect {}: {e}", path.display()),
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn connect_tcp(addr: &str) -> TcpStream {
+    let deadline = Instant::now() + BOUND;
+    loop {
+        match TcpStream::connect(addr).await {
+            Ok(s) => return s,
+            Err(e) => assert!(Instant::now() < deadline, "connect {addr}: {e}"),
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn assert_echo<S: AsyncRead + AsyncWrite + Unpin>(sock: &mut S, msg: &[u8]) {
+    sock.write_all(msg).await.unwrap();
+    let mut got = vec![0u8; msg.len()];
+    timeout(BOUND, sock.read_exact(&mut got))
+        .await
+        .expect("echo timed out")
+        .expect("echo read");
+    assert_eq!(got, msg);
+}
+
+/// The local end of a forwarded connection must see EOF within `within`, and
+/// writing to it afterwards must fail rather than vanish.
+async fn assert_closed<S: AsyncRead + AsyncWrite + Unpin>(sock: &mut S, within: Duration) {
+    let mut buf = [0u8; 64];
+    match timeout(within, sock.read(&mut buf)).await {
+        Err(_) => panic!("forwarded socket still open after {within:?}"),
+        Ok(Ok(0)) | Ok(Err(_)) => {}
+        Ok(Ok(n)) => panic!("unexpected {n} bytes instead of EOF"),
+    }
+    let mut failed = false;
+    for _ in 0..5 {
+        if sock.write_all(b"late").await.is_err() {
+            failed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(failed, "write after the drop was silently accepted");
+}
+
+async fn assert_ended(ended: &mut mpsc::UnboundedReceiver<()>, within: Duration, what: &str) {
+    timeout(within, ended.recv())
+        .await
+        .unwrap_or_else(|_| panic!("{what}: still open after {within:?}"))
+        .expect("echo server gone");
+}
+
+// ---------------------------------------------------------------------------
+// Controllable TCP relay
+// ---------------------------------------------------------------------------
+
+struct Relay {
+    addr: SocketAddr,
+    target: Arc<Mutex<SocketAddr>>,
+    cut: watch::Sender<u64>,
+    blackhole: Arc<AtomicBool>,
+}
+
+impl Relay {
+    async fn start(target: SocketAddr) -> Relay {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay = Relay {
+            addr: listener.local_addr().unwrap(),
+            target: Arc::new(Mutex::new(target)),
+            cut: watch::channel(0).0,
+            blackhole: Arc::new(AtomicBool::new(false)),
+        };
+        let target = relay.target.clone();
+        let cut = relay.cut.clone();
+        let blackhole = relay.blackhole.clone();
+        tokio::spawn(async move {
+            while let Ok((inbound, _)) = listener.accept().await {
+                let to = *target.lock().unwrap();
+                let mut cut = cut.subscribe();
+                let blackhole = blackhole.clone();
+                tokio::spawn(async move {
+                    let Ok(outbound) = TcpStream::connect(to).await else {
+                        return;
+                    };
+                    let (ri, wi) = inbound.into_split();
+                    let (ro, wo) = outbound.into_split();
+                    tokio::select! {
+                        () = pump(ri, wo, &blackhole) => {}
+                        () = pump(ro, wi, &blackhole) => {}
+                        _ = cut.changed() => {}
+                    }
+                });
+            }
+        });
+        relay
+    }
+
+    fn url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    /// Close every live connection (both ends see FIN).
+    fn cut(&self) {
+        self.cut.send_modify(|g| *g += 1);
+    }
+
+    /// Keep every connection open but deliver nothing more, either way.
+    fn blackhole(&self) {
+        self.blackhole.store(true, Ordering::SeqCst);
+    }
+
+    fn retarget(&self, to: SocketAddr) {
+        *self.target.lock().unwrap() = to;
+    }
+}
+
+async fn pump(
+    mut r: impl AsyncRead + Unpin,
+    mut w: impl AsyncWrite + Unpin,
+    blackhole: &AtomicBool,
+) {
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let n = match r.read(&mut buf).await {
+            Ok(0) | Err(_) => return,
+            Ok(n) => n,
+        };
+        if blackhole.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+        if w.write_all(&buf[..n]).await.is_err() {
+            return;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. A dropped link closes every forwarded socket
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn link_drop_closes_forwarded_sockets_on_both_sides() {
+    timeout(TEST_TIMEOUT, async {
+        let fx = Fixture::new("drop");
+        let echo = fx.path("echo.sock");
+        let local = fx.path("local.sock");
+        let mut echo_ended = echo_server(&echo);
+
+        let server = spawn_server(fx.server_cfg(vec![], &[&echo])).await;
+        let relay = Relay::start(server).await;
+        let client = spawn_client(
+            relay.url(),
+            Kind::Ws,
+            fx.client_cfg(vec![unix_forward(&local, &echo)], &[]),
+        );
+
+        let mut sock = connect_unix(&local).await;
+        assert_echo(&mut sock, b"before the drop").await;
+
+        relay.cut();
+
+        assert_closed(&mut sock, BOUND).await;
+        assert_ended(&mut echo_ended, BOUND, "server-side forwarded socket").await;
+        assert!(
+            timeout(BOUND, client).await.is_ok(),
+            "client session outlived its link"
+        );
+    })
+    .await
+    .expect("test timed out");
+}
+
+// ---------------------------------------------------------------------------
+// 2. Dead-peer detection
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn blackholed_link_is_detected_on_both_sides() {
+    timeout(TEST_TIMEOUT, async {
+        let fx = Fixture::new("blackhole");
+        let echo = fx.path("echo.sock");
+        let local = fx.path("local.sock");
+        let mut echo_ended = echo_server(&echo);
+
+        let mut server_cfg = fx.server_cfg(vec![], &[&echo]);
+        server_cfg.keepalive = FAST;
+        let server = spawn_server(server_cfg).await;
+        let relay = Relay::start(server).await;
+        let mut client_cfg = fx.client_cfg(vec![unix_forward(&local, &echo)], &[]);
+        client_cfg.keepalive = FAST;
+        let client = spawn_client(relay.url(), Kind::Ws, client_cfg);
+
+        let mut sock = connect_unix(&local).await;
+        assert_echo(&mut sock, b"before the black hole").await;
+
+        relay.blackhole();
+
+        assert_closed(&mut sock, BOUND).await;
+        assert_ended(&mut echo_ended, BOUND, "server-side forwarded socket").await;
+        assert!(
+            timeout(BOUND, client).await.is_ok(),
+            "client session outlived a dead link"
+        );
+    })
+    .await
+    .expect("test timed out");
+}
+
+/// The client completes the handshake, pings once (so it is a pinging peer),
+/// then freezes: it neither reads nor sends, but its connection stays open.
+#[tokio::test]
+async fn frozen_client_is_detected_by_server() {
+    timeout(TEST_TIMEOUT, async {
+        let fx = Fixture::new("frozen-client");
+        let server_side = fx.path("server-side.sock");
+        let mut cfg = fx.server_cfg(vec![unix_forward(&server_side, &fx.path("absent"))], &[]);
+        cfg.keepalive = FAST;
+        let server = spawn_server(cfg).await;
+
+        let t = WsClientTransport::connect(&format!("http://{server}"))
+            .await
+            .unwrap();
+        let mut chan = SecureChannel::initiator(Box::new(t), &fx.client.private, &fx.server.public)
+            .await
+            .unwrap();
+        chan.send(&Frame::Ping.encode()).await.unwrap();
+
+        let mut sock = connect_unix(&server_side).await;
+        assert_closed(&mut sock, BOUND).await;
+        drop(chan);
+    })
+    .await
+    .expect("test timed out");
+}
+
+/// The server completes the handshake, pings once, then freezes.
+#[tokio::test]
+async fn frozen_server_is_detected_by_client() {
+    timeout(TEST_TIMEOUT, async {
+        let fx = Fixture::new("frozen-server");
+        let local = fx.path("local.sock");
+        let server_priv = fx.server.private.clone();
+        let client_pub = fx.client.public.clone();
+        let router = ws_router(move |t: WsServerTransport| {
+            let server_priv = server_priv.clone();
+            let client_pub = client_pub.clone();
+            async move {
+                let mut chan = SecureChannel::responder(Box::new(t), &server_priv, &client_pub)
+                    .await
+                    .unwrap();
+                chan.send(&Frame::Ping.encode()).await.unwrap();
+                std::future::pending::<()>().await;
+                drop(chan);
+            }
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await });
+
+        let mut cfg = fx.client_cfg(vec![unix_forward(&local, &fx.path("absent"))], &[]);
+        cfg.keepalive = FAST;
+        let client = spawn_client(format!("http://{addr}"), Kind::Ws, cfg);
+
+        let mut sock = connect_unix(&local).await;
+        assert_closed(&mut sock, BOUND).await;
+        assert!(
+            timeout(BOUND, client).await.is_ok(),
+            "client session outlived a frozen server"
+        );
+    })
+    .await
+    .expect("test timed out");
+}
+
+/// A client that never sends a mux `Ping` (the b394fb3 client) is never
+/// timed out, however long it idles.
+#[tokio::test]
+async fn client_that_never_pings_is_not_timed_out() {
+    timeout(TEST_TIMEOUT, async {
+        let fx = Fixture::new("no-ping-client");
+        let echo = fx.path("echo.sock");
+        let _echo_ended = echo_server(&echo);
+        let mut cfg = fx.server_cfg(vec![], &[&echo]);
+        cfg.keepalive = FAST;
+        let server = spawn_server(cfg).await;
+
+        let t = WsClientTransport::connect(&format!("http://{server}"))
+            .await
+            .unwrap();
+        let chan = SecureChannel::initiator(Box::new(t), &fx.client.private, &fx.server.public)
+            .await
+            .unwrap();
+        let (mut tx, mut rx) = chan.into_split();
+        let (data_tx, mut data_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        tokio::spawn(async move {
+            while let Ok(Some(bytes)) = rx.recv().await {
+                if let Ok(Frame::Data { bytes, .. }) = Frame::decode(&bytes) {
+                    let _ = data_tx.send(bytes);
+                }
+            }
+        });
+
+        tokio::time::sleep(FAST.timeout * 4).await;
+
+        let id: StreamId = 1;
+        let open = Frame::Open {
+            id,
+            dial: format!("unix:{}", echo.display()),
+        };
+        tx.send(&open.encode())
+            .await
+            .expect("session was torn down");
+        let data = Frame::Data {
+            id,
+            bytes: b"still here".to_vec(),
+        };
+        tx.send(&data.encode())
+            .await
+            .expect("session was torn down");
+        let echoed = timeout(BOUND, data_rx.recv())
+            .await
+            .expect("no echo: session was torn down")
+            .unwrap();
+        assert_eq!(echoed, b"still here");
+    })
+    .await
+    .expect("test timed out");
+}
+
+/// A server that never sends a mux `Ping` and ignores the client's (the
+/// 13a38ed server) leaves the client running.
+#[tokio::test]
+async fn client_keeps_a_server_that_never_pings() {
+    timeout(TEST_TIMEOUT, async {
+        let fx = Fixture::new("no-ping-server");
+        let server_priv = fx.server.private.clone();
+        let client_pub = fx.client.public.clone();
+        let router = ws_router(move |t: WsServerTransport| {
+            let server_priv = server_priv.clone();
+            let client_pub = client_pub.clone();
+            async move {
+                let mut chan = SecureChannel::responder(Box::new(t), &server_priv, &client_pub)
+                    .await
+                    .unwrap();
+                while let Ok(Some(_)) = chan.recv().await {}
+            }
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await });
+
+        let mut cfg = fx.client_cfg(vec![], &[]);
+        cfg.keepalive = FAST;
+        let client = spawn_client(format!("http://{addr}"), Kind::Ws, cfg);
+        tokio::time::sleep(FAST.timeout * 4).await;
+        assert!(
+            !client.is_finished(),
+            "client gave up on a server that never pings"
+        );
+        client.abort();
+    })
+    .await
+    .expect("test timed out");
+}
+
+// ---------------------------------------------------------------------------
+// 3. A new session from the peer key supersedes the old one
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn second_session_from_same_key_takes_over() {
+    timeout(TEST_TIMEOUT, async {
+        let fx = Fixture::new("takeover");
+        let echo = fx.path("echo.sock");
+        let _echo_ended = echo_server(&echo);
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let listen = format!("127.0.0.1:{port}");
+        let forward = Forward {
+            listen: Endpoint::Tcp(listen.clone()),
+            dial_on_peer: unix(&echo),
+        };
+        let server = spawn_server(fx.server_cfg(vec![forward], &[])).await;
+        let url = format!("http://{server}");
+
+        let first = spawn_client(url.clone(), Kind::Ws, fx.client_cfg(vec![], &[&echo]));
+        let mut old_conn = connect_tcp(&listen).await;
+        assert_echo(&mut old_conn, b"via the first session").await;
+
+        let second = spawn_client(url, Kind::Ws, fx.client_cfg(vec![], &[&echo]));
+
+        assert!(
+            timeout(BOUND, first).await.is_ok(),
+            "the superseded session is still running"
+        );
+        assert_closed(&mut old_conn, BOUND).await;
+        let mut new_conn = connect_tcp(&listen).await;
+        assert_echo(&mut new_conn, b"via the second session").await;
+        assert!(
+            !second.is_finished(),
+            "the newest session must own the forward"
+        );
+    })
+    .await
+    .expect("test timed out");
+}
+
+// ---------------------------------------------------------------------------
+// 4. SSE resume against a restarted server
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn sse_resume_after_server_restart_starts_fresh() {
+    timeout(TEST_TIMEOUT, async {
+        let fx = Fixture::new("restart");
+        let echo = fx.path("echo.sock");
+        let local = fx.path("local.sock");
+        let _echo_ended = echo_server(&echo);
+
+        let before = spawn_server(fx.server_cfg(vec![], &[&echo])).await;
+        let after = spawn_server(fx.server_cfg(vec![], &[&echo])).await;
+        let relay = Relay::start(before).await;
+        let cfg = fx.client_cfg(vec![unix_forward(&local, &echo)], &[]);
+
+        let client = spawn_client(relay.url(), Kind::Sse, cfg.clone());
+        let mut sock = connect_unix(&local).await;
+        assert_echo(&mut sock, b"before the restart").await;
+
+        relay.retarget(after);
+        relay.cut();
+
+        // Well under the keepalive timeout: the refusal ends it, not silence.
+        let quick = Duration::from_secs(3);
+        assert!(
+            timeout(quick, client).await.is_ok(),
+            "client stayed wedged resuming a session the server no longer has"
+        );
+        assert_closed(&mut sock, quick).await;
+
+        let _fresh = spawn_client(relay.url(), Kind::Sse, cfg);
+        let mut sock = connect_unix(&local).await;
+        assert_echo(&mut sock, b"after the restart").await;
+    })
+    .await
+    .expect("test timed out");
+}
+
+// ---------------------------------------------------------------------------
+// 5. Handshake deadline
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn server_drops_a_peer_that_never_completes_the_handshake() {
+    timeout(TEST_TIMEOUT, async {
+        let fx = Fixture::new("mute-client");
+        let mut cfg = fx.server_cfg(vec![], &[]);
+        cfg.handshake_timeout = Duration::from_secs(1);
+        let server = spawn_server(cfg).await;
+
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{server}/ws"))
+            .await
+            .unwrap();
+        let sse = reqwest::get(format!("http://{server}/poll?sid=mute&ack=0"))
+            .await
+            .unwrap();
+        assert!(sse.status().is_success());
+        let mut sse = sse.bytes_stream();
+
+        loop {
+            match timeout(BOUND, ws.next()).await {
+                Err(_) => panic!("ws peer that never handshakes is still connected"),
+                Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_))))
+                | Ok(Some(Err(_)))
+                | Ok(None) => break,
+                Ok(Some(Ok(_))) => continue,
+            }
+        }
+        loop {
+            match timeout(BOUND, sse.next()).await {
+                Err(_) => panic!("sse peer that never handshakes is still attached"),
+                Ok(Some(Ok(_))) => continue,
+                Ok(Some(Err(_))) | Ok(None) => break,
+            }
+        }
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn client_gives_up_on_a_server_that_never_answers_the_handshake() {
+    timeout(TEST_TIMEOUT, async {
+        let fx = Fixture::new("mute-server");
+        let router = ws_router(|t: WsServerTransport| async move {
+            let _held = t;
+            std::future::pending::<()>().await;
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await });
+
+        let mut cfg = fx.client_cfg(vec![], &[]);
+        cfg.handshake_timeout = Duration::from_secs(1);
+        let t = WsClientTransport::connect(&format!("http://{addr}"))
+            .await
+            .unwrap();
+        let res = timeout(
+            BOUND,
+            session::establish(Box::new(t), &cfg, Role::Initiator),
+        )
+        .await
+        .expect("client handshake against a mute server never gave up");
+        assert!(res.is_err());
+    })
+    .await
+    .expect("test timed out");
+}

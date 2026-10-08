@@ -1,3 +1,5 @@
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -166,11 +168,14 @@ pub async fn dial(ep: &Endpoint) -> Result<Box<dyn Socket>> {
 
 /// Run the listening side of every locally-declared `Forward`: for each
 /// accepted connection, open a mux stream telling the peer to dial
-/// `dial_on_peer`, and relay bytes until either side closes. Runs for the
-/// life of the process (or until every listener errors out).
+/// `dial_on_peer`, and relay bytes until either side closes.
 ///
 /// Also records per-forward telemetry (connections, bytes) and, per forward,
 /// runs an idle-gated dial-check probe (see [`idle_probe`]).
+///
+/// The listeners and probes live inside this future rather than in spawned
+/// tasks, so dropping it closes the listeners synchronously and the next
+/// session can bind the same endpoints immediately.
 pub async fn run_listen_side(mux: Arc<Mux>, forwards: Vec<Forward>) -> Result<()> {
     // Callers select! this against the accept side, where the first future to
     // finish ends the session — so with nothing to listen on, pend forever
@@ -179,56 +184,54 @@ pub async fn run_listen_side(mux: Arc<Mux>, forwards: Vec<Forward>) -> Result<()
         std::future::pending::<()>().await;
     }
     spawn_telemetry_logger();
-    // A JoinSet (not detached spawns) so that dropping this future — e.g. the
-    // reconnect loop cancelling a dead session's forwarder — aborts the accept
-    // loops and idle probes with it, closing the listeners and releasing the
-    // dead mux. Detached tasks here would leak per reconnect and keep probing
-    // a torn-down mux.
-    let mut tasks = tokio::task::JoinSet::new();
+    let mut loops: Vec<Pin<Box<dyn Future<Output = ()> + Send>>> = Vec::new();
     for fwd in forwards {
         let listener = bind_listener(&fwd.listen).await?;
-        let mux = mux.clone();
         let dial_spec = fwd.dial_on_peer.to_spec();
         let stat = metrics::registry().forward(&dial_spec);
-        // Idle-gated active dial-check: fills the silence when this forward has
-        // no live connection. Real traffic (on_open/on_close) suppresses it, so
-        // it adds no traffic except in quiet times.
+        // Idle-gated active dial-check: real traffic (on_open/on_close)
+        // suppresses it, so it adds traffic only in quiet times.
         if probe_enabled() {
-            tasks.spawn(idle_probe(mux.clone(), dial_spec.clone(), stat));
+            loops.push(Box::pin(idle_probe(mux.clone(), dial_spec.clone(), stat)));
         }
-        tasks.spawn(async move {
-            loop {
-                let sock = match listener.accept().await {
-                    Ok(sock) => sock,
-                    Err(e) => {
-                        tracing::warn!("forward listener accept failed: {e:#}");
-                        continue;
-                    }
-                };
-                let mux = mux.clone();
-                let dial_spec = dial_spec.clone();
-                tokio::spawn(async move {
-                    stat.on_open();
-                    let mut stream = mux.open(dial_spec).await;
-                    let mut sock = sock;
-                    match tokio::io::copy_bidirectional(&mut sock, &mut stream).await {
-                        Ok((to_peer, from_peer)) => stat.on_close(to_peer, from_peer),
-                        Err(e) => {
-                            tracing::debug!("forward relay ended: {e:#}");
-                            stat.on_close(0, 0);
-                        }
-                    }
-                });
+        let accept = accept_loop(listener, mux.clone(), dial_spec, stat);
+        loops.push(Box::pin(accept));
+    }
+    futures::future::join_all(loops).await;
+    Ok(())
+}
+
+async fn accept_loop(
+    listener: Listener,
+    mux: Arc<Mux>,
+    dial_spec: String,
+    stat: &'static metrics::ForwardStat,
+) {
+    loop {
+        let mut sock = match listener.accept().await {
+            Ok(sock) => sock,
+            Err(e) => {
+                tracing::warn!("forward listener accept failed: {e:#}");
+                continue;
+            }
+        };
+        let mut stream = mux.open(dial_spec.clone()).await;
+        stat.on_open();
+        tokio::spawn(async move {
+            match tokio::io::copy_bidirectional(&mut sock, &mut stream).await {
+                Ok((to_peer, from_peer)) => stat.on_close(to_peer, from_peer),
+                Err(e) => {
+                    tracing::debug!("forward relay ended: {e:#}");
+                    stat.on_close(0, 0);
+                }
             }
         });
     }
-    while tasks.join_next().await.is_some() {}
-    Ok(())
 }
 
 /// Run the accepting side: for every peer-initiated `Open`, dial the
 /// requested endpoint locally and relay bytes until either side closes.
-/// Returns once the mux itself is torn down (peer disconnected).
+/// Returns once the mux is down.
 ///
 /// Only endpoints `policy` allows are dialed; any other request is refused
 /// (the stream is dropped, closing it) before anything local is touched.

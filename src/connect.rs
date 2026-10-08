@@ -4,10 +4,9 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 
 use crate::cli::{ConnectArgs, TransportKind};
-use crate::forward::{self, DialPolicy, Forward};
+use crate::forward::{DialPolicy, Forward};
 use crate::keys;
-use crate::mux::Mux;
-use crate::secure::SecureChannel;
+use crate::session::{self, Role, SessionConfig};
 use crate::transport::http::HttpClientTransport;
 use crate::transport::ws::WsClientTransport;
 use crate::transport::Transport;
@@ -31,9 +30,10 @@ pub async fn run(args: ConnectArgs) -> Result<()> {
         .collect::<Result<_>>()?;
     let policy = Arc::new(DialPolicy::parse(&args.allow_dial)?);
     crate::serve::log_dial_policy(&policy);
+    let cfg = SessionConfig::new(our_key, peer_pub, forwards, policy);
 
     if !reconnect_enabled() {
-        return run_session(&args, &our_key, &peer_pub, forwards, policy).await;
+        return run_session(&args, &cfg).await;
     }
 
     let min_backoff = Duration::from_millis(500);
@@ -41,7 +41,7 @@ pub async fn run(args: ConnectArgs) -> Result<()> {
     let mut backoff = min_backoff;
     loop {
         let started = Instant::now();
-        match run_session(&args, &our_key, &peer_pub, forwards.clone(), policy.clone()).await {
+        match run_session(&args, &cfg).await {
             Ok(()) => tracing::warn!("culvert connect: tunnel dropped"),
             Err(e) => tracing::warn!("culvert connect: session failed: {e:#}"),
         }
@@ -57,36 +57,26 @@ pub async fn run(args: ConnectArgs) -> Result<()> {
 }
 
 /// Dial the transport, run the Noise handshake, and forward until the tunnel
-/// dies. Returns when the mux tears down (server gone) or a side errors.
-async fn run_session(
-    args: &ConnectArgs,
-    our_key: &[u8],
-    peer_pub: &[u8],
-    forwards: Vec<Forward>,
-    policy: Arc<DialPolicy>,
-) -> Result<()> {
+/// dies. Returns when the mux goes down (server gone or silent) or a side
+/// errors. Each transport attempt is bounded by the handshake deadline.
+async fn run_session(args: &ConnectArgs, cfg: &SessionConfig) -> Result<()> {
+    let limit = cfg.handshake_timeout;
+    let ws = || bounded(limit, "ws transport", WsClientTransport::connect(&args.url));
+    let sse = || {
+        bounded(
+            limit,
+            "sse transport",
+            HttpClientTransport::connect(&args.url),
+        )
+    };
     let (transport, selected): (Box<dyn Transport>, &str) = match args.transport {
-        TransportKind::Ws => (
-            Box::new(
-                WsClientTransport::connect(&args.url)
-                    .await
-                    .context("connect ws transport")?,
-            ),
-            "ws",
-        ),
-        TransportKind::Sse => (
-            Box::new(
-                HttpClientTransport::connect(&args.url)
-                    .await
-                    .context("connect sse transport")?,
-            ),
-            "sse",
-        ),
-        TransportKind::Auto => match WsClientTransport::connect(&args.url).await {
+        TransportKind::Ws => (Box::new(ws().await?), "ws"),
+        TransportKind::Sse => (Box::new(sse().await?), "sse"),
+        TransportKind::Auto => match ws().await {
             Ok(t) => (Box::new(t), "ws"),
             Err(e) => {
                 tracing::info!("ws transport unavailable ({e:#}); falling back to sse/poll");
-                match HttpClientTransport::connect(&args.url).await {
+                match sse().await {
                     Ok(t) => (Box::new(t), "sse"),
                     Err(e) => bail!("both ws and sse/poll transports failed: {e:#}"),
                 }
@@ -95,24 +85,25 @@ async fn run_session(
     };
     tracing::info!(transport = selected, "culvert connect: transport selected");
 
-    let chan = SecureChannel::initiator(transport, our_key, peer_pub)
-        .await
-        .context("noise initiator handshake")?;
-    let mux = Arc::new(Mux::start(chan, true));
+    let mux = session::establish(transport, cfg, Role::Initiator).await?;
 
     tracing::info!(
         url = %args.url,
         transport = selected,
-        forwards = forwards.len(),
+        forwards = cfg.forwards.len(),
         "culvert connect: tunnel established"
     );
 
-    // select! (not join!): the accept side returns when the mux tears down —
-    // that ends the whole session, cancelling the listen side (its JoinSet
-    // aborts the accept loops and probes, closing the local listeners) so the
-    // reconnect loop can re-dial and rebind cleanly.
-    tokio::select! {
-        r = forward::run_accept_side(mux.clone(), policy) => r.context("forward accept side"),
-        r = forward::run_listen_side(mux.clone(), forwards) => r.context("forward listen side"),
-    }
+    session::run(mux, cfg, std::future::pending()).await
+}
+
+async fn bounded<T>(
+    limit: Duration,
+    what: &str,
+    fut: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    tokio::time::timeout(limit, fut)
+        .await
+        .map_err(|_| anyhow::anyhow!("connect {what}: timed out after {limit:?}"))?
+        .with_context(|| format!("connect {what}"))
 }

@@ -15,10 +15,11 @@
 //! by the direct-connection tests) at `<base>/ws`, either directly or by
 //! tunneling through an HTTP forward proxy via `CONNECT` when
 //! `https_proxy`/`http_proxy` is set — mirroring
-//! `HttpClientTransport::build_client`'s proxy + cell CA bundle handling. A
-//! periodic WS `Ping` keeps the link busy under the egress proxy's silence
-//! cutoff even when the mux is otherwise idle. One inbound/outbound binary WS
-//! frame maps to exactly one transport message.
+//! `HttpClientTransport::build_client`'s proxy + cell CA bundle handling. One
+//! inbound/outbound binary WS frame maps to exactly one transport message.
+//! Liveness is the mux's `Ping`; the client's WS `Ping` additionally draws a
+//! `Pong` from any server, so the down direction carries traffic even from a
+//! server that sends no mux `Ping`.
 //!
 //! **Server** (`ws_router`): an axum `GET /ws` route; each accepted connection
 //! is upgraded and handed to the session handler as a fresh
@@ -48,8 +49,7 @@ use url::Url;
 
 use super::{ChannelSink, ChannelSource, Transport, TransportSink, TransportSource};
 
-/// Keepalive ping period: comfortably under the ~10s egress-proxy silence
-/// cutoff, and well clear of the 8s SSE keepalive the fallback transport uses.
+/// WS ping period: under the ~10s egress-proxy silence cutoff.
 const PING_INTERVAL: Duration = Duration::from_secs(4);
 
 /// Channel capacity between the pump tasks and the `Transport` handle,
@@ -393,9 +393,7 @@ impl Transport for WsServerTransport {
     }
 }
 
-/// Drains outbound app messages onto the wire as binary frames. The server
-/// sends no keepalive of its own — only the client dials out through the
-/// egress proxy that needs one.
+/// Drains outbound app messages onto the wire as binary frames.
 async fn server_writer(
     mut write: SplitSink<WebSocket, AxumMessage>,
     mut outbound_rx: mpsc::Receiver<Vec<u8>>,
