@@ -30,7 +30,7 @@ use base64::Engine;
 use futures::stream::{Stream, StreamExt};
 
 use super::reliable::{
-    ClientTransport, Dialer, LinkSink, LinkSource, PushResult, SessionRegistry,
+    ClientTransport, Dialer, LinkSink, LinkSource, PushResult, SessionGone, SessionRegistry,
     DEFAULT_SESSION_GRACE,
 };
 use super::{Transport, TransportSink, TransportSource};
@@ -121,14 +121,11 @@ impl Dialer for HttpDialer {
     async fn dial(&self, ack: u64) -> Result<(Box<dyn LinkSink>, Box<dyn LinkSource>)> {
         let poll_url = format!("{}/poll?sid={}&ack={}", self.base, self.sid, ack);
         let push_url = format!("{}/push?sid={}", self.base, self.sid);
-        let resp = self
-            .http
-            .get(&poll_url)
-            .send()
-            .await
-            .context("GET /poll")?
-            .error_for_status()
-            .context("/poll status")?;
+        let resp = self.http.get(&poll_url).send().await.context("GET /poll")?;
+        if resp.status() == StatusCode::GONE {
+            return Err(SessionGone.into());
+        }
+        let resp = resp.error_for_status().context("/poll status")?;
         let source = SseSource {
             body: resp.bytes_stream().boxed(),
             buf: Vec::new(),
@@ -252,19 +249,19 @@ struct SidQuery {
 async fn poll(
     State(registry): State<Arc<SessionRegistry>>,
     Query(q): Query<PollQuery>,
-) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let attachment = registry.attach(&q.sid, q.ack);
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, StatusCode> {
+    let attachment = registry.attach(&q.sid, q.ack).ok_or(StatusCode::GONE)?;
     let guard = attachment.guard; // dropped when the SSE stream is dropped
     let stream = tokio_stream::wrappers::ReceiverStream::new(attachment.sink_rx).map(move |seg| {
         // Hold the detach guard alive for the life of the stream.
         let _ = &guard;
         Ok(Event::default().data(BASE64.encode(&seg)))
     });
-    Sse::new(stream).keep_alive(
+    Ok(Sse::new(stream).keep_alive(
         KeepAlive::new()
             .interval(Duration::from_secs(KEEPALIVE_SECS))
             .text("ka"),
-    )
+    ))
 }
 
 async fn push(

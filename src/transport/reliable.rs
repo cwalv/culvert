@@ -230,8 +230,23 @@ pub trait LinkSource: Send {
     async fn recv(&mut self) -> Option<Vec<u8>>;
 }
 
+/// The server holds no session for a resume (it restarted, or the session
+/// expired). Nothing can be replayed into a fresh session, so the client
+/// transport ends and the caller starts a new one.
+#[derive(Debug)]
+pub struct SessionGone;
+
+impl std::fmt::Display for SessionGone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("server has no session to resume")
+    }
+}
+
+impl std::error::Error for SessionGone {}
+
 /// Opens fresh connections for the client pump, telling the peer our highest
-/// contiguously-delivered seq so it can prune and replay.
+/// contiguously-delivered seq so it can prune and replay. Fails with
+/// [`SessionGone`] when the session cannot be resumed.
 #[async_trait]
 pub trait Dialer: Send + Sync + 'static {
     async fn dial(&self, ack: u64) -> Result<(Box<dyn LinkSink>, Box<dyn LinkSource>)>;
@@ -315,6 +330,7 @@ async fn client_pump(
                 loop {
                     match dialer.dial(endpoint.highest_delivered()).await {
                         Ok(c) => break c,
+                        Err(e) if e.is::<SessionGone>() => return,
                         Err(_) => {
                             tokio::time::sleep(backoff).await;
                             backoff = (backoff * 2).min(BACKOFF_MAX);
@@ -484,8 +500,9 @@ impl SessionRegistry {
     }
 
     /// Handle a `GET /poll?sid&ack`: create the session if new, then attach a
-    /// fresh SSE sink and hand back the receiver to stream.
-    pub fn attach(self: &Arc<Self>, sid: &str, ack: u64) -> Attachment {
+    /// fresh SSE sink and hand back the receiver to stream. `None` for a
+    /// resume (`ack > 0`) of a session that no longer exists.
+    pub fn attach(self: &Arc<Self>, sid: &str, ack: u64) -> Option<Attachment> {
         let mut sessions = self.sessions.lock().unwrap();
         // Drop a session whose pump has already exited (expired/hard-closed).
         if let Some(h) = sessions.get(sid) {
@@ -494,6 +511,9 @@ impl SessionRegistry {
             }
         }
         if !sessions.contains_key(sid) {
+            if ack > 0 {
+                return None;
+            }
             let handle = self.spawn_session(sid.to_string());
             sessions.insert(sid.to_string(), handle);
         }
@@ -509,7 +529,7 @@ impl SessionRegistry {
             poll_tx: handle.poll_tx.clone(),
             generation,
         };
-        Attachment { sink_rx, guard }
+        Some(Attachment { sink_rx, guard })
     }
 
     /// Handle a `POST /push?sid`: feed the body (an encoded segment) to the

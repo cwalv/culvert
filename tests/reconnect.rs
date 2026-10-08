@@ -21,7 +21,8 @@ use culvert::proto::INITIAL_CREDIT;
 use culvert::secure::SecureChannel;
 use culvert::transport::http::{transport_router, HttpClientTransport, HttpDialer};
 use culvert::transport::reliable::{
-    ClientTransport, Dialer, LinkSink, LinkSource, PushResult, ServerTransport, SessionRegistry,
+    ClientTransport, Dialer, LinkSink, LinkSource, PushResult, ServerTransport, SessionGone,
+    SessionRegistry,
 };
 use culvert::transport::Transport;
 
@@ -72,7 +73,7 @@ impl MemDialer {
 #[async_trait]
 impl Dialer for MemDialer {
     async fn dial(&self, ack: u64) -> Result<(Box<dyn LinkSink>, Box<dyn LinkSource>)> {
-        let attachment = self.registry.attach(&self.sid, ack);
+        let attachment = self.registry.attach(&self.sid, ack).ok_or(SessionGone)?;
         let ctl = Arc::new(ConnCtl {
             severed: AtomicBool::new(false),
             notify: Notify::new(),
@@ -429,7 +430,7 @@ async fn idle_session_expires_after_grace() {
 
     // Attach once, then drop the connection (guard + sink) to simulate the
     // client vanishing without a reconnect.
-    let attachment = registry.attach("idle-sess", 0);
+    let attachment = registry.attach("idle-sess", 0).unwrap();
     drop(attachment);
 
     // Before grace elapses the session still exists.
