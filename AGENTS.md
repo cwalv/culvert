@@ -126,7 +126,11 @@ It spawns a file+echo server, then `serve` and `connect` per transport as
 real processes on loopback (the example re-executes culvert's own CLI, so it
 measures the library it was built with; `--bin <path>` measures another
 culvert build, e.g. a base commit, and `--config <file>` passes a tuning file
-to both). Phases (`--phases`): `throughput` (one GET of `--sizes`, 1 B to
+to both). `--serve-bin` / `--connect-bin` pick each side's build alone, which
+is how to measure a rollout state: a new serve with the cell's old client, or
+the reverse. Each side gets `--allow-dial` only if its `--help` lists it, and
+`--config` is refused up front for a build without it; a tunnel process that
+exits early stops the run with its exit status and last log line. Phases (`--phases`): `throughput` (one GET of `--sizes`, 1 B to
 100 MB), `latency` (`--lat-n` 200 B echoes on one stream, p50/p99, stopping
 after `--lat-budget-ms`), `concurrency` (`--k` parallel `--k-size` GETs, tcp
 targets), `setup` (process spawn to first byte, fresh tunnel each time).
@@ -135,13 +139,22 @@ Targets are `<ws|sse>-<fwd|rev>-<tcp|unix>` plus `direct-*` and, when
 connect side so the payload flows down (serve to connect), `rev` listens on
 the serve side. Target order rotates every repetition, cells print as median
 [min-max], CPU and RSS come from `/proc` per named process (serve vs
-connect), and every measurement is a JSON line in `<out>/rows.jsonl`
+connect), every GET checks each byte of the body against the file server's
+pattern (a corrupting tunnel fails the cell instead of looking fast), and
+every measurement is a JSON line in `<out>/rows.jsonl`
 (`--summarize <rows.jsonl>` reprints the tables). Every request has a
 deadline (`--req-timeout-ms`, 30 s); a failed cell is reported and its tunnel
 restarted, so a wedge never hangs the run. `--rtt-ms` puts a fault proxy with
 half that delay each way between connect and serve. The default run takes
 about 5 minutes; with `--rtt-ms`, pick small `--sizes` (sse runs at
 ~0.2 MB/s at 40 ms).
+
+`cargo test` covers the harness: `tests/bench_harness.rs` (no libtest
+harness, since the harness re-executes the binary it runs in) includes the
+example's modules and runs a seconds-long ws+sse pass, failing on any failed
+cell, a missing per-side CPU column or a serve/connect pid mix-up; the
+example's own unit tests (`[[example]] test = true`) cover the report math and
+the body check.
 
 Baseline at 211caf6 (24-core host, 5 reps), the numbers a change should move:
 - **ws Nagle stall**: 200 B echo p50 82 ms over ws (sse 0.42 ms, chisel
@@ -309,7 +322,7 @@ add a key.
 ## Milestone status
 
 All milestones through 0.3.0 and the liveness work landed. `cargo build` +
-`cargo test` (92 tests) + `cargo clippy --all-targets` are clean, and a live
+`cargo test` (99 tests) + `cargo clippy --all-targets` are clean, and a live
 loopback — real `serve` + `connect` over localhost, forwarding a Unix socket to
 an echo server, 300 KiB (> the initial credit) — round-trips byte-intact.
 

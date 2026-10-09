@@ -39,6 +39,10 @@ pub struct Row {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub variant: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub serve_pid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connect_pid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub serve_rss_kb: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub connect_rss_kb: Option<u64>,
@@ -61,6 +65,11 @@ pub fn median(v: &[f64]) -> f64 {
     } else {
         (s[n / 2 - 1] + s[n / 2]) / 2.0
     }
+}
+
+/// The nearest-rank `p` quantile of `sorted`, which must not be empty.
+pub fn quantile(sorted: &[f64], p: f64) -> f64 {
+    sorted[((sorted.len() - 1) as f64 * p).round() as usize]
 }
 
 /// `median [min-max]`, or `-` with no values.
@@ -395,6 +404,63 @@ fn memory(o: &mut String, rows: &[&Row]) {
             kb(r.connect_rss_kb),
             kb(r.connect_hwm_kb),
             s(r.connect_total_cpu_s)
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn median_of_odd_and_even_counts() {
+        assert_eq!(median(&[3.0, 1.0, 2.0]), 2.0);
+        assert_eq!(median(&[4.0, 1.0, 3.0, 2.0]), 2.5);
+        assert_eq!(median(&[7.0]), 7.0);
+    }
+
+    #[test]
+    fn quantile_is_nearest_rank() {
+        let v: Vec<f64> = (1..=1000).map(f64::from).collect();
+        assert_eq!(quantile(&v, 0.5), 501.0);
+        assert_eq!(quantile(&v, 0.99), 990.0);
+        assert_eq!(quantile(&v, 0.0), 1.0);
+        assert_eq!(quantile(&v, 1.0), 1000.0);
+        assert_eq!(quantile(&[5.0], 0.99), 5.0);
+    }
+
+    #[test]
+    fn cell_is_median_with_range() {
+        assert_eq!(cell(&[], two), "-");
+        assert_eq!(cell(&[1.5], two), "1.50");
+        assert_eq!(cell(&[3.0, 1.0, 2.0], two), "2.00 [1.00-3.00]");
+        assert_eq!(cell(&[0.5, 20.0, 1500.0], dur), "20ms [500us-1.50s]");
+    }
+
+    fn row(target: &str, size: u64, ms: f64, serve: f64, connect: f64) -> Row {
+        Row {
+            phase: "throughput".into(),
+            target: target.into(),
+            size,
+            ms,
+            ok: true,
+            serve_cpu_s: Some(serve),
+            connect_cpu_s: Some(connect),
+            ..Row::default()
+        }
+    }
+
+    #[test]
+    fn rate_table_scales_cpu_per_100_mb_in_its_own_column() {
+        let rows = [
+            row("ws-fwd-tcp", 10_000_000, 100.0, 0.01, 0.03),
+            row("ws-fwd-tcp", 10_000_000, 200.0, 0.02, 0.04),
+            row("ws-fwd-tcp", 10_000_000, 400.0, 0.03, 0.05),
+        ];
+        let out = summary(&rows);
+        assert!(
+            out.contains("| ws-fwd-tcp | 50 [25-100] | 0.20 [0.10-0.30] | 0.40 [0.30-0.50] |"),
+            "{out}"
         );
     }
 }

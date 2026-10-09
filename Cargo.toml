@@ -32,6 +32,14 @@ schemars = { version = "1", features = ["preserve_order"] }
 serde_json = "1"
 serde_path_to_error = "0.1"
 
+[[example]]
+name = "bench"
+test = true
+
+[[test]]
+name = "bench_harness"
+harness = false
+
 [dev-dependencies]
 tokio = { version = "1", features = ["process", "io-std", "signal"] }
 libc = "0.2"

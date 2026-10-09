@@ -1,11 +1,11 @@
 //! Child processes the harness owns: spawned with SIGKILL as their parent-death
 //! signal, killed on drop, and measured through `/proc`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 
@@ -15,6 +15,8 @@ const USER_HZ: f64 = 100.0;
 pub struct Proc {
     child: Child,
     pid: u32,
+    name: String,
+    log: PathBuf,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -51,10 +53,11 @@ impl Proc {
     }
 
     fn start(name: &str, log_dir: &Path, argv: &[String], piped: bool) -> Result<Proc> {
+        let log_path = log_dir.join(format!("{name}.log"));
         let log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(log_dir.join(format!("{name}.log")))?;
+            .open(&log_path)?;
         let mut cmd = Command::new(&argv[0]);
         cmd.args(&argv[1..])
             .stdin(Stdio::null())
@@ -84,7 +87,34 @@ impl Proc {
             .spawn()
             .with_context(|| format!("spawn {name}: {argv:?}"))?;
         let pid = child.id().context("child pid")?;
-        Ok(Proc { child, pid })
+        Ok(Proc {
+            child,
+            pid,
+            name: name.into(),
+            log: log_path,
+        })
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// Resolves when the process exits, to an error carrying its status and
+    /// the last line of its log.
+    pub async fn exited(&mut self) -> anyhow::Error {
+        let status = match self.child.wait().await {
+            Ok(s) => s.to_string(),
+            Err(e) => e.to_string(),
+        };
+        let text = std::fs::read_to_string(&self.log).unwrap_or_default();
+        let last = text.lines().rev().find(|l| !l.trim().is_empty());
+        anyhow!(
+            "{} {}: {} (log {})",
+            self.name,
+            status,
+            last.unwrap_or("no output"),
+            self.log.display()
+        )
     }
 
     pub fn stat(&self) -> Stat {

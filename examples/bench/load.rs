@@ -126,7 +126,7 @@ async fn echo(s: &mut Box<dyn Io>) -> Result<()> {
 }
 
 /// Read up to the blank line; returns the head and any bytes past it.
-async fn read_head(s: &mut Box<dyn Io>) -> Result<(String, usize)> {
+async fn read_head(s: &mut Box<dyn Io>) -> Result<(String, Vec<u8>)> {
     let mut head = Vec::new();
     let mut buf = vec![0u8; IO_BUF];
     loop {
@@ -134,7 +134,7 @@ async fn read_head(s: &mut Box<dyn Io>) -> Result<(String, usize)> {
         ensure!(n > 0, "EOF in the header");
         head.extend_from_slice(&buf[..n]);
         if let Some(i) = head.windows(4).position(|w| w == b"\r\n\r\n") {
-            let extra = head.len() - i - 4;
+            let extra = head.split_off(i + 4);
             head.truncate(i);
             return Ok((String::from_utf8_lossy(&head).into_owned(), extra));
         }
@@ -142,8 +142,27 @@ async fn read_head(s: &mut Box<dyn Io>) -> Result<(String, usize)> {
     }
 }
 
-/// GET `size` bytes from the file server at `addr`; the time from connect to
-/// the last byte.
+/// Byte `i` of every file body is `i as u8`: the 1 MiB pattern repeats on a
+/// multiple of 256.
+fn check_body(chunk: &[u8], offset: u64) -> Result<()> {
+    static EXPECTED: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    let expected = EXPECTED.get_or_init(|| (0..IO_BUF + MAX_HEAD + 256).map(|i| i as u8).collect());
+    let start = (offset % 256) as usize;
+    let want = &expected[start..start + chunk.len()];
+    if chunk != want {
+        let i = chunk.iter().zip(want).position(|(a, b)| a != b).unwrap();
+        bail!(
+            "byte {} is {:#04x}, not {:#04x}",
+            offset + i as u64,
+            chunk[i],
+            want[i]
+        );
+    }
+    Ok(())
+}
+
+/// GET `size` bytes from the file server at `addr`, checking every byte; the
+/// time from connect to the last byte.
 pub async fn get(addr: &Addr, size: u64) -> Result<Duration> {
     let t0 = Instant::now();
     let mut s = addr.connect().await?;
@@ -151,15 +170,17 @@ pub async fn get(addr: &Addr, size: u64) -> Result<Duration> {
         format!("GET /{size} HTTP/1.1\r\nHost: bench\r\nConnection: close\r\n\r\n").as_bytes(),
     )
     .await?;
-    let (head, got) = read_head(&mut s).await?;
+    let (head, extra) = read_head(&mut s).await?;
     ensure!(head.starts_with("HTTP/1.1 200"), "status: {head}");
-    let mut got = got as u64;
+    check_body(&extra, 0)?;
+    let mut got = extra.len() as u64;
     let mut buf = vec![0u8; IO_BUF];
     while got < size {
         let n = s.read(&mut buf).await?;
         if n == 0 {
             bail!("EOF after {got} of {size} bytes");
         }
+        check_body(&buf[..n], got)?;
         got += n as u64;
     }
     ensure!(got == size, "{got} bytes instead of {size}");
@@ -200,4 +221,30 @@ pub async fn echo_rtts(
         }
     }
     Ok(rtts)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn check_body_finds_the_first_wrong_byte() {
+        let body: Vec<u8> = (0..3 * super::PATTERN_BYTES).map(|i| i as u8).collect();
+        for offset in [
+            0,
+            1,
+            255,
+            256,
+            super::PATTERN_BYTES - 7,
+            super::PATTERN_BYTES + 3,
+        ] {
+            super::check_body(&body[offset..offset + super::IO_BUF], offset as u64).unwrap();
+        }
+        let err = super::check_body(&body[10..20], 11)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, "byte 11 is 0x0a, not 0x0b");
+        let mut swapped = body[1000..1100].to_vec();
+        swapped[42] ^= 0xff;
+        let err = super::check_body(&swapped, 1000).unwrap_err().to_string();
+        assert!(err.starts_with("byte 1042 "), "{err}");
+    }
 }
