@@ -830,12 +830,13 @@ impl Replay {
 /// Copies both ways until both directions finish or the mux goes down,
 /// starting with what `replay` holds. Once the mux is down, what the peer
 /// sent before is still handed to the local socket, for up to
-/// `forward.down_drain_ms`, before the relay ends. Holds no [`Mux`], so
-/// dropping the session takes its relays down.
+/// `forward.down_drain_ms`, before the relay ends. A relay its local socket
+/// fails closes the stream with that cause, so the peer's relay ends too.
+/// Holds no [`Mux`], so dropping the session takes its relays down.
 async fn relay(
     sock: &mut dyn Socket,
     replay: &mut Replay,
-    mut stream: Stream,
+    stream: Stream,
     down: DownWatch,
     cfg: &ForwardConfig,
 ) -> Relayed {
@@ -848,17 +849,19 @@ async fn relay(
         written: 0,
         delivered: &delivered,
     };
+    let cut = AtomicBool::new(false);
+    let mut peer = ToPeer { stream, cut: &cut };
     let tunnel_down = || Some((Cause::TunnelDown, "tunnel down".to_string()));
     let copied = {
-        let copy =
-            tokio::io::copy_bidirectional_with_sizes(&mut local, &mut stream, buffer, buffer);
+        let copy = tokio::io::copy_bidirectional_with_sizes(&mut local, &mut peer, buffer, buffer);
         tokio::pin!(copy);
         tokio::select! {
         copied = &mut copy => Some(copied),
         () = down.clone().closed() => {
             // The peer's last bytes, and its EOF, may be queued behind the
-            // frame that took the mux down: deliver them, but stop waiting
-            // on a local side whose bytes can no longer go anywhere.
+            // frame that took the mux down: deliver them, while the local
+            // side's bytes, which can no longer go anywhere, wait.
+            cut.store(true, Ordering::Relaxed);
             let drained = std::future::poll_fn(|cx| match copy.as_mut().poll(cx) {
                 Poll::Ready(copied) => Poll::Ready(Some(copied)),
                 Poll::Pending if delivered.load(Ordering::Relaxed) => Poll::Ready(None),
@@ -876,7 +879,9 @@ async fn relay(
             None if down.is_down() => tunnel_down(),
             None => {
                 tracing::debug!("forward relay ended: {e}");
-                Some((Cause::IoError, e.to_string()))
+                let reason = e.to_string();
+                peer.stream.refuse(format!("{}: {reason}", Cause::IoError));
+                Some((Cause::IoError, reason))
             }
         },
     };
@@ -884,6 +889,53 @@ async fn relay(
         to_peer: local.read,
         from_peer: local.written,
         failed,
+    }
+}
+
+/// The stream as a relay copies to it: once `cut`, writes to the peer wait
+/// rather than fail, so they never end the copy toward the local socket.
+struct ToPeer<'a> {
+    stream: Stream,
+    cut: &'a AtomicBool,
+}
+
+impl AsyncRead for ToPeer<'_> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for ToPeer<'_> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        if self.cut.load(Ordering::Relaxed) {
+            return Poll::Pending;
+        }
+        Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        if self.cut.load(Ordering::Relaxed) {
+            return Poll::Pending;
+        }
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        if self.cut.load(Ordering::Relaxed) {
+            return Poll::Pending;
+        }
+        Pin::new(&mut self.stream).poll_shutdown(cx)
     }
 }
 
@@ -1035,6 +1087,8 @@ mod tests {
     use crate::mux::Peer;
     use crate::proto::{Bye, Cause as ProtoCause};
     use crate::secure::SecureChannel;
+    use std::time::Duration;
+    use tokio::time::timeout;
 
     async fn mux_pair() -> (Mux, Mux) {
         let server = crate::keys::generate().unwrap();
@@ -1051,37 +1105,143 @@ mod tests {
         )
     }
 
+    const BOUND: Duration = Duration::from_secs(5);
+
+    /// A relay on the server side of a fresh pair: `out` is the client's
+    /// end of its stream, which has sent one byte, and `local` the relay's
+    /// local socket, which holds 16 bytes.
+    struct Relaying {
+        client: Mux,
+        server: Mux,
+        out: Stream,
+        local: tokio::io::DuplexStream,
+        relaying: tokio::task::JoinHandle<Relayed>,
+    }
+
+    async fn relaying(cfg: ForwardConfig) -> Relaying {
+        let (client, server) = mux_pair().await;
+        let mut out = client.open("unix:/x").await;
+        out.write_all(b"!").await.unwrap();
+        let (_, inbound) = server.accept().await.unwrap();
+        let (local, relay_end) = tokio::io::duplex(16);
+        let down = server.watch();
+        let relaying = tokio::spawn(async move {
+            let mut sock: Box<dyn Socket> = Box::new(relay_end);
+            relay(&mut *sock, &mut Replay::up_to(0), inbound, down, &cfg).await
+        });
+        Relaying {
+            client,
+            server,
+            out,
+            local,
+            relaying,
+        }
+    }
+
+    impl Relaying {
+        /// Sends `n` bytes and EOF from the client, then ends the session
+        /// with a Bye behind them, and waits until the server's mux is down.
+        async fn send_then_end(&mut self, n: usize) {
+            self.out.write_all(&vec![7u8; n]).await.unwrap();
+            self.out.shutdown().await.unwrap();
+            self.client.finish(Some(Bye {
+                cause: ProtoCause::Done,
+                reason: "done".into(),
+            }));
+            timeout(BOUND, self.server.closed())
+                .await
+                .expect("the server's mux stayed up");
+        }
+
+        async fn relayed(self) -> Relayed {
+            timeout(BOUND, self.relaying)
+                .await
+                .expect("the relay never ended")
+                .unwrap()
+        }
+    }
+
     /// A peer that ends the session sends its Bye behind its last bytes:
     /// those still reach a local socket that takes them only after the mux
     /// is down, and then its EOF.
     #[tokio::test]
     async fn bytes_received_before_the_mux_goes_down_reach_the_local_socket() {
-        let (client, server) = mux_pair().await;
-        let mut out = client.open("unix:/x").await;
-        out.write_all(b"!").await.unwrap();
-        let (_, inbound) = server.accept().await.unwrap();
-        let (mut local, relay_end) = tokio::io::duplex(16);
-        let down = server.watch();
-        let relaying = tokio::spawn(async move {
-            let mut sock: Box<dyn Socket> = Box::new(relay_end);
-            let cfg = ForwardConfig::DEFAULT;
-            relay(&mut *sock, &mut Replay::up_to(0), inbound, down, &cfg).await
-        });
-        let data = vec![7u8; 100_000];
-        out.write_all(&data).await.unwrap();
-        out.shutdown().await.unwrap();
-        client.finish(Some(Bye {
-            cause: ProtoCause::Done,
-            reason: "done".into(),
-        }));
-        tokio::time::timeout(std::time::Duration::from_secs(5), server.closed())
-            .await
-            .unwrap();
+        let mut r = relaying(ForwardConfig::DEFAULT).await;
+        r.send_then_end(100_000).await;
         let mut got = Vec::new();
-        local.read_to_end(&mut got).await.unwrap();
-        assert_eq!(got.len(), 1 + data.len());
-        let relayed = relaying.await.unwrap();
-        assert_eq!(relayed.from_peer, 1 + data.len() as u64);
+        timeout(BOUND, r.local.read_to_end(&mut got))
+            .await
+            .expect("the local socket never got the peer's EOF")
+            .unwrap();
+        assert_eq!(got.len(), 1 + 100_000);
+        assert_eq!(r.relayed().await.from_peer, 1 + 100_000);
+    }
+
+    /// A local side still writing after the mux went down does not cut
+    /// short the delivery of what the peer sent.
+    #[tokio::test]
+    async fn a_local_side_still_writing_does_not_end_the_drain() {
+        let mut r = relaying(ForwardConfig::DEFAULT).await;
+        r.send_then_end(100_000).await;
+        r.local.write_all(b"x").await.unwrap();
+        let mut got = Vec::new();
+        timeout(BOUND, r.local.read_to_end(&mut got))
+            .await
+            .expect("the local socket never got the peer's EOF")
+            .unwrap();
+        assert_eq!(got.len(), 1 + 100_000);
+        assert_eq!(r.relayed().await.from_peer, 1 + 100_000);
+    }
+
+    /// A local side that takes nothing ends the drain at
+    /// `forward.down_drain_ms`.
+    #[tokio::test]
+    async fn the_drain_ends_at_down_drain_ms() {
+        let cfg = ForwardConfig {
+            down_drain_ms: 200,
+            ..ForwardConfig::DEFAULT
+        };
+        let mut r = relaying(cfg).await;
+        r.send_then_end(100_000).await;
+        let downed = std::time::Instant::now();
+        let local = r.local;
+        let relayed = timeout(BOUND, r.relaying)
+            .await
+            .expect("the drain never ended")
+            .unwrap();
+        let took = downed.elapsed();
+        assert!(took < Duration::from_millis(1_500), "drained for {took:?}");
+        assert_eq!(relayed.failed.map(|f| f.0), Some(Cause::TunnelDown));
+        assert!(relayed.from_peer < 100_000, "{}", relayed.from_peer);
+        drop(local);
+    }
+
+    /// A relay whose local socket fails closes the stream with the cause,
+    /// so the peer's writes fail rather than wait for credit that never
+    /// comes.
+    #[tokio::test]
+    async fn a_local_failure_reaches_the_peer() {
+        let r = relaying(ForwardConfig::DEFAULT).await;
+        let mut out = r.out;
+        drop(r.local);
+        let relayed = timeout(BOUND, r.relaying)
+            .await
+            .expect("the relay never ended")
+            .unwrap();
+        assert_eq!(relayed.failed.map(|f| f.0), Some(Cause::IoError));
+        let chunk = vec![0u8; 64 * 1024];
+        let err = timeout(BOUND, async {
+            loop {
+                if let Err(e) = out.write_all(&chunk).await {
+                    return e;
+                }
+            }
+        })
+        .await
+        .expect("the peer's writes never failed");
+        let refused = Refused::of(&err).expect("not a refusal");
+        assert!(refused.0.starts_with("io_error: "), "{refused}");
+        drop((r.client, r.server));
     }
 
     #[test]

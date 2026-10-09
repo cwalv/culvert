@@ -363,14 +363,23 @@ impl Stream {
         self.id
     }
 
-    /// Drop the stream, telling the peer why it was not taken on.
+    /// Drop the stream, telling the peer why it was not taken on or failed:
+    /// sent even after our half-close, it stops the peer's writes too.
     pub fn refuse(mut self, reason: String) {
-        self.send_close(Some(reason));
+        let close = Frame::Close {
+            id: self.id,
+            error: Some(reason),
+        };
+        let _ = self.write_tx.send(close.into());
+        self.write_close_sent = true;
     }
 
-    fn send_close(&mut self, error: Option<String>) {
+    fn send_close(&mut self) {
         if !self.write_close_sent {
-            let close = Frame::Close { id: self.id, error };
+            let close = Frame::Close {
+                id: self.id,
+                error: None,
+            };
             let _ = self.write_tx.send(close.into());
             self.write_close_sent = true;
         }
@@ -394,7 +403,7 @@ impl Stream {
 
 impl Drop for Stream {
     fn drop(&mut self) {
-        self.send_close(None);
+        self.send_close();
         let mut table = self.table.lock().unwrap();
         table.streams.remove(&self.id);
         let open = table.streams.len();
@@ -510,7 +519,7 @@ impl AsyncWrite for Stream {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         // Half-close only: our read direction stays open until the Stream drops.
-        self.send_close(None);
+        self.send_close();
         Poll::Ready(Ok(()))
     }
 }
