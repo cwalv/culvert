@@ -649,4 +649,70 @@ mod tests {
         );
         drop(server);
     }
+
+    /// One message in two frames, each under `transport.max_message_bytes`,
+    /// together over it.
+    fn fragmented() -> [Message; 2] {
+        use tokio_tungstenite::tungstenite::protocol::frame::coding::{Data, OpCode};
+        use tokio_tungstenite::tungstenite::protocol::frame::Frame;
+        let half = Config::DEFAULT.transport.max_message_bytes as usize / 2 + 1;
+        [
+            Message::Frame(Frame::message(
+                vec![0; half],
+                OpCode::Data(Data::Binary),
+                false,
+            )),
+            Message::Frame(Frame::message(
+                vec![0; half],
+                OpCode::Data(Data::Continue),
+                true,
+            )),
+        ]
+    }
+
+    #[tokio::test]
+    async fn server_refuses_a_message_over_the_limit_in_frames_under_it() {
+        let (got_tx, mut got_rx) = mpsc::unbounded_channel::<Option<usize>>();
+        let router = ws_router(&Config::DEFAULT, move |mut t: WsServerTransport| {
+            let got_tx = got_tx.clone();
+            async move {
+                while let Ok(Some(msg)) = t.recv().await {
+                    let _ = got_tx.send(Some(msg.len()));
+                }
+                let _ = got_tx.send(None);
+            }
+        });
+        let addr = serve(router).await;
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+            .await
+            .unwrap();
+        for frame in fragmented() {
+            let _ = ws.send(frame).await;
+        }
+        let got = tokio::time::timeout(BOUND, got_rx.recv()).await.unwrap();
+        assert_eq!(got, Some(None), "an oversized message was delivered");
+    }
+
+    #[tokio::test]
+    async fn client_refuses_a_message_over_the_limit_in_frames_under_it() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            for frame in fragmented() {
+                let _ = ws.send(frame).await;
+            }
+            ws
+        });
+        let mut client = WsClientTransport::connect(&format!("http://{addr}"), &Config::DEFAULT)
+            .await
+            .unwrap();
+        let got = tokio::time::timeout(BOUND, client.recv()).await.unwrap();
+        assert!(
+            matches!(got, Ok(None)),
+            "an oversized message was delivered"
+        );
+        drop(server);
+    }
 }
