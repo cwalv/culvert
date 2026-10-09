@@ -90,8 +90,12 @@ A lost session never holds the slot: one the server has not heard from for
 the dead-peer timeout, or one whose own client reconnects (a drop the server
 has not noticed yet), is replaced at once. **Side** sessions, which a client
 asks for in its handshake, own no forwards, coexist with the main session and
-with each other, and never bump or get refused. A client from before this
-scheme is refused by closing its connection.
+with each other, and never bump or get refused; a client will not open one to
+a server from before this scheme, which would make it the main session. A
+client from before this scheme is refused by closing its connection, but only
+after it has bound its forwards (unlinking any unix listen path first), so
+stop an older client on the main client's host rather than leave it to be
+refused: each of its redials takes the main client's unix sockets.
 
 ## Configuration
 

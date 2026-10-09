@@ -348,8 +348,11 @@ forwards (on both ends). A new main session is judged against the live one
 reconnecting, or a live one unheard (no inbound frame) for
 `mux.dead_peer_timeout_ms`, **superseded**; the newcomer asked `take_over`,
 the live one is **taken over**; otherwise the newcomer is **refused**. A
-replaced session is told why and given `session.takeover_timeout_ms` to
-release its listeners before the new one binds. The typed cause at each of
+replaced session releases its listeners at once, and the new one waits up to
+`session.takeover_timeout_ms` for that before binding; only then is the
+replaced session's client told why, within as long again. A side client
+reads the server's handshake payload before sending its own and stops there
+if the server lacks `admission`. The typed cause at each of
 these points is `proto::Bye { cause, reason }`, logged with a `cause` field.
 A client whose server takes part in admission waits for the verdict
 (`Admitted`, or `Bye` as an error) before `run` binds anything: binding a
@@ -487,11 +490,18 @@ target (today `unix:/tmp/muse-echo.sock`, for 8787's
 change that replaces the binary.
 
 **One main session.** A server with admission no longer lets a newer
-session displace a live one (dd24759 through 3127b40 did): during a
-cut-over, stop the old client first, or start the new one with
-`--take-over` (only clients with admission have it). An older client
-refused this way just redials with its own backoff; an older incumbent
-holds the slot only while it moves traffic.
+session displace a live one (dd24759 through 3127b40 did). On one host, stop
+the old client before starting the new one: an older client binds its
+forwards, unlinking each unix listen path first, as soon as its handshake
+ends and before the server hangs up on it, so an older client left to be
+refused takes the new client's unix sockets from it on every redial.
+`--take-over` (only clients with admission have it) is for an incumbent on
+another host or one with admission. An older incumbent holds the slot only
+while it moves traffic. Put `--take-over` in a unit only in the same change
+that installs a binary that has it; on a rollback take it out, and the
+`session.take_over`, `session.refusal_log_interval_ms` and
+`reconnect.bumped_backoff_ms` keys, which older builds reject in a config
+file.
 
 **`--config`** exists only from this build on; an older binary exits with
 "unexpected argument '--config'". Add it to a unit in the same change that
