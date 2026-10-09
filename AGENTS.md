@@ -799,9 +799,24 @@ replacements, in milliseconds where they were seconds:
 `interval_ms`, `timeout_ms`; `CULVERT_TELEMETRY_SECS` -> `[telemetry]
 interval_ms`, with `enabled = false` in place of `0`.
 
+**Release build.** Build the binary to deploy from a git archive of the
+commit, outside any project-aop workweave: a weave's root `Cargo.toml`
+claims this crate as a workspace member, so `cargo build` run there resolves
+through the weave's own lockfile instead of this crate's committed
+`Cargo.lock`. `mktemp -d` a scratch directory outside the weave, `git
+archive <commit> | tar -x -C <dir>`, append an empty `[workspace]` table to
+the extracted `Cargo.toml` (makes it a standalone package again), then
+`CULVERT_BUILD=<commit> cargo build --release --locked` there. `--locked`
+fails loudly if `Cargo.lock` has drifted from `Cargo.toml` instead of
+silently re-resolving to whatever crates.io carries that day; if it ever
+does, re-resolve and commit `Cargo.lock` from inside the repo (`cargo build`
+without `--locked`, then `cargo test` to confirm nothing moved) rather than
+hand-patching individual entries, which is how it drifted last time.
+
 **Build id.** A binary built outside a git checkout of this repo (from an
 extracted archive, say) reports build `unknown` unless `CULVERT_BUILD` is set
-at build time; set it to the commit for any such build that is deployed.
+at build time; set it to the commit for any such build that is deployed —
+the release-build recipe above does this.
 
 **Who applies what.** The chost half needs root, because the units are system
 units running as the `culvert` user from root-owned paths: install
