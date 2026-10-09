@@ -13,7 +13,7 @@ use tokio::net::{TcpListener, UnixStream};
 use tokio::time::{timeout, Instant};
 
 use culvert::cli::{Cli, Command};
-use culvert::config::Config;
+use culvert::config::{Config, MuxConfig};
 use culvert::forward::{DialPolicy, Endpoint, Forward};
 use culvert::hello::Hello;
 use culvert::proto::Frame;
@@ -258,7 +258,7 @@ async fn frozen_client(
         Box::new(t),
         &client.private,
         &server.public,
-        &Hello::ours("ws").encode(),
+        &Hello::ours("ws", MuxConfig::DEFAULT.receive_window_bytes).encode(),
     )
     .await
     .unwrap()

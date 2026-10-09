@@ -79,6 +79,7 @@ fn other_protocol() -> Vec<u8> {
             protocol: PROTOCOL + 1,
             build: "future".into(),
             transport: "mem".into(),
+            window: None,
         }),
     }
     .encode()

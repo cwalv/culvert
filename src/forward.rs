@@ -232,10 +232,11 @@ async fn accept_loop(
         };
         let stream = mux.open(dial_spec.clone()).await;
         stat.on_open();
+        let copy_buffer = cfg.copy_buffer_bytes as usize;
         let down = mux.closed();
         let stat = stat.clone();
         tokio::spawn(async move {
-            match relay(sock, stream, down).await {
+            match relay(sock, stream, down, copy_buffer).await {
                 Ok((to_peer, from_peer)) => stat.on_close(to_peer, from_peer),
                 Err(e) => {
                     tracing::debug!("forward relay ended: {e:#}");
@@ -311,7 +312,7 @@ pub async fn run_accept_side(
                     return;
                 }
             };
-            if let Err(e) = relay(sock, stream, down).await {
+            if let Err(e) = relay(sock, stream, down, cfg.copy_buffer_bytes as usize).await {
                 tracing::debug!("forward relay ended: {e:#}");
             }
         });
@@ -325,9 +326,10 @@ async fn relay(
     mut sock: Box<dyn Socket>,
     mut stream: Stream,
     down: impl Future<Output = ()>,
+    buffer: usize,
 ) -> std::io::Result<(u64, u64)> {
     tokio::select! {
-        copied = tokio::io::copy_bidirectional(&mut sock, &mut stream) => copied,
+        copied = tokio::io::copy_bidirectional_with_sizes(&mut sock, &mut stream, buffer, buffer) => copied,
         () = down => Err(std::io::Error::new(std::io::ErrorKind::ConnectionAborted, "tunnel down")),
     }
 }

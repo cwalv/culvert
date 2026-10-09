@@ -8,7 +8,7 @@ use std::time::Duration;
 use culvert::config::{Config, MuxConfig};
 use culvert::forward::{self, DialPolicy, Endpoint, Forward};
 use culvert::keys;
-use culvert::mux::Mux;
+use culvert::mux::{Mux, Peer};
 use culvert::secure::SecureChannel;
 use culvert::transport::http::{transport_router, HttpClientTransport, ServerTransport};
 
@@ -68,7 +68,12 @@ async fn run_test(allow_echo: bool) {
             let chan = SecureChannel::responder(Box::new(t), &server_priv, &client_pub, &[])
                 .await
                 .expect("server noise handshake");
-            let mux = Arc::new(Mux::start(chan, false, MuxConfig::DEFAULT, true));
+            let mux = Arc::new(Mux::start(
+                chan,
+                false,
+                MuxConfig::DEFAULT,
+                Peer::like(&MuxConfig::DEFAULT),
+            ));
             let _ = forward::run_accept_side(mux, policy, Default::default(), &Default::default())
                 .await;
         }
@@ -91,7 +96,12 @@ async fn run_test(allow_echo: bool) {
     )
     .await
     .expect("client noise handshake");
-    let mux = Arc::new(Mux::start(chan, true, MuxConfig::DEFAULT, true));
+    let mux = Arc::new(Mux::start(
+        chan,
+        true,
+        MuxConfig::DEFAULT,
+        Peer::like(&MuxConfig::DEFAULT),
+    ));
 
     let forwards = vec![Forward {
         listen: Endpoint::Unix(client_path.to_str().unwrap().to_string()),
@@ -136,7 +146,7 @@ async fn run_test(allow_echo: bool) {
     }
 
     // More than one credit window, so this exercises replenishment end to end.
-    let payload: Vec<u8> = (0..(MuxConfig::DEFAULT.initial_credit_bytes as usize * 2 + 1000))
+    let payload: Vec<u8> = (0..(MuxConfig::DEFAULT.receive_window_bytes as usize * 2 + 1000))
         .map(|i| (i % 251) as u8)
         .collect();
 

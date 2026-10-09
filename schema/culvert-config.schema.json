@@ -19,7 +19,8 @@
         },
         "sse": {
           "keepalive_interval_ms": 8000,
-          "max_unauthenticated_sessions": 32
+          "max_unauthenticated_sessions": 32,
+          "receive_window_bytes": 262144
         }
       }
     },
@@ -41,7 +42,9 @@
         "keepalive_interval_ms": 4000,
         "dead_peer_timeout_ms": 12000,
         "max_chunk_bytes": 16384,
-        "initial_credit_bytes": 262144
+        "receive_window_bytes": 2097152,
+        "credit_batch_bytes": 49152,
+        "unadvertised_window_bytes": 262144
       }
     },
     "session": {
@@ -64,6 +67,7 @@
       "$ref": "#/$defs/ForwardConfig",
       "default": {
         "tcp_nodelay": true,
+        "copy_buffer_bytes": 65536,
         "probe": {
           "enabled": true,
           "idle_ms": 60000,
@@ -117,7 +121,8 @@
           "$ref": "#/$defs/SseConfig",
           "default": {
             "keepalive_interval_ms": 8000,
-            "max_unauthenticated_sessions": 32
+            "max_unauthenticated_sessions": 32,
+            "receive_window_bytes": 262144
           }
         }
       },
@@ -175,6 +180,14 @@
           "minimum": 0,
           "description": "Server only: how many `/poll` sessions may wait for their peer to authenticate at once; a `/poll` that would start one more gets `503`. Each lasts at most `session.handshake_timeout_ms` unauthenticated. Default: 32. Each side may set its own value.",
           "default": 32
+        },
+        "receive_window_bytes": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "description": "Per-stream receive window advertised for a session over sse, in place of `mux.receive_window_bytes`, in bytes. A larger one lets parallel downloads overrun the server's `/push` queue while the client is busy posting, and each refused `/push` resets the link. Default: 262144. Coupled to the peer: the peer's sends are bounded by it: the peer's reliable.max_unacked_bytes must hold at least one window per saturated stream.",
+          "default": 262144,
+          "x-culvert-peer-coupled": "the peer's sends are bounded by it: the peer's reliable.max_unacked_bytes must hold at least one window per saturated stream"
         }
       },
       "description": "The SSE-down / POST-up transport (`/poll` + `/push`)."
@@ -187,8 +200,9 @@
           "type": "integer",
           "format": "uint64",
           "minimum": 0,
-          "description": "Cap on each side's sent-but-unacked resend buffer, in bytes. Reaching it hard-closes the session. Every open stream can legitimately keep a full `mux.initial_credit_bytes` window unacked on a slow link, so it must hold at least one window and should hold several. Default: 67108864. Each side may set its own value.",
-          "default": 67108864
+          "description": "Cap on each side's sent-but-unacked resend buffer, in bytes. Reaching it hard-closes the session. Every open stream can legitimately keep a full window of the peer's `mux.receive_window_bytes` unacked on a slow link, so it must hold at least one window and should hold several. Default: 67108864. Coupled to the peer: must hold at least one of the peer's mux.receive_window_bytes windows per saturated stream (2097152 on a peer with defaults), or saturated streams on a slow link hard-close the session.",
+          "default": 67108864,
+          "x-culvert-peer-coupled": "must hold at least one of the peer's mux.receive_window_bytes windows per saturated stream (2097152 on a peer with defaults), or saturated streams on a slow link hard-close the session"
         },
         "ack_flush_ms": {
           "type": "integer",
@@ -264,12 +278,28 @@
           "description": "Largest payload of one `Data` frame this side sends, in bytes. The peer accepts any size that fits one Noise message. Default: 16384. Each side may set its own value.",
           "default": 16384
         },
-        "initial_credit_bytes": {
+        "receive_window_bytes": {
           "type": "integer",
           "format": "uint32",
           "minimum": 0,
-          "description": "Send window each stream starts with on this side, in bytes; the peer returns it with `Credit` as it drains, so the peer buffers at most this much per stream. Default: 262144. Each side may set its own value.",
-          "default": 262144
+          "description": "Per-stream receive window this side advertises in its handshake, in bytes: the peer sends a stream at most this much ahead of what this side has consumed, and a stream sent more is failed. Bounds what one stream buffers here and what one stream moves per round trip. Default: 2097152. Coupled to the peer: the peer's sends are bounded by it: on sse the peer's reliable.max_unacked_bytes must hold at least one window per saturated stream (67108864 on a peer with defaults).",
+          "default": 2097152,
+          "x-culvert-peer-coupled": "the peer's sends are bounded by it: on sse the peer's reliable.max_unacked_bytes must hold at least one window per saturated stream (67108864 on a peer with defaults)"
+        },
+        "credit_batch_bytes": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "description": "Credit is returned to the peer once this many bytes of a stream are consumed, or as soon as more than half the window is outstanding, in bytes. Smaller sends more `Credit` frames; a value at or above half the window leaves only the half-window rule. Default: 49152. Each side may set its own value.",
+          "default": 49152
+        },
+        "unadvertised_window_bytes": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "description": "Send window per stream toward a peer whose handshake advertises no receive window (a build from before advertising), in bytes. Such a peer buffers whatever arrives and returns credit on every read. Default: 262144. Coupled to the peer: an older peer buffers up to this much per stream in memory, unbounded on its side.",
+          "default": 262144,
+          "x-culvert-peer-coupled": "an older peer buffers up to this much per stream in memory, unbounded on its side"
         }
       },
       "description": "The stream multiplexer: liveness and per-stream flow control."
@@ -336,6 +366,13 @@
           "type": "boolean",
           "description": "Set `TCP_NODELAY` on forwarded `tcp:` sockets, both those a forward listener accepts and those dialed for the peer. Default: true. Each side may set its own value.",
           "default": true
+        },
+        "copy_buffer_bytes": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "description": "Size of each of the two buffers a forwarded connection copies through, one per direction, in bytes: the most read from a local socket, or handed to it, at once. Default: 65536. Each side may set its own value.",
+          "default": 65536
         },
         "probe": {
           "$ref": "#/$defs/ProbeConfig",

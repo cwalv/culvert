@@ -55,7 +55,8 @@ pub enum Role {
 /// and start the mux. A peer that does not finish the handshake within
 /// `session.handshake_timeout_ms` is dropped.
 pub async fn establish(t: Box<dyn Transport>, cfg: &SessionConfig, role: Role) -> Result<Arc<Mux>> {
-    let ours = Hello::ours(t.name()).encode();
+    let mux_cfg = cfg.tuning.mux_for(t.name());
+    let ours = Hello::ours(t.name(), mux_cfg.receive_window_bytes).encode();
     let handshake = async {
         match role {
             Role::Initiator => {
@@ -86,8 +87,8 @@ pub async fn establish(t: Box<dyn Transport>, cfg: &SessionConfig, role: Role) -
     Ok(Arc::new(Mux::start(
         chan,
         role == Role::Initiator,
-        cfg.tuning.mux,
-        peer.liveness,
+        mux_cfg,
+        peer.mux_peer(),
     )))
 }
 

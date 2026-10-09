@@ -18,7 +18,7 @@ use culvert::cli::TransportKind;
 use culvert::config::{Config, MuxConfig};
 use culvert::connect;
 use culvert::keys;
-use culvert::mux::{Mux, Stream};
+use culvert::mux::{Mux, Peer, Stream};
 use culvert::secure::SecureChannel;
 use culvert::transport::http::{transport_router, ServerTransport};
 use culvert::transport::ws::{ws_router, WsClientTransport, WsServerTransport};
@@ -52,10 +52,10 @@ async fn bulk_bidirectional_transfer_over_ws() {
         let server_kp = keys::generate().unwrap();
         let client_kp = keys::generate().unwrap();
 
-        let s2c: Vec<u8> = (0..(MuxConfig::DEFAULT.initial_credit_bytes as usize * 3 + 456))
+        let s2c: Vec<u8> = (0..(MuxConfig::DEFAULT.receive_window_bytes as usize * 3 + 456))
             .map(|i| ((i * 7) % 251) as u8)
             .collect();
-        let c2s: Vec<u8> = (0..(MuxConfig::DEFAULT.initial_credit_bytes as usize * 3 + 123))
+        let c2s: Vec<u8> = (0..(MuxConfig::DEFAULT.receive_window_bytes as usize * 3 + 123))
             .map(|i| (i % 251) as u8)
             .collect();
         let s2c_len = s2c.len();
@@ -76,7 +76,12 @@ async fn bulk_bidirectional_transfer_over_ws() {
                 let chan = SecureChannel::responder(Box::new(t), &server_priv, &client_pub, &[])
                     .await
                     .expect("server noise handshake");
-                let mux = Arc::new(Mux::start(chan, false, MuxConfig::DEFAULT, true));
+                let mux = Arc::new(Mux::start(
+                    chan,
+                    false,
+                    MuxConfig::DEFAULT,
+                    Peer::like(&MuxConfig::DEFAULT),
+                ));
                 let (_dial, server_stream) = mux.accept().await.expect("accept stream");
                 let got_c2s = duplex(server_stream, s2c, c2s_len).await;
                 let _ = result_tx.lock().unwrap().take().unwrap().send(got_c2s);
@@ -102,7 +107,12 @@ async fn bulk_bidirectional_transfer_over_ws() {
         )
         .await
         .expect("client noise handshake");
-        let mux = Arc::new(Mux::start(chan, true, MuxConfig::DEFAULT, true));
+        let mux = Arc::new(Mux::start(
+            chan,
+            true,
+            MuxConfig::DEFAULT,
+            Peer::like(&MuxConfig::DEFAULT),
+        ));
 
         let client_stream = mux.open("duplex").await;
         let got_s2c = duplex(client_stream, c2s, s2c_len).await;

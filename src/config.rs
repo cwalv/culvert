@@ -108,12 +108,19 @@ pub struct SseConfig {
     /// authenticate at once; a `/poll` that would start one more gets `503`.
     /// Each lasts at most `session.handshake_timeout_ms` unauthenticated.
     pub max_unauthenticated_sessions: u32,
+    /// Per-stream receive window advertised for a session over sse, in
+    /// place of `mux.receive_window_bytes`, in bytes. A larger one lets
+    /// parallel downloads overrun the server's `/push` queue while the
+    /// client is busy posting, and each refused `/push` resets the link.
+    #[schemars(extend("x-culvert-peer-coupled" = "the peer's sends are bounded by it: the peer's reliable.max_unacked_bytes must hold at least one window per saturated stream"))]
+    pub receive_window_bytes: u32,
 }
 
 impl SseConfig {
     pub const DEFAULT: SseConfig = SseConfig {
         keepalive_interval_ms: 8_000,
         max_unauthenticated_sessions: 32,
+        receive_window_bytes: 256 * 1024,
     };
 }
 
@@ -124,8 +131,10 @@ impl SseConfig {
 pub struct ReliableConfig {
     /// Cap on each side's sent-but-unacked resend buffer, in bytes. Reaching
     /// it hard-closes the session. Every open stream can legitimately keep a
-    /// full `mux.initial_credit_bytes` window unacked on a slow link, so it
-    /// must hold at least one window and should hold several.
+    /// full window of the peer's `mux.receive_window_bytes` unacked on a
+    /// slow link, so it must hold at least one window and should hold
+    /// several.
+    #[schemars(extend("x-culvert-peer-coupled" = "must hold at least one of the peer's mux.receive_window_bytes windows per saturated stream (2097152 on a peer with defaults), or saturated streams on a slow link hard-close the session"))]
     pub max_unacked_bytes: u64,
     /// How long a standalone ack may wait so a burst coalesces into one ack,
     /// in milliseconds.
@@ -177,10 +186,22 @@ pub struct MuxConfig {
     /// Largest payload of one `Data` frame this side sends, in bytes. The
     /// peer accepts any size that fits one Noise message.
     pub max_chunk_bytes: u32,
-    /// Send window each stream starts with on this side, in bytes; the peer
-    /// returns it with `Credit` as it drains, so the peer buffers at most this
-    /// much per stream.
-    pub initial_credit_bytes: u32,
+    /// Per-stream receive window this side advertises in its handshake, in
+    /// bytes: the peer sends a stream at most this much ahead of what this
+    /// side has consumed, and a stream sent more is failed. Bounds what one
+    /// stream buffers here and what one stream moves per round trip.
+    #[schemars(extend("x-culvert-peer-coupled" = "the peer's sends are bounded by it: on sse the peer's reliable.max_unacked_bytes must hold at least one window per saturated stream (67108864 on a peer with defaults)"))]
+    pub receive_window_bytes: u32,
+    /// Credit is returned to the peer once this many bytes of a stream are
+    /// consumed, or as soon as more than half the window is outstanding,
+    /// in bytes. Smaller sends more `Credit` frames; a value at or above
+    /// half the window leaves only the half-window rule.
+    pub credit_batch_bytes: u32,
+    /// Send window per stream toward a peer whose handshake advertises no
+    /// receive window (a build from before advertising), in bytes. Such a
+    /// peer buffers whatever arrives and returns credit on every read.
+    #[schemars(extend("x-culvert-peer-coupled" = "an older peer buffers up to this much per stream in memory, unbounded on its side"))]
+    pub unadvertised_window_bytes: u32,
 }
 
 impl MuxConfig {
@@ -188,7 +209,9 @@ impl MuxConfig {
         keepalive_interval_ms: 4_000,
         dead_peer_timeout_ms: 12_000,
         max_chunk_bytes: 16 * 1024,
-        initial_credit_bytes: 256 * 1024,
+        receive_window_bytes: 2 * 1024 * 1024,
+        credit_batch_bytes: 3 * 16 * 1024,
+        unadvertised_window_bytes: 256 * 1024,
     };
 }
 
@@ -242,6 +265,10 @@ pub struct ForwardConfig {
     /// Set `TCP_NODELAY` on forwarded `tcp:` sockets, both those a forward
     /// listener accepts and those dialed for the peer.
     pub tcp_nodelay: bool,
+    /// Size of each of the two buffers a forwarded connection copies
+    /// through, one per direction, in bytes: the most read from a local
+    /// socket, or handed to it, at once.
+    pub copy_buffer_bytes: u32,
     pub probe: ProbeConfig,
 }
 
@@ -324,6 +351,7 @@ impl TransportConfig {
 impl ForwardConfig {
     pub const DEFAULT: ForwardConfig = ForwardConfig {
         tcp_nodelay: true,
+        copy_buffer_bytes: 64 * 1024,
         probe: ProbeConfig::DEFAULT,
     };
 }
@@ -406,6 +434,20 @@ impl Config {
         positive("reliable.session_grace_ms", rel.session_grace_ms);
         positive("mux.keepalive_interval_ms", mux.keepalive_interval_ms);
         positive("mux.max_chunk_bytes", mux.max_chunk_bytes.into());
+        positive("mux.receive_window_bytes", mux.receive_window_bytes.into());
+        positive(
+            "transport.sse.receive_window_bytes",
+            tr.sse.receive_window_bytes.into(),
+        );
+        positive("mux.credit_batch_bytes", mux.credit_batch_bytes.into());
+        positive(
+            "mux.unadvertised_window_bytes",
+            mux.unadvertised_window_bytes.into(),
+        );
+        positive(
+            "forward.copy_buffer_bytes",
+            self.forward.copy_buffer_bytes.into(),
+        );
         positive(
             "session.handshake_timeout_ms",
             self.session.handshake_timeout_ms,
@@ -433,24 +475,12 @@ impl Config {
                 mux.max_chunk_bytes
             ));
         }
-        if mux.initial_credit_bytes < mux.max_chunk_bytes {
-            errors.push(format!(
-                "mux.initial_credit_bytes ({}) must be at least mux.max_chunk_bytes ({})",
-                mux.initial_credit_bytes, mux.max_chunk_bytes
-            ));
-        }
-        let window = window_on_the_wire(mux);
+        let window = window_on_the_wire(mux.unadvertised_window_bytes, mux);
         if rel.max_unacked_bytes < window {
             errors.push(format!(
-                "reliable.max_unacked_bytes ({}) must hold one stream's full window: \
-                 mux.initial_credit_bytes ({}) in mux.max_chunk_bytes ({}) frames is {window} bytes encrypted",
-                rel.max_unacked_bytes, mux.initial_credit_bytes, mux.max_chunk_bytes
-            ));
-        } else if rel.max_unacked_bytes < window.saturating_mul(SATURATED_STREAMS) {
-            warnings.push(format!(
-                "reliable.max_unacked_bytes ({}) is below {SATURATED_STREAMS} full mux.initial_credit_bytes windows \
-                 ({window} bytes each); that many saturated streams on a slow link hard-close the session",
-                rel.max_unacked_bytes
+                "reliable.max_unacked_bytes ({}) must hold one stream's full window toward an older peer: \
+                 mux.unadvertised_window_bytes ({}) in mux.max_chunk_bytes ({}) frames is {window} bytes encrypted",
+                rel.max_unacked_bytes, mux.unadvertised_window_bytes, mux.max_chunk_bytes
             ));
         }
         if rel.redial_backoff_max_ms < rel.redial_backoff_initial_ms {
@@ -467,6 +497,25 @@ impl Config {
         }
 
         let peer = MuxConfig::DEFAULT;
+        let window = window_on_the_wire(peer.receive_window_bytes, mux);
+        if rel.max_unacked_bytes < window.saturating_mul(SATURATED_STREAMS) {
+            warnings.push(format!(
+                "reliable.max_unacked_bytes ({}) is below {SATURATED_STREAMS} full windows of a peer with \
+                 default mux.receive_window_bytes ({window} bytes each, encrypted in mux.max_chunk_bytes frames); \
+                 that many saturated streams on a slow link hard-close the session",
+                rel.max_unacked_bytes
+            ));
+        }
+        let peer_unacked = ReliableConfig::DEFAULT.max_unacked_bytes;
+        let ours = window_on_the_wire(mux.receive_window_bytes, &peer);
+        if peer_unacked < ours.saturating_mul(SATURATED_STREAMS) {
+            warnings.push(format!(
+                "mux.receive_window_bytes ({}) is over a quarter of reliable.max_unacked_bytes on a peer \
+                 with defaults ({peer_unacked}); {SATURATED_STREAMS} saturated streams on a slow sse link \
+                 hard-close its session",
+                mux.receive_window_bytes
+            ));
+        }
         if mux.keepalive_interval_ms.saturating_mul(2) >= peer.dead_peer_timeout_ms {
             warnings.push(format!(
                 "mux.keepalive_interval_ms ({}) is not below half of mux.dead_peer_timeout_ms on a peer \
@@ -517,6 +566,15 @@ impl Config {
         } else {
             bail!("{}", errors.join("; "))
         }
+    }
+
+    /// The mux settings of a session over `transport`.
+    pub fn mux_for(&self, transport: &str) -> MuxConfig {
+        let mut mux = self.mux;
+        if transport == "sse" {
+            mux.receive_window_bytes = self.transport.sse.receive_window_bytes;
+        }
+        mux
     }
 
     /// The defaults as TOML, headed for editors by a `#:schema` line.
@@ -607,10 +665,11 @@ pub fn schema_json() -> String {
 /// Open streams a resend buffer should hold full windows for.
 const SATURATED_STREAMS: u64 = 4;
 
-/// Encrypted bytes one stream's full send window takes on the wire.
-fn window_on_the_wire(mux: &MuxConfig) -> u64 {
-    let credit = u64::from(mux.initial_credit_bytes);
-    let frames = credit.div_ceil(u64::from(mux.max_chunk_bytes.max(1)));
+/// Encrypted bytes a full send window of `window` takes on the wire, in
+/// frames of the sender's `mux.max_chunk_bytes`.
+fn window_on_the_wire(window: u32, sender: &MuxConfig) -> u64 {
+    let credit = u64::from(window);
+    let frames = credit.div_ceil(u64::from(sender.max_chunk_bytes.max(1)));
     let per_frame = (crate::proto::DATA_FRAME_OVERHEAD + crate::secure::TAG_LEN) as u64;
     credit + frames * per_frame
 }
@@ -682,12 +741,6 @@ mod tests {
         let msg = format!("{:#}", cfg.validate().unwrap_err());
         assert!(msg.contains("mux.dead_peer_timeout_ms"), "{msg}");
         assert!(msg.contains("mux.keepalive_interval_ms"), "{msg}");
-
-        let mut cfg = Config::default();
-        cfg.mux.initial_credit_bytes = 1024;
-        let msg = format!("{:#}", cfg.validate().unwrap_err());
-        assert!(msg.contains("mux.initial_credit_bytes"), "{msg}");
-        assert!(msg.contains("mux.max_chunk_bytes"), "{msg}");
     }
 
     #[test]
@@ -753,17 +806,30 @@ mod tests {
         let msg = format!("{:#}", cfg.validate().unwrap_err());
         for key in [
             "reliable.max_unacked_bytes",
-            "mux.initial_credit_bytes",
+            "mux.unadvertised_window_bytes",
             "mux.max_chunk_bytes",
         ] {
             assert!(msg.contains(key), "{key}: {msg}");
         }
 
-        cfg.reliable.max_unacked_bytes = 1024 * 1024;
+        cfg.reliable.max_unacked_bytes = 4 * 1024 * 1024;
         let warnings = cfg.validate().unwrap();
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(
-            warnings[0].contains("reliable.max_unacked_bytes"),
+            warnings[0].contains("reliable.max_unacked_bytes")
+                && warnings[0].contains("mux.receive_window_bytes"),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn a_window_a_default_peer_cannot_buffer_warns() {
+        let mut cfg = Config::default();
+        cfg.mux.receive_window_bytes = 32 * 1024 * 1024;
+        let warnings = cfg.validate().unwrap();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("mux.receive_window_bytes"),
             "{warnings:?}"
         );
     }
@@ -801,7 +867,12 @@ mod tests {
             }
         }
         let mux = &defs["MuxConfig"]["properties"];
-        for key in ["keepalive_interval_ms", "dead_peer_timeout_ms"] {
+        for key in [
+            "keepalive_interval_ms",
+            "dead_peer_timeout_ms",
+            "receive_window_bytes",
+            "unadvertised_window_bytes",
+        ] {
             let desc = mux[key]["description"].as_str().unwrap();
             assert!(desc.contains("Coupled to the peer: "), "{key}: {desc}");
         }

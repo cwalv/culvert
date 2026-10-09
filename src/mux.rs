@@ -6,12 +6,17 @@
 //! responder allocates even ids (2, 4, 6, ...) for streams it opens locally.
 //! This avoids collisions without a negotiation round-trip.
 //!
-//! **Flow control:** each stream direction starts with the sender's own
-//! [`MuxConfig::initial_credit_bytes`] send window at `Open` time (no
-//! handshake needed, and the peers' values need not match). A sender consumes credit before putting
-//! bytes on the wire (blocking once exhausted) and the receiver replenishes
-//! the sender's window by emitting `Credit` frames as it drains bytes to the
-//! local consumer.
+//! **Flow control:** each side advertises its per-stream receive window in
+//! its handshake ([`MuxConfig::receive_window_bytes`]), and every stream
+//! direction opens with the receiver's window as the sender's credit. A
+//! sender spends credit before putting bytes on the wire (waiting once it is
+//! exhausted); the receiver holds at most its window per stream, failing a
+//! stream whose peer overruns it, and returns credit with `Credit` frames as
+//! the local consumer drains: once [`MuxConfig::credit_batch_bytes`] are
+//! consumed, or as soon as more than half the window is outstanding. A peer
+//! that advertises no window (a build before advertising) gets today's
+//! contract: it is sent [`MuxConfig::unadvertised_window_bytes`], credited on
+//! every read and never bounded.
 //!
 //! Send, receive and keepalive run **concurrently** over the split
 //! [`SecureChannel`]: a writer drains the outgoing frame queue (one `Frame` per
@@ -24,7 +29,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::task::{ready, Context as TaskContext, Poll};
 use std::time::Duration;
@@ -39,25 +44,67 @@ use crate::secure::{SecureChannel, SecureReader, SecureWriter};
 
 type Inbound = io::Result<Vec<u8>>;
 
+/// What the peer announced about itself in its handshake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Peer {
+    /// It pings, so it is held to [`MuxConfig::dead_peer_timeout_ms`].
+    pub pings: bool,
+    /// Its per-stream receive window; `None` from a build that predates
+    /// advertising one.
+    pub window: Option<u32>,
+}
+
+impl Peer {
+    /// A peer of this build running `cfg`.
+    pub fn like(cfg: &MuxConfig) -> Peer {
+        Peer {
+            pings: true,
+            window: Some(cfg.receive_window_bytes),
+        }
+    }
+}
+
+/// When this side returns credit, and how much it holds per stream.
+#[derive(Debug, Clone, Copy)]
+struct Receiving {
+    /// The window the peer was told; `None` toward a peer that never read it.
+    window: Option<usize>,
+    batch: usize,
+}
+
+impl Receiving {
+    /// Whether `consumed` uncredited bytes, out of `outstanding` received and
+    /// not yet credited, are due back to the peer.
+    fn credit_due(&self, consumed: usize, outstanding: usize) -> bool {
+        match self.window {
+            None => consumed > 0,
+            Some(window) => consumed >= self.batch || (consumed > 0 && outstanding > window / 2),
+        }
+    }
+}
+
 /// Per-stream state visible to the mux's read loop (routing table entry).
 struct StreamHandle {
     /// Delivers `Data` payloads (in order) to the local `Stream` reader.
     /// `None` once the peer has sent `Close` (half-close: dropping the sender
     /// surfaces as EOF to the local reader) or the mux has gone down.
     inbound_tx: Option<mpsc::UnboundedSender<Inbound>>,
+    /// Bytes received and not yet credited back.
+    outstanding: Arc<AtomicUsize>,
     /// Remaining send-window for this stream, replenished by inbound `Credit`
     /// frames from the peer. Closed when the mux goes down.
     send_credit: Arc<Semaphore>,
 }
 
 impl StreamHandle {
-    fn fail(&mut self) {
+    fn fail_inbound(&mut self, why: &'static str) {
         if let Some(tx) = self.inbound_tx.take() {
-            let _ = tx.send(Err(io::Error::new(
-                io::ErrorKind::ConnectionAborted,
-                "tunnel down",
-            )));
+            let _ = tx.send(Err(io::Error::new(io::ErrorKind::ConnectionAborted, why)));
         }
+    }
+
+    fn fail(&mut self) {
+        self.fail_inbound("tunnel down");
         self.send_credit.close();
     }
 }
@@ -67,30 +114,43 @@ impl StreamHandle {
 struct Table {
     streams: HashMap<StreamId, StreamHandle>,
     down: watch::Sender<bool>,
-    initial_credit: usize,
+    send_window: usize,
+    receiving: Receiving,
 }
 
 impl Table {
-    fn shared(initial_credit: u32) -> SharedTable {
+    fn shared(cfg: &MuxConfig, peer: Peer) -> SharedTable {
+        let send_window = peer.window.unwrap_or(cfg.unadvertised_window_bytes);
         Arc::new(StdMutex::new(Table {
             streams: HashMap::new(),
             down: watch::Sender::new(false),
-            initial_credit: initial_credit as usize,
+            send_window: send_window as usize,
+            receiving: Receiving {
+                window: peer.window.map(|_| cfg.receive_window_bytes as usize),
+                batch: cfg.credit_batch_bytes as usize,
+            },
         }))
     }
 
-    fn register(&mut self, id: StreamId) -> (Arc<Semaphore>, mpsc::UnboundedReceiver<Inbound>) {
-        let send_credit = Arc::new(Semaphore::new(self.initial_credit));
+    fn register(&mut self, id: StreamId) -> Registered {
+        let send_credit = Arc::new(Semaphore::new(self.send_window));
+        let outstanding = Arc::new(AtomicUsize::new(0));
         let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
         let mut handle = StreamHandle {
             inbound_tx: Some(inbound_tx),
+            outstanding: outstanding.clone(),
             send_credit: send_credit.clone(),
         };
         if *self.down.borrow() {
             handle.fail();
         }
         self.streams.insert(id, handle);
-        (send_credit, inbound_rx)
+        Registered {
+            send_credit,
+            outstanding,
+            inbound_rx,
+            receiving: self.receiving,
+        }
     }
 
     fn fail_all(&mut self) {
@@ -101,7 +161,18 @@ impl Table {
     }
 }
 
+struct Registered {
+    send_credit: Arc<Semaphore>,
+    outstanding: Arc<AtomicUsize>,
+    inbound_rx: mpsc::UnboundedReceiver<Inbound>,
+    receiving: Receiving,
+}
+
 type SharedTable = Arc<StdMutex<Table>>;
+
+fn tunnel_down() -> io::Error {
+    io::Error::new(io::ErrorKind::BrokenPipe, "tunnel down")
+}
 
 /// A logical multiplexed byte stream. Implements [`AsyncRead`] + [`AsyncWrite`]
 /// so it can be used directly with `tokio::io::copy_bidirectional`.
@@ -111,6 +182,13 @@ pub struct Stream {
     send_credit: Arc<Semaphore>,
     inbound_rx: mpsc::UnboundedReceiver<Inbound>,
     read_buf: Vec<u8>,
+    read_pos: usize,
+    /// An inbound error that arrived behind bytes already handed out.
+    read_err: Option<io::Error>,
+    outstanding: Arc<AtomicUsize>,
+    /// Bytes handed to the local reader and not yet credited back.
+    consumed: usize,
+    receiving: Receiving,
     write_fut: Option<Pin<Box<dyn Future<Output = io::Result<usize>> + Send>>>,
     table: SharedTable,
     max_chunk: usize,
@@ -125,13 +203,18 @@ impl Stream {
         table: SharedTable,
         max_chunk: usize,
     ) -> Self {
-        let (send_credit, inbound_rx) = table.lock().unwrap().register(id);
+        let registered = table.lock().unwrap().register(id);
         Stream {
             id,
             write_tx,
-            send_credit,
-            inbound_rx,
+            send_credit: registered.send_credit,
+            inbound_rx: registered.inbound_rx,
             read_buf: Vec::new(),
+            read_pos: 0,
+            read_err: None,
+            outstanding: registered.outstanding,
+            consumed: 0,
+            receiving: registered.receiving,
             write_fut: None,
             table,
             max_chunk,
@@ -152,6 +235,20 @@ impl Stream {
             self.write_close_sent = true;
         }
     }
+
+    fn return_credit(&mut self, delivered: usize) {
+        self.consumed += delivered;
+        let outstanding = self.outstanding.load(Ordering::Acquire);
+        if !self.receiving.credit_due(self.consumed, outstanding) {
+            return;
+        }
+        self.outstanding.fetch_sub(self.consumed, Ordering::AcqRel);
+        let _ = self.write_tx.send(Frame::Credit {
+            id: self.id,
+            bytes: self.consumed as u32,
+        });
+        self.consumed = 0;
+    }
 }
 
 impl Drop for Stream {
@@ -162,32 +259,45 @@ impl Drop for Stream {
 }
 
 impl AsyncRead for Stream {
+    /// Fills `buf` from every payload already queued, waiting only while
+    /// nothing has been delivered.
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        loop {
-            if !self.read_buf.is_empty() {
-                let n = self.read_buf.len().min(buf.remaining());
-                buf.put_slice(&self.read_buf[..n]);
-                self.read_buf.drain(..n);
-                // Replenish the peer's send window for what was just delivered.
-                if n > 0 {
-                    let _ = self.write_tx.send(Frame::Credit {
-                        id: self.id,
-                        bytes: n as u32,
-                    });
+        let mut delivered = 0;
+        while buf.remaining() > 0 {
+            if self.read_pos < self.read_buf.len() {
+                let start = self.read_pos;
+                let n = (self.read_buf.len() - start).min(buf.remaining());
+                buf.put_slice(&self.read_buf[start..start + n]);
+                self.read_pos += n;
+                delivered += n;
+                continue;
+            }
+            if let Some(e) = self.read_err.take() {
+                if delivered == 0 {
+                    return Poll::Ready(Err(e));
                 }
-                return Poll::Ready(Ok(()));
+                self.read_err = Some(e);
+                break;
             }
             match self.inbound_rx.poll_recv(cx) {
-                Poll::Ready(Some(Ok(chunk))) => self.read_buf = chunk,
-                Poll::Ready(Some(Err(e))) => return Poll::Ready(Err(e)),
-                Poll::Ready(None) => return Poll::Ready(Ok(())), // peer closed: EOF
-                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Some(Ok(chunk))) => {
+                    self.read_buf = chunk;
+                    self.read_pos = 0;
+                }
+                Poll::Ready(Some(Err(e))) => self.read_err = Some(e),
+                Poll::Ready(None) => break, // peer closed: EOF once drained
+                Poll::Pending if delivered == 0 => return Poll::Pending,
+                Poll::Pending => break,
             }
         }
+        if delivered > 0 {
+            self.return_credit(delivered);
+        }
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -206,21 +316,27 @@ impl AsyncWrite for Stream {
             if buf.is_empty() {
                 return Poll::Ready(Ok(0));
             }
-            let n = buf.len().min(self.max_chunk);
-            let chunk = buf[..n].to_vec();
+            let mut chunk = buf[..buf.len().min(self.max_chunk)].to_vec();
             let id = self.id;
             let credit = self.send_credit.clone();
             let write_tx = self.write_tx.clone();
             self.write_fut = Some(Box::pin(async move {
-                // Blocking here until the peer grants credit IS the backpressure.
-                let permit = credit
-                    .acquire_many_owned(n as u32)
-                    .await
-                    .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "tunnel down"))?;
-                permit.forget(); // consumed until an explicit Credit frame replenishes it
+                // Waiting here until the peer grants credit IS the
+                // backpressure. Whatever credit there is goes out at once,
+                // so a sender never waits on more than the window holds.
+                credit.acquire().await.map_err(|_| tunnel_down())?.forget();
+                let more = (chunk.len() - 1).min(credit.available_permits());
+                if more > 0 {
+                    credit
+                        .try_acquire_many(more as u32)
+                        .map_err(|_| tunnel_down())?
+                        .forget();
+                }
+                chunk.truncate(1 + more);
+                let n = chunk.len();
                 write_tx
                     .send(Frame::Data { id, bytes: chunk })
-                    .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "tunnel down"))?;
+                    .map_err(|_| tunnel_down())?;
                 Ok(n)
             }));
         }
@@ -259,19 +375,14 @@ impl Drop for Mux {
 
 impl Mux {
     /// Spawns the driver over `secure` and returns a handle to open and accept
-    /// streams. `is_initiator` picks this side's id parity; a peer that
-    /// `peer_pings` is held to [`MuxConfig::dead_peer_timeout_ms`].
-    pub fn start(
-        secure: SecureChannel,
-        is_initiator: bool,
-        cfg: MuxConfig,
-        peer_pings: bool,
-    ) -> Mux {
-        let deadline = peer_pings.then_some(ms(cfg.dead_peer_timeout_ms));
+    /// streams. `is_initiator` picks this side's id parity; `peer` is what the
+    /// peer announced in its handshake.
+    pub fn start(secure: SecureChannel, is_initiator: bool, cfg: MuxConfig, peer: Peer) -> Mux {
+        let deadline = peer.pings.then_some(ms(cfg.dead_peer_timeout_ms));
         let max_chunk = cfg.max_chunk_bytes as usize;
         let (write_tx, write_rx) = mpsc::unbounded_channel();
         let (accept_tx, accept_rx) = mpsc::unbounded_channel();
-        let table = Table::shared(cfg.initial_credit_bytes);
+        let table = Table::shared(&cfg, peer);
         let driver = tokio::spawn(drive(
             secure,
             write_rx,
@@ -432,16 +543,23 @@ async fn read_loop(
                 }
             }
             Frame::Data { id, bytes } => {
-                let tx = table
-                    .lock()
-                    .unwrap()
-                    .streams
-                    .get(&id)
-                    .and_then(|h| h.inbound_tx.clone());
-                if let Some(tx) = tx {
-                    let _ = tx.send(Ok(bytes));
-                }
+                let mut table = table.lock().unwrap();
+                let window = table.receiving.window;
                 // Unknown/half-closed stream id: peer raced a Close; drop silently.
+                if let Some(handle) = table.streams.get_mut(&id) {
+                    if let Some(tx) = &handle.inbound_tx {
+                        let len = bytes.len();
+                        let held = handle.outstanding.fetch_add(len, Ordering::AcqRel) + len;
+                        if let Some(window) = window.filter(|window| held > *window) {
+                            tracing::warn!(
+                                "stream {id}: the peer sent {held} bytes against a {window} byte window; failing the stream"
+                            );
+                            handle.fail_inbound("the peer overran the stream's receive window");
+                        } else {
+                            let _ = tx.send(Ok(bytes));
+                        }
+                    }
+                }
             }
             Frame::Credit { id, bytes } => {
                 let sem = table
@@ -506,13 +624,23 @@ mod tests {
         let server_chan = s.expect("server handshake");
 
         (
-            Mux::start(client_chan, true, MuxConfig::DEFAULT, true),
-            Mux::start(server_chan, false, MuxConfig::DEFAULT, true),
+            Mux::start(
+                client_chan,
+                true,
+                MuxConfig::DEFAULT,
+                Peer::like(&MuxConfig::DEFAULT),
+            ),
+            Mux::start(
+                server_chan,
+                false,
+                MuxConfig::DEFAULT,
+                Peer::like(&MuxConfig::DEFAULT),
+            ),
         )
     }
 
     #[tokio::test]
-    async fn stream_delivers_payload_larger_than_initial_credit_intact_and_in_order() {
+    async fn stream_delivers_payload_larger_than_the_window_intact_and_in_order() {
         let (client_mux, server_mux) = mux_pair().await;
 
         let mut client_stream = client_mux.open("test-endpoint").await;
@@ -525,7 +653,7 @@ mod tests {
 
         // 3x the initial window, so the writer must block at least twice on
         // credit replenishment for the whole payload to get through.
-        let payload: Vec<u8> = (0..(MuxConfig::DEFAULT.initial_credit_bytes as usize * 3))
+        let payload: Vec<u8> = (0..(MuxConfig::DEFAULT.receive_window_bytes as usize * 3))
             .map(|i| (i % 251) as u8)
             .collect();
         let payload_for_writer = payload.clone();
@@ -623,10 +751,10 @@ mod tests {
                 .unwrap()
                 .unwrap();
 
-        let c2s: Vec<u8> = (0..(MuxConfig::DEFAULT.initial_credit_bytes as usize * 3 + 123))
+        let c2s: Vec<u8> = (0..(MuxConfig::DEFAULT.receive_window_bytes as usize * 3 + 123))
             .map(|i| (i % 251) as u8)
             .collect();
-        let s2c: Vec<u8> = (0..(MuxConfig::DEFAULT.initial_credit_bytes as usize * 3 + 456))
+        let s2c: Vec<u8> = (0..(MuxConfig::DEFAULT.receive_window_bytes as usize * 3 + 456))
             .map(|i| ((i * 7) % 251) as u8)
             .collect();
 
@@ -727,12 +855,17 @@ mod tests {
             SecureChannel::responder(Box::new(b), &server.private, &client.public, &[]);
         let (c, s) = tokio::join!(client_fut, server_fut);
         (
-            Mux::start(c.expect("client handshake"), true, MuxConfig::DEFAULT, true),
+            Mux::start(
+                c.expect("client handshake"),
+                true,
+                MuxConfig::DEFAULT,
+                Peer::like(&MuxConfig::DEFAULT),
+            ),
             Mux::start(
                 s.expect("server handshake"),
                 false,
                 MuxConfig::DEFAULT,
-                true,
+                Peer::like(&MuxConfig::DEFAULT),
             ),
         )
     }
@@ -759,10 +892,10 @@ mod tests {
 
         // Both payloads cross the initial credit, so both directions must have their
         // window replenished mid-transfer (the step that deadlocked).
-        let c2s: Vec<u8> = (0..(MuxConfig::DEFAULT.initial_credit_bytes as usize + 40_000))
+        let c2s: Vec<u8> = (0..(MuxConfig::DEFAULT.receive_window_bytes as usize + 40_000))
             .map(|i| (i % 251) as u8)
             .collect();
-        let s2c: Vec<u8> = (0..(MuxConfig::DEFAULT.initial_credit_bytes as usize + 50_000))
+        let s2c: Vec<u8> = (0..(MuxConfig::DEFAULT.receive_window_bytes as usize + 50_000))
             .map(|i| ((i * 3) % 251) as u8)
             .collect();
         let c2s_expected = c2s.clone();
@@ -786,16 +919,22 @@ mod tests {
         assert_eq!(got_on_server, c2s_expected, "client->server stream intact");
     }
 
+    /// A build from before liveness and window advertisement.
+    const OLDEST: Peer = Peer {
+        pings: false,
+        window: None,
+    };
+
     const FAST: MuxConfig = MuxConfig {
         keepalive_interval_ms: 100,
         dead_peer_timeout_ms: 500,
         ..MuxConfig::DEFAULT
     };
 
-    /// A client mux over `keepalive`, plus the server's raw secure channel so
-    /// a test can play a peer that misbehaves at the frame level. The mux
-    /// holds the peer to the dead-peer deadline if it `pings`.
-    async fn mux_and_raw_peer(cfg: MuxConfig, pings: bool) -> (Mux, SecureChannel) {
+    /// A client mux over `cfg`, plus the server's raw secure channel so a
+    /// test can play a peer that misbehaves at the frame level, one that
+    /// announced `peer`.
+    async fn mux_and_raw_peer(cfg: MuxConfig, peer: Peer) -> (Mux, SecureChannel) {
         let server = crate::keys::generate().unwrap();
         let client = crate::keys::generate().unwrap();
         let (a, b) = crate::transport::mem::duplex();
@@ -803,7 +942,7 @@ mod tests {
             SecureChannel::initiator(Box::new(a), &client.private, &server.public, &[]),
             SecureChannel::responder(Box::new(b), &server.private, &client.public, &[]),
         );
-        (Mux::start(c.unwrap(), true, cfg, pings), s.unwrap())
+        (Mux::start(c.unwrap(), true, cfg, peer), s.unwrap())
     }
 
     async fn expect_failed(stream: &mut Stream) {
@@ -848,7 +987,7 @@ mod tests {
 
     #[tokio::test]
     async fn frozen_peer_is_declared_dead_without_ever_pinging() {
-        let (mux, peer) = mux_and_raw_peer(FAST, true).await;
+        let (mux, peer) = mux_and_raw_peer(FAST, Peer::like(&FAST)).await;
         let mut stream = mux.open("idle").await;
         // The peer neither reads nor sends, but keeps the link open.
         let started = tokio::time::Instant::now();
@@ -862,7 +1001,7 @@ mod tests {
     /// and idles past the timeout: it stays up.
     #[tokio::test]
     async fn peer_without_hello_is_not_timed_out() {
-        let (mux, peer) = mux_and_raw_peer(FAST, false).await;
+        let (mux, peer) = mux_and_raw_peer(FAST, OLDEST).await;
         let (mut sink, mut source) = peer.into_split();
         let echo = tokio::spawn(async move {
             while let Ok(Some(bytes)) = source.recv().await {

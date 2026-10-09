@@ -17,7 +17,7 @@ use async_trait::async_trait;
 
 use culvert::config::{Config, MuxConfig, ReliableConfig, SseConfig};
 use culvert::keys;
-use culvert::mux::Mux;
+use culvert::mux::{Mux, Peer};
 use culvert::secure::SecureChannel;
 use culvert::transport::http::{transport_router, HttpClientTransport, HttpDialer};
 use culvert::transport::reliable::{
@@ -30,6 +30,11 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, Notify};
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// The mux of a session over sse.
+fn sse_mux() -> MuxConfig {
+    Config::DEFAULT.mux_for("sse")
+}
 
 const MAX_UNAUTHENTICATED: u32 = SseConfig::DEFAULT.max_unauthenticated_sessions;
 
@@ -227,7 +232,7 @@ async fn mux_byte_stream_survives_reconnect() {
             let chan = SecureChannel::responder(Box::new(t), &server_priv, &client_pub, &[])
                 .await
                 .expect("responder handshake");
-            let mux = Arc::new(Mux::start(chan, false, MuxConfig::DEFAULT, true));
+            let mux = Arc::new(Mux::start(chan, false, sse_mux(), Peer::like(&sse_mux())));
             while let Some((_dial, stream)) = mux.accept().await {
                 tokio::spawn(async move {
                     let (mut r, mut w) = tokio::io::split(stream);
@@ -243,9 +248,9 @@ async fn mux_byte_stream_survives_reconnect() {
     let chan = SecureChannel::initiator(Box::new(client_t), &client_kp.private, &server_kp.public, &[])
         .await
         .expect("initiator handshake");
-    let mux = Arc::new(Mux::start(chan, true, MuxConfig::DEFAULT, true));
+    let mux = Arc::new(Mux::start(chan, true, sse_mux(), Peer::like(&sse_mux())));
 
-    let payload: Vec<u8> = (0..(MuxConfig::DEFAULT.initial_credit_bytes as usize * 3 + 777))
+    let payload: Vec<u8> = (0..(sse_mux().receive_window_bytes as usize * 3 + 777))
         .map(|i| (i % 251) as u8)
         .collect();
     let payload_for_writer = payload.clone();

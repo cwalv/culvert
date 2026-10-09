@@ -487,7 +487,7 @@ async fn frozen_client_is_detected_by_server() {
             Box::new(t),
             &fx.client.private,
             &fx.server.public,
-            &Hello::ours("ws").encode(),
+            &Hello::ours("ws", MuxConfig::DEFAULT.receive_window_bytes).encode(),
         )
         .await
         .unwrap();
@@ -517,7 +517,7 @@ async fn frozen_server_is_detected_by_client() {
                     Box::new(t),
                     &server_priv,
                     &client_pub,
-                    &Hello::ours("ws").encode(),
+                    &Hello::ours("ws", MuxConfig::DEFAULT.receive_window_bytes).encode(),
                 )
                 .await
                 .unwrap();
@@ -746,7 +746,7 @@ async fn unauthenticated_connections_do_not_take_over() {
             Box::new(t),
             &impostor.private,
             &fx.server.public,
-            &Hello::ours("ws").encode(),
+            &Hello::ours("ws", MuxConfig::DEFAULT.receive_window_bytes).encode(),
         )
         .await
         .unwrap();
