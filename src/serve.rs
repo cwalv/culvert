@@ -4,17 +4,17 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use axum::routing::get;
-use axum::Router;
+use axum::{Json, Router};
 use tokio::sync::{oneshot, Mutex as AsyncMutex};
 
 use crate::cli::ServeArgs;
 use crate::config::{ms, Config};
 use crate::forward::{DialPolicy, Forward};
-use crate::keys;
 use crate::session::{self, Role, SessionConfig};
 use crate::transport::http::{transport_router, ServerTransport};
 use crate::transport::ws::{ws_router, WsServerTransport};
 use crate::transport::Transport;
+use crate::{hello, keys};
 
 pub async fn run(args: ServeArgs) -> Result<()> {
     // Validate config, keys and forwards up front so misconfiguration fails fast.
@@ -73,7 +73,8 @@ fn normalize_base(base: &str) -> String {
 type SessionHandler =
     dyn Fn(Box<dyn Transport>) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync;
 
-/// The server's routes (`/poll`, `/push`, `/ws`, `/healthz`) under `base`.
+/// The server's routes (`/poll`, `/push`, `/ws`, `/healthz`, `/version`)
+/// under `base`.
 pub fn router(base: &str, cfg: SessionConfig) -> Router {
     let tuning = cfg.tuning.clone();
     let cfg = Arc::new(cfg);
@@ -95,7 +96,8 @@ pub fn router(base: &str, cfg: SessionConfig) -> Router {
 
     let routes = transport_router(&tuning, poll_handler)
         .merge(ws_router(&tuning, ws_handler))
-        .route("/healthz", get(healthz));
+        .route("/healthz", get(healthz))
+        .route("/version", get(version));
     if base.is_empty() {
         routes
     } else {
@@ -166,6 +168,14 @@ pub(crate) fn log_dial_policy(policy: &DialPolicy) {
 
 async fn healthz() -> &'static str {
     "culvert ok\n"
+}
+
+async fn version() -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "build": hello::BUILD,
+        "protocol": hello::PROTOCOL,
+    }))
 }
 
 #[cfg(test)]

@@ -93,6 +93,7 @@ pub struct Endpoint {
     rx_expected: u64,
     /// We have received data whose ack we have not yet put on the wire.
     ack_owed: bool,
+    undecodable_seen: bool,
 }
 
 impl Endpoint {
@@ -104,6 +105,7 @@ impl Endpoint {
             max_unacked_bytes,
             rx_expected: 1,
             ack_owed: false,
+            undecodable_seen: false,
         }
     }
 
@@ -269,6 +271,10 @@ impl Transport for ClientTransport {
             Box::new(ChannelSink::new(outbound_tx, Some(pump.clone()))),
             Box::new(ChannelSource::new(deliver_rx, Some(pump))),
         )
+    }
+
+    fn name(&self) -> &'static str {
+        "sse"
     }
 }
 
@@ -447,6 +453,10 @@ impl Transport for ServerTransport {
             Box::new(ChannelSink::new(outbound_tx, None)),
             Box::new(ChannelSource::new(deliver_rx, None)),
         )
+    }
+
+    fn name(&self) -> &'static str {
+        "sse"
     }
 }
 
@@ -743,8 +753,15 @@ async fn handle_incoming(
     bytes: &[u8],
     deliver_tx: &mpsc::Sender<Vec<u8>>,
 ) -> bool {
-    let Ok(segment) = Segment::decode(bytes) else {
-        return true; // drop malformed rather than tear down
+    let segment = match Segment::decode(bytes) {
+        Ok(segment) => segment,
+        Err(e) => {
+            if !endpoint.undecodable_seen {
+                endpoint.undecodable_seen = true;
+                tracing::warn!("dropping undecodable segments: {e:#}");
+            }
+            return true;
+        }
     };
     match segment {
         Segment::Ack { ack } => endpoint.on_ack(ack),

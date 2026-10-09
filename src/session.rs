@@ -8,8 +8,9 @@ use anyhow::{anyhow, Context, Result};
 
 use crate::config::{ms, Config};
 use crate::forward::{self, DialPolicy, Forward};
+use crate::hello::{Hello, PeerLog};
 use crate::metrics::Metrics;
-use crate::mux::{self, Mux};
+use crate::mux::Mux;
 use crate::secure::SecureChannel;
 use crate::transport::Transport;
 
@@ -21,6 +22,7 @@ pub struct SessionConfig {
     pub policy: Arc<DialPolicy>,
     pub tuning: Config,
     pub metrics: Arc<Metrics>,
+    pub peer_log: Arc<PeerLog>,
 }
 
 impl SessionConfig {
@@ -38,6 +40,7 @@ impl SessionConfig {
             policy,
             tuning,
             metrics: Arc::default(),
+            peer_log: Arc::default(),
         }
     }
 }
@@ -48,28 +51,41 @@ pub enum Role {
     Responder,
 }
 
-/// Authenticate the peer over `t` and start the mux. A peer that does not
-/// finish the handshake within `session.handshake_timeout_ms` is dropped.
+/// Authenticate the peer over `t`, refuse it if it speaks another protocol,
+/// and start the mux. A peer that does not finish the handshake within
+/// `session.handshake_timeout_ms` is dropped.
 pub async fn establish(t: Box<dyn Transport>, cfg: &SessionConfig, role: Role) -> Result<Arc<Mux>> {
+    let ours = Hello::ours(t.name()).encode();
     let handshake = async {
         match role {
             Role::Initiator => {
-                SecureChannel::initiator(t, &cfg.our_key, &cfg.peer_pub, mux::HELLO).await
+                SecureChannel::initiator(t, &cfg.our_key, &cfg.peer_pub, &ours).await
             }
             Role::Responder => {
-                SecureChannel::responder(t, &cfg.our_key, &cfg.peer_pub, mux::HELLO).await
+                SecureChannel::responder(t, &cfg.our_key, &cfg.peer_pub, &ours).await
             }
         }
     };
     let limit = ms(cfg.tuning.session.handshake_timeout_ms);
-    let chan = tokio::time::timeout(limit, handshake)
+    let mut chan = tokio::time::timeout(limit, handshake)
         .await
         .map_err(|_| anyhow!("noise handshake timed out after {limit:?}"))?
         .context("noise handshake")?;
+    let peer = Hello::decode(chan.peer_hello())?;
+    if let Err(refusal) = peer.check() {
+        if role == Role::Initiator {
+            // The responder reads our protocol only in message 3: let it, so
+            // it can log the refusal too, until it hangs up or speaks.
+            let _ = tokio::time::timeout(limit, chan.recv()).await;
+        }
+        return Err(refusal);
+    }
+    cfg.peer_log.note(&peer);
     Ok(Arc::new(Mux::start(
         chan,
         role == Role::Initiator,
         cfg.tuning.mux,
+        peer.liveness,
     )))
 }
 

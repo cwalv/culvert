@@ -65,15 +65,10 @@ async fn run_test(allow_echo: bool) {
         let client_pub = client_pub.clone();
         let policy = policy.clone();
         async move {
-            let chan = SecureChannel::responder(
-                Box::new(t),
-                &server_priv,
-                &client_pub,
-                culvert::mux::HELLO,
-            )
-            .await
-            .expect("server noise handshake");
-            let mux = Arc::new(Mux::start(chan, false, MuxConfig::DEFAULT));
+            let chan = SecureChannel::responder(Box::new(t), &server_priv, &client_pub, &[])
+                .await
+                .expect("server noise handshake");
+            let mux = Arc::new(Mux::start(chan, false, MuxConfig::DEFAULT, true));
             let _ = forward::run_accept_side(mux, policy, Default::default()).await;
         }
     });
@@ -91,11 +86,11 @@ async fn run_test(allow_echo: bool) {
         Box::new(transport),
         &client_kp.private,
         &server_kp.public,
-        culvert::mux::HELLO,
+        &[],
     )
     .await
     .expect("client noise handshake");
-    let mux = Arc::new(Mux::start(chan, true, MuxConfig::DEFAULT));
+    let mux = Arc::new(Mux::start(chan, true, MuxConfig::DEFAULT, true));
 
     let forwards = vec![Forward {
         listen: Endpoint::Unix(client_path.to_str().unwrap().to_string()),

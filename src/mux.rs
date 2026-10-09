@@ -37,14 +37,6 @@ use crate::config::{ms, MuxConfig};
 use crate::proto::{Frame, StreamId};
 use crate::secure::{SecureChannel, SecureReader, SecureWriter};
 
-/// The handshake payload a mux side sends: it pings every
-/// [`MuxConfig::keepalive_interval_ms`] and so may be held to
-/// [`MuxConfig::dead_peer_timeout_ms`]. Builds that predate it send an empty
-/// payload and ignore this one.
-pub const HELLO: &[u8] = &[CAP_LIVENESS];
-
-const CAP_LIVENESS: u8 = 1;
-
 type Inbound = io::Result<Vec<u8>>;
 
 /// Per-stream state visible to the mux's read loop (routing table entry).
@@ -267,12 +259,14 @@ impl Drop for Mux {
 
 impl Mux {
     /// Spawns the driver over `secure` and returns a handle to open and accept
-    /// streams. `is_initiator` picks this side's id parity.
-    pub fn start(secure: SecureChannel, is_initiator: bool, cfg: MuxConfig) -> Mux {
-        let peer_pings = secure
-            .peer_hello()
-            .first()
-            .is_some_and(|caps| caps & CAP_LIVENESS != 0);
+    /// streams. `is_initiator` picks this side's id parity; a peer that
+    /// `peer_pings` is held to [`MuxConfig::dead_peer_timeout_ms`].
+    pub fn start(
+        secure: SecureChannel,
+        is_initiator: bool,
+        cfg: MuxConfig,
+        peer_pings: bool,
+    ) -> Mux {
         let deadline = peer_pings.then_some(ms(cfg.dead_peer_timeout_ms));
         let max_chunk = cfg.max_chunk_bytes as usize;
         let (write_tx, write_rx) = mpsc::unbounded_channel();
@@ -403,6 +397,7 @@ async fn read_loop(
     deadline: Option<Duration>,
     max_chunk: usize,
 ) -> String {
+    let mut undecodable_seen = false;
     loop {
         let next = match deadline {
             Some(limit) => match tokio::time::timeout(limit, reader.recv()).await {
@@ -416,8 +411,15 @@ async fn read_loop(
             Ok(None) => return "transport closed".into(),
             Err(e) => return format!("receive failed: {e:#}"),
         };
-        let Ok(frame) = Frame::decode(&bytes) else {
-            continue; // drop malformed frames rather than tear down the mux
+        let frame = match Frame::decode(&bytes) {
+            Ok(frame) => frame,
+            Err(e) => {
+                if !undecodable_seen {
+                    undecodable_seen = true;
+                    tracing::warn!("dropping undecodable frames from the peer: {e:#}");
+                }
+                continue;
+            }
         };
         match frame {
             Frame::Open { id, dial } => {
@@ -496,16 +498,16 @@ mod tests {
         let (a, b) = crate::transport::mem::duplex();
 
         let client_fut =
-            SecureChannel::initiator(Box::new(a), &client.private, &server.public, HELLO);
+            SecureChannel::initiator(Box::new(a), &client.private, &server.public, &[]);
         let server_fut =
-            SecureChannel::responder(Box::new(b), &server.private, &client.public, HELLO);
+            SecureChannel::responder(Box::new(b), &server.private, &client.public, &[]);
         let (c, s) = tokio::join!(client_fut, server_fut);
         let client_chan = c.expect("client handshake");
         let server_chan = s.expect("server handshake");
 
         (
-            Mux::start(client_chan, true, MuxConfig::DEFAULT),
-            Mux::start(server_chan, false, MuxConfig::DEFAULT),
+            Mux::start(client_chan, true, MuxConfig::DEFAULT, true),
+            Mux::start(server_chan, false, MuxConfig::DEFAULT, true),
         )
     }
 
@@ -701,6 +703,9 @@ mod tests {
                 Box::new(ChannelSource::new(rx, None)),
             )
         }
+        fn name(&self) -> &'static str {
+            "mem"
+        }
     }
 
     #[async_trait]
@@ -717,13 +722,18 @@ mod tests {
         let (a, b) = duplex_with_latency(cap, delay);
 
         let client_fut =
-            SecureChannel::initiator(Box::new(a), &client.private, &server.public, HELLO);
+            SecureChannel::initiator(Box::new(a), &client.private, &server.public, &[]);
         let server_fut =
-            SecureChannel::responder(Box::new(b), &server.private, &client.public, HELLO);
+            SecureChannel::responder(Box::new(b), &server.private, &client.public, &[]);
         let (c, s) = tokio::join!(client_fut, server_fut);
         (
-            Mux::start(c.expect("client handshake"), true, MuxConfig::DEFAULT),
-            Mux::start(s.expect("server handshake"), false, MuxConfig::DEFAULT),
+            Mux::start(c.expect("client handshake"), true, MuxConfig::DEFAULT, true),
+            Mux::start(
+                s.expect("server handshake"),
+                false,
+                MuxConfig::DEFAULT,
+                true,
+            ),
         )
     }
 
@@ -783,17 +793,17 @@ mod tests {
     };
 
     /// A client mux over `keepalive`, plus the server's raw secure channel so
-    /// a test can play a peer that misbehaves at the frame level. The peer's
-    /// handshake carries `peer_hello`.
-    async fn mux_and_raw_peer(cfg: MuxConfig, peer_hello: &[u8]) -> (Mux, SecureChannel) {
+    /// a test can play a peer that misbehaves at the frame level. The mux
+    /// holds the peer to the dead-peer deadline if it `pings`.
+    async fn mux_and_raw_peer(cfg: MuxConfig, pings: bool) -> (Mux, SecureChannel) {
         let server = crate::keys::generate().unwrap();
         let client = crate::keys::generate().unwrap();
         let (a, b) = crate::transport::mem::duplex();
         let (c, s) = tokio::join!(
-            SecureChannel::initiator(Box::new(a), &client.private, &server.public, HELLO),
-            SecureChannel::responder(Box::new(b), &server.private, &client.public, peer_hello),
+            SecureChannel::initiator(Box::new(a), &client.private, &server.public, &[]),
+            SecureChannel::responder(Box::new(b), &server.private, &client.public, &[]),
         );
-        (Mux::start(c.unwrap(), true, cfg), s.unwrap())
+        (Mux::start(c.unwrap(), true, cfg, pings), s.unwrap())
     }
 
     async fn expect_failed(stream: &mut Stream) {
@@ -838,7 +848,7 @@ mod tests {
 
     #[tokio::test]
     async fn frozen_peer_is_declared_dead_without_ever_pinging() {
-        let (mux, peer) = mux_and_raw_peer(FAST, HELLO).await;
+        let (mux, peer) = mux_and_raw_peer(FAST, true).await;
         let mut stream = mux.open("idle").await;
         // The peer neither reads nor sends, but keeps the link open.
         let started = tokio::time::Instant::now();
@@ -848,11 +858,11 @@ mod tests {
         drop(peer);
     }
 
-    /// A peer from before [`HELLO`] (an empty handshake payload) moves real
-    /// traffic, never pings, and idles past the timeout: it stays up.
+    /// A peer that does not announce pings moves real traffic, never pings,
+    /// and idles past the timeout: it stays up.
     #[tokio::test]
     async fn peer_without_hello_is_not_timed_out() {
-        let (mux, peer) = mux_and_raw_peer(FAST, &[]).await;
+        let (mux, peer) = mux_and_raw_peer(FAST, false).await;
         let (mut sink, mut source) = peer.into_split();
         let echo = tokio::spawn(async move {
             while let Ok(Some(bytes)) = source.recv().await {
@@ -876,7 +886,10 @@ mod tests {
         assert_eq!(&got, b"before");
 
         tokio::time::sleep(ms(FAST.dead_peer_timeout_ms) * 4).await;
-        assert!(!mux.is_down(), "a peer without HELLO must not be timed out");
+        assert!(
+            !mux.is_down(),
+            "a peer without liveness must not be timed out"
+        );
         stream.write_all(b"after!").await.unwrap();
         tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut got))
             .await

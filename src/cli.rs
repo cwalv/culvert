@@ -8,7 +8,7 @@ use crate::{config, connect, keys, serve};
 #[derive(Parser, Debug)]
 #[command(
     name = "culvert",
-    version,
+    version = crate::hello::describe(),
     about = "Long-poll Unix-socket tunnel for locked-down egress cells"
 )]
 pub struct Cli {

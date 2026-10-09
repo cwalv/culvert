@@ -18,8 +18,8 @@ use tokio::time::{timeout, Instant};
 use culvert::config::{ms, Config, MuxConfig};
 use culvert::faultproxy::{CloseReason, Event, FaultProxy};
 use culvert::forward::{DialPolicy, Endpoint, Forward};
+use culvert::hello::Hello;
 use culvert::keys;
-use culvert::mux;
 use culvert::proto::{Frame, StreamId};
 use culvert::secure::SecureChannel;
 use culvert::serve;
@@ -486,7 +486,7 @@ async fn frozen_client_is_detected_by_server() {
             Box::new(t),
             &fx.client.private,
             &fx.server.public,
-            mux::HELLO,
+            &Hello::ours("ws").encode(),
         )
         .await
         .unwrap();
@@ -512,10 +512,14 @@ async fn frozen_server_is_detected_by_client() {
             let server_priv = server_priv.clone();
             let client_pub = client_pub.clone();
             async move {
-                let chan =
-                    SecureChannel::responder(Box::new(t), &server_priv, &client_pub, mux::HELLO)
-                        .await
-                        .unwrap();
+                let chan = SecureChannel::responder(
+                    Box::new(t),
+                    &server_priv,
+                    &client_pub,
+                    &Hello::ours("ws").encode(),
+                )
+                .await
+                .unwrap();
                 std::future::pending::<()>().await;
                 drop(chan);
             }
@@ -741,7 +745,7 @@ async fn unauthenticated_connections_do_not_take_over() {
             Box::new(t),
             &impostor.private,
             &fx.server.public,
-            mux::HELLO,
+            &Hello::ours("ws").encode(),
         )
         .await
         .unwrap();

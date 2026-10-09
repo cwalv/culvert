@@ -43,4 +43,8 @@ impl Transport for MemTransport {
             Box::new(ChannelSource::new(rx, None)),
         )
     }
+
+    fn name(&self) -> &'static str {
+        "mem"
+    }
 }

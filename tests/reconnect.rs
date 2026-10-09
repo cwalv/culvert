@@ -222,10 +222,10 @@ async fn mux_byte_stream_survives_reconnect() {
         let server_priv = server_priv.clone();
         let client_pub = client_pub.clone();
         async move {
-            let chan = SecureChannel::responder(Box::new(t), &server_priv, &client_pub, culvert::mux::HELLO)
+            let chan = SecureChannel::responder(Box::new(t), &server_priv, &client_pub, &[])
                 .await
                 .expect("responder handshake");
-            let mux = Arc::new(Mux::start(chan, false, MuxConfig::DEFAULT));
+            let mux = Arc::new(Mux::start(chan, false, MuxConfig::DEFAULT, true));
             while let Some((_dial, stream)) = mux.accept().await {
                 tokio::spawn(async move {
                     let (mut r, mut w) = tokio::io::split(stream);
@@ -238,10 +238,10 @@ async fn mux_byte_stream_survives_reconnect() {
     let dialer = MemDialer::new(registry, "sess-mux");
     let severer = dialer.clone();
     let client_t = client_over(dialer).await;
-    let chan = SecureChannel::initiator(Box::new(client_t), &client_kp.private, &server_kp.public, culvert::mux::HELLO)
+    let chan = SecureChannel::initiator(Box::new(client_t), &client_kp.private, &server_kp.public, &[])
         .await
         .expect("initiator handshake");
-    let mux = Arc::new(Mux::start(chan, true, MuxConfig::DEFAULT));
+    let mux = Arc::new(Mux::start(chan, true, MuxConfig::DEFAULT, true));
 
     let payload: Vec<u8> = (0..(MuxConfig::DEFAULT.initial_credit_bytes as usize * 3 + 777))
         .map(|i| (i % 251) as u8)

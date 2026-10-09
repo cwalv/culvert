@@ -26,6 +26,8 @@ pub trait Transport: Send {
     async fn recv(&mut self) -> Result<Option<Vec<u8>>>;
     /// Split into independent send/receive halves for concurrent use.
     fn split(self: Box<Self>) -> (Box<dyn TransportSink>, Box<dyn TransportSource>);
+    /// What the peer is told this session runs over.
+    fn name(&self) -> &'static str;
 }
 
 /// The send half of a split [`Transport`].

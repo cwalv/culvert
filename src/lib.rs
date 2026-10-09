@@ -8,6 +8,7 @@ pub mod config;
 pub mod connect;
 pub mod faultproxy;
 pub mod forward;
+pub mod hello;
 pub mod keys;
 pub mod metrics;
 pub mod mux;

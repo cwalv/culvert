@@ -92,6 +92,9 @@ impl Transport for HttpClientTransport {
     fn split(self: Box<Self>) -> (Box<dyn TransportSink>, Box<dyn TransportSource>) {
         Box::new(self.inner).split()
     }
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
 }
 
 /// Dials fresh `/poll`+`/push` connections for a fixed `sid`. Public so tests

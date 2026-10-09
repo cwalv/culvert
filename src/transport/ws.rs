@@ -182,6 +182,9 @@ impl Transport for WsClientTransport {
             Box::new(ChannelSource::new(deliver_rx, Some(owner))),
         )
     }
+    fn name(&self) -> &'static str {
+        "ws"
+    }
 }
 
 /// Drains outbound app messages onto the wire as binary frames, and injects a
@@ -440,6 +443,9 @@ impl Transport for WsServerTransport {
             Box::new(ChannelSink::new(outbound_tx, Some(owner.clone()))),
             Box::new(ChannelSource::new(deliver_rx, Some(owner))),
         )
+    }
+    fn name(&self) -> &'static str {
+        "ws"
     }
 }
 

@@ -15,7 +15,7 @@ use tokio::time::{timeout, Instant};
 use culvert::cli::{Cli, Command};
 use culvert::config::Config;
 use culvert::forward::{DialPolicy, Endpoint, Forward};
-use culvert::mux;
+use culvert::hello::Hello;
 use culvert::proto::Frame;
 use culvert::secure::SecureChannel;
 use culvert::session::SessionConfig;
@@ -253,9 +253,14 @@ async fn frozen_client(
     let t = WsClientTransport::connect(&format!("http://{addr}"), &Config::DEFAULT)
         .await
         .unwrap();
-    SecureChannel::initiator(Box::new(t), &client.private, &server.public, mux::HELLO)
-        .await
-        .unwrap()
+    SecureChannel::initiator(
+        Box::new(t),
+        &client.private,
+        &server.public,
+        &Hello::ours("ws").encode(),
+    )
+    .await
+    .unwrap()
 }
 
 async fn connect_unix(path: &Path) -> UnixStream {
