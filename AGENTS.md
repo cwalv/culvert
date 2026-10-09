@@ -233,8 +233,11 @@ Baseline at 211caf6 (24-core host, 5 reps), the numbers a change should move:
    and *above* the raw HTTP link: it makes delivery lossless, in-order, gap-free,
    and deduplicated across reconnects, so `SecureChannel`/`Mux` never observe a
    drop. Every message carries a monotonic per-direction `seq`; each side keeps
-   an unacked resend buffer (capped at `reliable.max_unacked_bytes` = 64 MiB — overflow
-   means the peer stopped acking, so the session **hard-closes**). The receiver
+   an unacked resend buffer (capped at `reliable.max_unacked_bytes` = 64 MiB: at
+   the cap a side takes no more outbound messages until acks free room, so the
+   mux writer waits; a link that drops or slows with many busy streams reaches
+   it in normal operation, and a peer that stops acking for good is caught by
+   the mux dead-peer deadline or the session grace). The receiver
    acks the highest contiguous `seq` delivered upward (piggybacked on `Data`,
    else flushed as a standalone `Ack` on a 5 ms timer, `reliable.ack_flush_ms`); the sender prunes on ack
    and **replays** unacked messages on reconnect; the receiver dedups by `seq`.
@@ -480,7 +483,7 @@ when the main future returns it sends what is still held, for at most
 so dropping a session takes its tunnel down. A session's
 cause is typed where it arises: `mux::Down` (peer closed, silent, decrypt,
 transport), `transport::LinkEnd` (the reliable pumps record session gone,
-expired, overflow, an oversized sse event in a slot the channel halves
+expired, an oversized sse event in a slot the channel halves
 report), `proto::Bye`,
 `session::{HandshakeTimeout, NoVerdict}`, `hello::ProtocolMismatch`;
 `events::Cause::of_error` walks an error's chain for them; a stream's
@@ -546,10 +549,10 @@ add a key.
   dotted key path (`serde(deny_unknown_fields)` +
   `serde_path_to_error`). `Config::validate` holds the semantic checks, each
   error naming every key involved (e.g. `mux.dead_peer_timeout_ms` must exceed
-  2 x `mux.keepalive_interval_ms`; `reliable.max_unacked_bytes` must hold one
-  encrypted `mux.unadvertised_window_bytes` window). Warnings: a keepalive at or
+  2 x `mux.keepalive_interval_ms`). Warnings: a keepalive at or
   above the proxy's ~10 s cutoff, a resend buffer below four windows of a
-  peer on the defaults, and a peer-coupled value a peer on the defaults
+  peer on the defaults (busy streams then share it, each moving less than a
+  window per round trip), and a peer-coupled value a peer on the defaults
   cannot meet.
 - **Peer coupling.** No key has to be equal on both ends, but some are
   constrained by the peer's values. The handshake carries the receive window
@@ -666,7 +669,7 @@ message, and the client's drop line now says why after its old text
 transport="ws" session=… lived_s=…`; `session ended:` and `session failed:`
 likewise). The server's `session from … ended` gained `: <why>` and the same
 fields, at INFO unless the cause points at a fault (decrypt, transport,
-overflow, forwarder). The per-forward `telemetry:` line gained a last field,
+forwarder). The per-forward `telemetry:` line gained a last field,
 `rtt_ms=`, after `forward=`. Muse's line exporter on the cell (it tails
 `culvert-client.log`) keeps working if it matches these lines by their words
 rather than whole; ask that it be checked before the client rollout, and,
@@ -766,7 +769,14 @@ with the window it advertises: under 16 parallel uploads serve peaked at
 73 MB (36 MB at 256 KiB). `transport.sse.push_retry_ms` is rejected by
 older builds in a config file: take it out on a rollback.
 On an sse client whose key the server does not pin, the `session_down`
-cause is now `peer_closed` (was `session_gone`).
+cause is now `peer_closed` (was `session_gone`). A side whose resend buffer
+reaches `reliable.max_unacked_bytes` now waits for acks instead of closing
+the session, so `resend_overflow` no longer occurs: with the 2 MiB window an
+older peer still closes once about 31 busy streams lose the link for a
+moment (40 parallel 8 MB GETs across a 150 ms `/poll` gap: this build 40 of
+40, e25c229 0 of 40). A `reliable.max_unacked_bytes` below one encrypted
+`mux.unadvertised_window_bytes` window is now accepted; older builds reject
+it in a config file.
 
 **`--config`** exists only from this build on; an older binary exits with
 "unexpected argument '--config'". Add it to a unit in the same change that

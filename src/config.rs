@@ -118,7 +118,7 @@ pub struct SseConfig {
     /// Per-stream receive window advertised for a session over sse, in
     /// place of `mux.receive_window_bytes`, in bytes: what one stream
     /// buffers here and moves toward this side per round trip.
-    #[schemars(extend("x-culvert-peer-coupled" = "the peer's reliable.max_unacked_bytes must hold at least one window per saturated stream (67108864 on a peer with defaults), or saturated streams on a slow link hard-close the session"))]
+    #[schemars(extend("x-culvert-peer-coupled" = "the peer's reliable.max_unacked_bytes (67108864 on a peer with defaults) caps what all streams have in flight toward this side: past one window per busy stream, busy streams share it and each moves less than a window per round trip"))]
     pub receive_window_bytes: u32,
 }
 
@@ -136,12 +136,12 @@ impl SseConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct ReliableConfig {
-    /// Cap on each side's sent-but-unacked resend buffer, in bytes. Reaching
-    /// it hard-closes the session. Every open stream can legitimately keep a
-    /// full window of the peer's `transport.sse.receive_window_bytes`
-    /// unacked on a slow link, so it must hold at least one window and
-    /// should hold several.
-    #[schemars(extend("x-culvert-peer-coupled" = "must hold at least one of the peer's transport.sse.receive_window_bytes windows per saturated stream (2097152 on a peer with defaults), or saturated streams on a slow link hard-close the session"))]
+    /// Cap on each side's sent-but-unacked resend buffer, in bytes: at the
+    /// cap this side sends nothing more until the peer acks. It bounds what
+    /// a session holds for resend, and what all its streams have in flight
+    /// over sse: every busy stream may have a full window of the peer's
+    /// `transport.sse.receive_window_bytes` unacked on a slow link.
+    #[schemars(extend("x-culvert-peer-coupled" = "should hold one of the peer's transport.sse.receive_window_bytes windows per busy stream (2097152 on a peer with defaults), or busy streams on a slow link share it and each moves less than a window per round trip"))]
     pub max_unacked_bytes: u64,
     /// How long a standalone ack may wait so a burst coalesces into one ack,
     /// in milliseconds.
@@ -677,14 +677,6 @@ impl Config {
                 mux.max_chunk_bytes
             ));
         }
-        let window = window_on_the_wire(mux.unadvertised_window_bytes, mux);
-        if rel.max_unacked_bytes < window {
-            errors.push(format!(
-                "reliable.max_unacked_bytes ({}) must hold one stream's full window toward an older peer: \
-                 mux.unadvertised_window_bytes ({}) in mux.max_chunk_bytes ({}) frames is {window} bytes encrypted",
-                rel.max_unacked_bytes, mux.unadvertised_window_bytes, mux.max_chunk_bytes
-            ));
-        }
         if rel.redial_backoff_max_ms < rel.redial_backoff_initial_ms {
             errors.push(format!(
                 "reliable.redial_backoff_max_ms ({}) must be at least reliable.redial_backoff_initial_ms ({})",
@@ -704,7 +696,8 @@ impl Config {
             warnings.push(format!(
                 "reliable.max_unacked_bytes ({}) is below {SATURATED_STREAMS} full windows of a peer with \
                  default transport.sse.receive_window_bytes ({window} bytes each, encrypted in \
-                 mux.max_chunk_bytes frames); that many saturated streams on a slow link hard-close the session",
+                 mux.max_chunk_bytes frames); that many busy streams on a slow link share it, each moving \
+                 less than its window per round trip",
                 rel.max_unacked_bytes
             ));
         }
@@ -713,8 +706,8 @@ impl Config {
         if peer_unacked < ours.saturating_mul(SATURATED_STREAMS) {
             warnings.push(format!(
                 "transport.sse.receive_window_bytes ({}) is over a quarter of reliable.max_unacked_bytes \
-                 on a peer with defaults ({peer_unacked}); {SATURATED_STREAMS} saturated streams on a slow \
-                 link hard-close its session",
+                 on a peer with defaults ({peer_unacked}); {SATURATED_STREAMS} busy streams on a slow link \
+                 share it, each moving less than this window per round trip",
                 tr.sse.receive_window_bytes
             ));
         }
@@ -864,7 +857,7 @@ pub fn schema_json() -> String {
     out
 }
 
-/// Open streams a resend buffer should hold full windows for.
+/// Busy streams a resend buffer should hold full windows for.
 const SATURATED_STREAMS: u64 = 4;
 
 /// Encrypted bytes a full send window of `window` takes on the wire, in
@@ -1012,27 +1005,20 @@ mod tests {
         );
     }
 
+    /// A small resend buffer only slows busy streams down: it warns.
     #[test]
-    fn resend_buffer_below_one_window_is_rejected() {
-        let mut cfg = Config::default();
-        cfg.reliable.max_unacked_bytes = 16_000;
-        let msg = format!("{:#}", cfg.validate().unwrap_err());
-        for key in [
-            "reliable.max_unacked_bytes",
-            "mux.unadvertised_window_bytes",
-            "mux.max_chunk_bytes",
-        ] {
-            assert!(msg.contains(key), "{key}: {msg}");
+    fn a_resend_buffer_below_four_windows_warns() {
+        for max_unacked_bytes in [16_000, 512 * 1024] {
+            let mut cfg = Config::default();
+            cfg.reliable.max_unacked_bytes = max_unacked_bytes;
+            let warnings = cfg.validate().unwrap();
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert!(
+                warnings[0].contains("reliable.max_unacked_bytes")
+                    && warnings[0].contains("transport.sse.receive_window_bytes"),
+                "{warnings:?}"
+            );
         }
-
-        cfg.reliable.max_unacked_bytes = 512 * 1024;
-        let warnings = cfg.validate().unwrap();
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
-        assert!(
-            warnings[0].contains("reliable.max_unacked_bytes")
-                && warnings[0].contains("transport.sse.receive_window_bytes"),
-            "{warnings:?}"
-        );
     }
 
     #[test]

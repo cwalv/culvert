@@ -664,3 +664,112 @@ async fn a_body_of_several_segments_delivers_each() {
     .await
     .expect("test timed out");
 }
+
+/// Fails its first dial, as a blip that outlasts one `/poll` attempt does:
+/// the link stays down for `reliable.redial_backoff_initial_ms`.
+struct Blip {
+    inner: MemDialer,
+    failed: AtomicBool,
+}
+
+#[async_trait]
+impl Dialer for Blip {
+    async fn dial(&self, ack: u64) -> Result<(Box<dyn LinkSink>, Box<dyn LinkSource>)> {
+        if !self.failed.swap(true, Ordering::SeqCst) {
+            bail!("blip");
+        }
+        self.inner.dial(ack).await
+    }
+}
+
+/// Downloads whose windows add up to many times `reliable.max_unacked_bytes`
+/// keep the server's resend buffer full, before and while the link is down:
+/// it holds its writes back until acks free room, and every download
+/// completes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn downloads_past_the_resend_cap_survive_a_drop() {
+    const STREAMS: usize = 8;
+    let rel = ReliableConfig {
+        max_unacked_bytes: 64 * 1024,
+        ..ReliableConfig::DEFAULT
+    };
+    let mux_cfg = MuxConfig {
+        receive_window_bytes: 256 * 1024,
+        ..sse_mux()
+    };
+    let window = u64::from(mux_cfg.receive_window_bytes);
+    assert!(STREAMS as u64 * window >= 16 * rel.max_unacked_bytes);
+    let payload: Arc<Vec<u8>> = Arc::new((0..4 * window).map(|i| (i % 251) as u8).collect());
+
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let server_kp = keys::generate().unwrap();
+        let client_kp = keys::generate().unwrap();
+        let (server_priv, client_pub) = (server_kp.private.clone(), client_kp.public.clone());
+        let served = payload.clone();
+        let registry = SessionRegistry::new(rel.clone(), MAX_UNAUTHENTICATED, move |t| {
+            let (server_priv, client_pub) = (server_priv.clone(), client_pub.clone());
+            let served = served.clone();
+            async move {
+                let chan = SecureChannel::responder(Box::new(t), &server_priv, &client_pub, &[])
+                    .await
+                    .expect("responder handshake");
+                let mux = Arc::new(Mux::start(chan, false, mux_cfg, Peer::like(&mux_cfg)));
+                while let Some((_dial, mut stream)) = mux.accept().await {
+                    let served = served.clone();
+                    tokio::spawn(async move {
+                        let _ = stream.write_all(&served).await;
+                        let _ = stream.shutdown().await;
+                    });
+                }
+            }
+        });
+        let dialer = MemDialer::new(registry, "sess-cap");
+        let severer = dialer.clone();
+        let first = dialer.dial(0).await.expect("initial dial");
+        let blip = Blip {
+            inner: dialer,
+            failed: AtomicBool::new(false),
+        };
+        let t = ClientTransport::spawn(Arc::new(blip), first, &rel);
+        let chan =
+            SecureChannel::initiator(Box::new(t), &client_kp.private, &server_kp.public, &[])
+                .await
+                .expect("initiator handshake");
+        let mux = Arc::new(Mux::start(chan, true, mux_cfg, Peer::like(&mux_cfg)));
+
+        let (started_tx, mut started) = mpsc::unbounded_channel();
+        let downloads: Vec<_> = (0..STREAMS)
+            .map(|n| {
+                let (mux, started_tx) = (mux.clone(), started_tx.clone());
+                tokio::spawn(async move {
+                    let mut stream = mux.open(format!("file-{n}")).await;
+                    let mut got = vec![0u8; 64 * 1024];
+                    let n = stream.read(&mut got).await?;
+                    got.truncate(n);
+                    let _ = started_tx.send(());
+                    stream.read_to_end(&mut got).await?;
+                    Ok::<_, std::io::Error>(got)
+                })
+            })
+            .collect();
+        for _ in 0..STREAMS {
+            started.recv().await.unwrap();
+        }
+        severer.sever();
+        for (n, download) in downloads.into_iter().enumerate() {
+            let got = download
+                .await
+                .unwrap()
+                .unwrap_or_else(|e| panic!("stream {n}: {e}"));
+            assert!(
+                got == *payload,
+                "stream {n}: {} of {} bytes",
+                got.len(),
+                payload.len()
+            );
+        }
+        assert!(mux.down().is_none(), "{:?}", mux.down());
+    })
+    .await
+    .expect("test timed out");
+}

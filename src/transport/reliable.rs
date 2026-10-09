@@ -25,10 +25,12 @@
 //!
 //! ## Bounds
 //!
-//! The unacked buffer is capped at `reliable.max_unacked_bytes`. Because the mux above
-//! applies its own credit backpressure, the buffer only approaches this cap when
-//! the peer has genuinely stopped acking (a dead link that has not yet expired);
-//! at that point we **hard-close the session** rather than grow without bound.
+//! The unacked buffer is capped at `reliable.max_unacked_bytes`: once it holds
+//! that much, the pump takes no more outbound messages until acks free room,
+//! so the layer above waits rather than the session ending. Every open stream
+//! may have a window in flight, so a link that drops or slows with many busy
+//! streams reaches the cap in normal operation; a peer that stops acking for
+//! good is caught by the mux's dead-peer deadline or the session grace.
 
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
@@ -92,10 +94,6 @@ impl Segment {
 // Endpoint: the pure seq/ack/resend/dedup state machine (no I/O)
 // ---------------------------------------------------------------------------
 
-/// Returned when the unacked buffer would exceed its cap.
-#[derive(Debug)]
-pub struct Overflow;
-
 /// Per-connection-independent reliability state for one direction pair.
 pub struct Endpoint {
     /// Last seq we assigned to an outbound message (0 = none yet).
@@ -129,22 +127,25 @@ impl Endpoint {
         self.rx_expected - 1
     }
 
+    /// The resend buffer is under its cap, so another message may be sent.
+    /// The one taken last may carry it past the cap by its own size.
+    pub fn has_room(&self) -> bool {
+        self.unacked_bytes < self.max_unacked_bytes
+    }
+
     /// Assign the next seq, buffer the payload for possible replay, and return
     /// the `Data` segment to put on the wire. Piggybacks our current ack.
-    pub fn queue_outbound(&mut self, payload: Vec<u8>) -> Result<Segment, Overflow> {
-        if self.unacked_bytes.saturating_add(payload.len()) > self.max_unacked_bytes {
-            return Err(Overflow);
-        }
+    pub fn queue_outbound(&mut self, payload: Vec<u8>) -> Segment {
         self.tx_seq += 1;
         let seq = self.tx_seq;
         self.unacked_bytes += payload.len();
         self.unacked.push_back((seq, payload.clone()));
         self.ack_owed = false; // this Data carries our ack
-        Ok(Segment::Data {
+        Segment::Data {
             seq,
             ack: self.highest_delivered(),
             payload,
-        })
+        }
     }
 
     /// Prune unacked messages the peer has confirmed (`seq <= ack`).
@@ -471,8 +472,9 @@ async fn client_pump(
             }
             let ack_at = ack_due(&endpoint, &mut ack_at, ack_flush)
                 .filter(|_| idle.is_some() || batch.is_some());
-            let take =
-                !closed && (idle.is_some() || batch.is_some_and(|batch| backlog.bytes < batch));
+            let take = !closed
+                && endpoint.has_room()
+                && (idle.is_some() || batch.is_some_and(|batch| backlog.bytes < batch));
 
             tokio::select! {
                 (sink, sent) = in_flight(&mut posting) => {
@@ -489,14 +491,7 @@ async fn client_pump(
                 }
                 outbound = outbound_rx.recv(), if take => match outbound {
                     None => closed = true, // transport handle closed or dropped
-                    Some(payload) => match endpoint.queue_outbound(payload) {
-                        Ok(segment) => backlog.push(&segment),
-                        Err(Overflow) => {
-                            tracing::warn!("closing: unacked bytes reached reliable.max_unacked_bytes ({})", cfg.max_unacked_bytes);
-                            let _ = ended.set(LinkEnd::Overflow);
-                            return;
-                        }
-                    },
+                    Some(payload) => backlog.push(&endpoint.queue_outbound(payload)),
                 },
                 incoming = source.recv() => match incoming {
                     Ok(None) => break, // reconnect
@@ -839,7 +834,11 @@ async fn server_pump(
         }
         let ack_at =
             ack_due(&endpoint, &mut ack_at, ack_flush).filter(|_| attached && backlog.is_empty());
-        let take_outbound = !drained && (handler_done || !attached || backlog.len() < backlog_cap);
+        // A finished handler's last messages are taken past the cap: they
+        // are at most one channel's worth, and nothing else would drain them.
+        let take_outbound = !drained
+            && (handler_done
+                || (endpoint.has_room() && (!attached || backlog.len() < backlog_cap)));
 
         tokio::select! {
             biased;
@@ -899,15 +898,13 @@ async fn server_pump(
                     drained = true;
                     expiry = Some(Instant::now() + ms(cfg.final_flush_ms));
                 }
-                Some(payload) => match endpoint.queue_outbound(payload) {
+                Some(payload) => {
+                    let segment = endpoint.queue_outbound(payload);
                     // Detached, the segment waits in the resend buffer for the next attach.
-                    Ok(segment) => if attached { backlog.push_back(segment) },
-                    Err(Overflow) => {
-                        tracing::warn!("closing: unacked bytes reached reliable.max_unacked_bytes ({})", cfg.max_unacked_bytes);
-                        let _ = ended.set(LinkEnd::Overflow);
-                        break;
+                    if attached {
+                        backlog.push_back(segment);
                     }
-                },
+                }
             },
         }
     }
@@ -1029,9 +1026,9 @@ mod tests {
     #[test]
     fn ack_prunes_unacked_and_replay_carries_the_rest() {
         let mut ep = Endpoint::new(1024);
-        let _ = ep.queue_outbound(b"one".to_vec()).unwrap(); // seq 1
-        let _ = ep.queue_outbound(b"two".to_vec()).unwrap(); // seq 2
-        let _ = ep.queue_outbound(b"three".to_vec()).unwrap(); // seq 3
+        let _ = ep.queue_outbound(b"one".to_vec()); // seq 1
+        let _ = ep.queue_outbound(b"two".to_vec()); // seq 2
+        let _ = ep.queue_outbound(b"three".to_vec()); // seq 3
         ep.on_ack(1); // peer confirmed seq 1
         let replay = ep.replay();
         let seqs: Vec<u64> = replay
@@ -1045,11 +1042,152 @@ mod tests {
     }
 
     #[test]
-    fn overflow_is_reported() {
+    fn room_ends_at_the_cap_and_an_ack_frees_it() {
         let mut ep = Endpoint::new(1024);
-        let big = vec![0u8; 1024];
-        assert!(ep.queue_outbound(big).is_ok());
-        assert!(ep.queue_outbound(vec![0u8; 1]).is_err());
+        let _ = ep.queue_outbound(vec![0u8; 1023]);
+        assert!(ep.has_room());
+        let _ = ep.queue_outbound(vec![0u8; 1023]);
+        assert!(!ep.has_room());
+        ep.on_ack(1);
+        assert!(ep.has_room());
+    }
+
+    const SIZE: usize = 100;
+
+    /// Five messages of `SIZE` fill it.
+    const FIVE: ReliableConfig = ReliableConfig {
+        max_unacked_bytes: 4 * SIZE as u64 + 1,
+        ..ReliableConfig::DEFAULT
+    };
+
+    fn message(n: u64) -> Vec<u8> {
+        vec![n as u8; SIZE]
+    }
+
+    /// The seqs of the `Data` segments in `bodies`.
+    fn data_seqs(bodies: impl IntoIterator<Item = Vec<u8>>) -> Vec<u64> {
+        let mut seqs = vec![];
+        for body in bodies {
+            let mut rest = &body[..];
+            while !rest.is_empty() {
+                let (segment, more) = Segment::take(rest).unwrap();
+                if let Segment::Data { seq, .. } = segment {
+                    seqs.push(seq);
+                }
+                rest = more;
+            }
+        }
+        seqs
+    }
+
+    fn drain(rx: &mut mpsc::Receiver<Vec<u8>>) -> Vec<Vec<u8>> {
+        std::iter::from_fn(|| rx.try_recv().ok()).collect()
+    }
+
+    /// With time paused the clock moves only once every task waits, so this
+    /// returns when the pumps have done all they can.
+    async fn settle() {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
+    /// A detached session whose handler sends past the cap keeps what fits
+    /// and holds the rest back rather than ending; once the client acks, the
+    /// rest goes down.
+    #[tokio::test(start_paused = true)]
+    async fn a_full_resend_buffer_holds_the_server_back() {
+        let (poll_tx, poll_rx) = mpsc::channel(4);
+        let (segin_tx, segin_rx) = mpsc::channel(4);
+        let (outbound_tx, outbound_rx) = mpsc::channel(64);
+        let (deliver_tx, _deliver_rx) = mpsc::channel(4);
+        let ended = EndSlot::default();
+        let (flushed, _) = oneshot::channel();
+        let pump = tokio::spawn(server_pump(
+            FIVE,
+            poll_rx,
+            segin_rx,
+            outbound_rx,
+            deliver_tx,
+            Arc::default(),
+            "s".into(),
+            ended.clone(),
+            flushed,
+        ));
+        for n in 1..=8 {
+            outbound_tx.send(message(n)).await.unwrap();
+        }
+        settle().await;
+        let (sink, mut down) = mpsc::channel(64);
+        poll_tx
+            .send(PollEvent::Attach {
+                sink,
+                ack: 0,
+                generation: 0,
+            })
+            .await
+            .unwrap();
+        settle().await;
+        assert_eq!(data_seqs(drain(&mut down)), [1, 2, 3, 4, 5]);
+        segin_tx
+            .send(Segment::Ack { ack: 5 }.encode())
+            .await
+            .unwrap();
+        settle().await;
+        assert_eq!(data_seqs(drain(&mut down)), [6, 7, 8]);
+        assert_eq!(ended.get(), None);
+        pump.abort();
+    }
+
+    struct NoRedial;
+
+    #[async_trait]
+    impl Dialer for NoRedial {
+        async fn dial(&self, _ack: u64) -> Result<(Box<dyn LinkSink>, Box<dyn LinkSource>)> {
+            Err(SessionGone.into())
+        }
+    }
+
+    struct Recording(mpsc::Sender<Vec<u8>>);
+
+    #[async_trait]
+    impl LinkSink for Recording {
+        async fn send(&mut self, body: Vec<u8>) -> Result<()> {
+            self.0.send(body).await?;
+            Ok(())
+        }
+    }
+
+    struct Fed(mpsc::Receiver<Vec<u8>>);
+
+    #[async_trait]
+    impl LinkSource for Fed {
+        async fn recv(&mut self) -> Result<Option<Vec<u8>>, LinkEnd> {
+            Ok(self.0.recv().await)
+        }
+    }
+
+    /// The client likewise posts what fits, holds the rest back without
+    /// ending, and posts it once the server acks.
+    #[tokio::test(start_paused = true)]
+    async fn a_full_resend_buffer_holds_the_client_back() {
+        let (posted_tx, mut posted) = mpsc::channel(64);
+        let (down_tx, down_rx) = mpsc::channel(4);
+        let mut t = ClientTransport::spawn(
+            Arc::new(NoRedial),
+            (Box::new(Recording(posted_tx)), Box::new(Fed(down_rx))),
+            &FIVE,
+        );
+        for n in 1..=8 {
+            t.send(message(n)).await.unwrap();
+        }
+        settle().await;
+        assert_eq!(data_seqs(drain(&mut posted)), [1, 2, 3, 4, 5]);
+        down_tx
+            .send(Segment::Ack { ack: 5 }.encode())
+            .await
+            .unwrap();
+        settle().await;
+        assert_eq!(data_seqs(drain(&mut posted)), [6, 7, 8]);
+        assert_eq!(t.ended.get(), None);
     }
 
     /// `Segment` as it was before `Data` carried a byte string.

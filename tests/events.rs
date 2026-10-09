@@ -23,8 +23,6 @@ use culvert::keys;
 use culvert::mux::Refused;
 use culvert::secure::SecureChannel;
 use culvert::session::{self, Role, SessionConfig};
-use culvert::transport::http::{HttpClientTransport, HttpDialer};
-use culvert::transport::reliable::{Dialer, LinkSink, LinkSource};
 use culvert::transport::ws::WsClientTransport;
 use culvert::transport::{mem, Transport, TransportSink, TransportSource};
 
@@ -637,76 +635,6 @@ async fn a_session_stopped_here_ends_as_closed() {
         stop.send(()).unwrap();
         down(&mut c, Cause::Closed).await;
         assert!(run.await.unwrap().is_ok());
-    })
-    .await
-    .expect("test timed out");
-}
-
-/// Swallows every segment sent once armed, so the server acks nothing more.
-struct BlackHole {
-    inner: HttpDialer,
-    armed: Arc<AtomicBool>,
-}
-
-struct BlackHoleSink {
-    inner: Box<dyn LinkSink>,
-    armed: Arc<AtomicBool>,
-}
-
-#[async_trait]
-impl Dialer for BlackHole {
-    async fn dial(&self, ack: u64) -> anyhow::Result<(Box<dyn LinkSink>, Box<dyn LinkSource>)> {
-        let (inner, source) = self.inner.dial(ack).await?;
-        let armed = self.armed.clone();
-        Ok((Box::new(BlackHoleSink { inner, armed }), source))
-    }
-}
-
-#[async_trait]
-impl LinkSink for BlackHoleSink {
-    fn batch_bytes(&self) -> Option<usize> {
-        self.inner.batch_bytes()
-    }
-    async fn send(&mut self, body: Vec<u8>) -> anyhow::Result<()> {
-        if self.armed.load(Ordering::Relaxed) {
-            return Ok(());
-        }
-        self.inner.send(body).await
-    }
-}
-
-/// An sse client whose sends stop being acked gives up once
-/// `reliable.max_unacked_bytes` is held, as `resend_overflow`.
-#[tokio::test]
-async fn a_peer_that_stops_acking_ends_as_resend_overflow() {
-    timeout(TEST_TIMEOUT, async {
-        let fx = Fixture::new("ev-overflow");
-        let addr = spawn_server(fx.server_cfg(vec![], &[])).await;
-        let mut client = fx.client_cfg(vec![], &[]);
-        client.tuning.mux.dead_peer_timeout_ms = 30_000;
-        client.tuning.reliable.max_unacked_bytes = 64 * 1024;
-        let mut c = client.events.subscribe();
-        let armed = Arc::new(AtomicBool::new(false));
-        let dialer = BlackHole {
-            inner: HttpDialer::new(&format!("http://{addr}"), &client.tuning).unwrap(),
-            armed: armed.clone(),
-        };
-        let t = HttpClientTransport::over_dialer(Arc::new(dialer), &client.tuning)
-            .await
-            .unwrap();
-        let session = session::establish(Box::new(t), &client, Role::Initiator)
-            .await
-            .unwrap();
-        let mux = session.mux.clone();
-        let run = tokio::spawn(async move {
-            session::run(session, &client, SessionRole::Main, std::future::pending()).await
-        });
-        armed.store(true, Ordering::Relaxed);
-        let mut stream = mux.open("unix:/nonexistent.sock").await;
-        let _ = stream.write_all(&vec![7u8; 192 * 1024]).await;
-        let e = down(&mut c, Cause::ResendOverflow).await;
-        assert!(e.reason.unwrap().contains("max_unacked_bytes"));
-        assert!(run.await.unwrap().is_err());
     })
     .await
     .expect("test timed out");

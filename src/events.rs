@@ -83,8 +83,6 @@ pub enum Cause {
     SessionGone,
     /// The server expired an sse session no `/poll` resumed.
     SessionExpired,
-    /// The peer stopped acking until `reliable.max_unacked_bytes` filled.
-    ResendOverflow,
     Refused,
     TakenOver,
     Superseded,
@@ -118,14 +116,13 @@ pub enum Cause {
 }
 
 impl Cause {
-    pub const ALL: [Cause; 25] = [
+    pub const ALL: [Cause; 24] = [
         Cause::PeerClosed,
         Cause::PingTimeout,
         Cause::DecryptError,
         Cause::TransportError,
         Cause::SessionGone,
         Cause::SessionExpired,
-        Cause::ResendOverflow,
         Cause::Refused,
         Cause::TakenOver,
         Cause::Superseded,
@@ -154,7 +151,6 @@ impl Cause {
             Cause::TransportError => "transport_error",
             Cause::SessionGone => "session_gone",
             Cause::SessionExpired => "session_expired",
-            Cause::ResendOverflow => "resend_overflow",
             Cause::Refused => "refused",
             Cause::TakenOver => "taken_over",
             Cause::Superseded => "superseded",
@@ -200,7 +196,6 @@ impl Cause {
             Down::Decrypt(_) => Cause::DecryptError,
             Down::Link(LinkEnd::SessionGone) => Cause::SessionGone,
             Down::Link(LinkEnd::Expired) => Cause::SessionExpired,
-            Down::Link(LinkEnd::Overflow) => Cause::ResendOverflow,
             Down::Link(LinkEnd::Oversized) => Cause::TransportError,
             Down::Transport(_) => Cause::TransportError,
         }
@@ -249,7 +244,6 @@ impl Cause {
             self,
             Cause::DecryptError
                 | Cause::TransportError
-                | Cause::ResendOverflow
                 | Cause::HandshakeFailed
                 | Cause::ProtocolMismatch
                 | Cause::ForwardFailed
@@ -910,7 +904,6 @@ mod tests {
             (Down::Transport("x".into()), Cause::TransportError),
             (Down::Link(LinkEnd::SessionGone), Cause::SessionGone),
             (Down::Link(LinkEnd::Expired), Cause::SessionExpired),
-            (Down::Link(LinkEnd::Overflow), Cause::ResendOverflow),
             (Down::Link(LinkEnd::Oversized), Cause::TransportError),
             (Down::Closed, Cause::Closed),
         ] {

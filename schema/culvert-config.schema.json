@@ -226,9 +226,9 @@
           "type": "integer",
           "format": "uint32",
           "minimum": 0,
-          "description": "Per-stream receive window advertised for a session over sse, in place of `mux.receive_window_bytes`, in bytes: what one stream buffers here and moves toward this side per round trip. Default: 2097152. Coupled to the peer: the peer's reliable.max_unacked_bytes must hold at least one window per saturated stream (67108864 on a peer with defaults), or saturated streams on a slow link hard-close the session.",
+          "description": "Per-stream receive window advertised for a session over sse, in place of `mux.receive_window_bytes`, in bytes: what one stream buffers here and moves toward this side per round trip. Default: 2097152. Coupled to the peer: the peer's reliable.max_unacked_bytes (67108864 on a peer with defaults) caps what all streams have in flight toward this side: past one window per busy stream, busy streams share it and each moves less than a window per round trip.",
           "default": 2097152,
-          "x-culvert-peer-coupled": "the peer's reliable.max_unacked_bytes must hold at least one window per saturated stream (67108864 on a peer with defaults), or saturated streams on a slow link hard-close the session"
+          "x-culvert-peer-coupled": "the peer's reliable.max_unacked_bytes (67108864 on a peer with defaults) caps what all streams have in flight toward this side: past one window per busy stream, busy streams share it and each moves less than a window per round trip"
         }
       },
       "description": "The SSE-down / POST-up transport (`/poll` + `/push`)."
@@ -241,9 +241,9 @@
           "type": "integer",
           "format": "uint64",
           "minimum": 0,
-          "description": "Cap on each side's sent-but-unacked resend buffer, in bytes. Reaching it hard-closes the session. Every open stream can legitimately keep a full window of the peer's `transport.sse.receive_window_bytes` unacked on a slow link, so it must hold at least one window and should hold several. Default: 67108864. Coupled to the peer: must hold at least one of the peer's transport.sse.receive_window_bytes windows per saturated stream (2097152 on a peer with defaults), or saturated streams on a slow link hard-close the session.",
+          "description": "Cap on each side's sent-but-unacked resend buffer, in bytes: at the cap this side sends nothing more until the peer acks. It bounds what a session holds for resend, and what all its streams have in flight over sse: every busy stream may have a full window of the peer's `transport.sse.receive_window_bytes` unacked on a slow link. Default: 67108864. Coupled to the peer: should hold one of the peer's transport.sse.receive_window_bytes windows per busy stream (2097152 on a peer with defaults), or busy streams on a slow link share it and each moves less than a window per round trip.",
           "default": 67108864,
-          "x-culvert-peer-coupled": "must hold at least one of the peer's transport.sse.receive_window_bytes windows per saturated stream (2097152 on a peer with defaults), or saturated streams on a slow link hard-close the session"
+          "x-culvert-peer-coupled": "should hold one of the peer's transport.sse.receive_window_bytes windows per busy stream (2097152 on a peer with defaults), or busy streams on a slow link share it and each moves less than a window per round trip"
         },
         "ack_flush_ms": {
           "type": "integer",

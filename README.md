@@ -220,9 +220,10 @@ committed as `schema/culvert-config.schema.json`) describes every key, its
 unit and default, and which values are constrained by the peer's: the mux
 keepalive must stay under half the peer's dead-peer timeout; the server's
 SSE session grace must exceed the client's redial backoff cap;
-`reliable.max_unacked_bytes` must hold one of the peer's
-`transport.sse.receive_window_bytes` windows per saturated stream, or
-saturated streams on a slow link hard-close the session;
+`reliable.max_unacked_bytes` should hold one of the peer's
+`transport.sse.receive_window_bytes` windows per busy stream, or busy
+streams on a slow link share it and each moves less than a window per
+round trip;
 `mux.receive_window_bytes` sets how far ahead the peer may send each
 stream, and so what this side may queue per stream; and
 `mux.unadvertised_window_bytes` is what an older peer, one that advertises
@@ -253,7 +254,7 @@ the client connected from (`X-Forwarded-For` first) on the server and the
 URL dialed on the client. A session's end, or a stream's failure, carries a
 `cause`: `peer_closed`, `ping_timeout`, `decrypt_error`, `transport_error`,
 `session_gone` (an sse resume the server no longer holds: it restarted),
-`session_expired`, `resend_overflow`, `refused`, `taken_over`, `superseded`,
+`session_expired`, `refused`, `taken_over`, `superseded`,
 `handshake_timeout`, `handshake_failed`, `protocol_mismatch`, `no_verdict`,
 `setup_failed`, `forward_failed`, `closed`, `stopped`, `shutdown`; for
 streams `tunnel_down`, `io_error`, `dial_failed`, `dial_timeout`,
