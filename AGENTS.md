@@ -804,14 +804,16 @@ commit, outside any project-aop workweave: a weave's root `Cargo.toml`
 claims this crate as a workspace member, so `cargo build` run there resolves
 through the weave's own lockfile instead of this crate's committed
 `Cargo.lock`. `mktemp -d` a scratch directory outside the weave, `git
-archive <commit> | tar -x -C <dir>`, append an empty `[workspace]` table to
-the extracted `Cargo.toml` (makes it a standalone package again), then
-`CULVERT_BUILD=<commit> cargo build --release --locked` there. `--locked`
-fails loudly if `Cargo.lock` has drifted from `Cargo.toml` instead of
-silently re-resolving to whatever crates.io carries that day; if it ever
-does, re-resolve and commit `Cargo.lock` from inside the repo (`cargo build`
-without `--locked`, then `cargo test` to confirm nothing moved) rather than
-hand-patching individual entries, which is how it drifted last time.
+archive <commit> | tar -x -C <dir>`, then `CULVERT_BUILD=<commit> cargo build
+--release --locked` there; outside a weave the extracted crate is already a
+standalone package. `--locked` fails loudly if `Cargo.lock` has drifted from
+`Cargo.toml` instead of silently re-resolving to whatever crates.io carries
+that day. If it does, re-resolve where the tests run: in a project-aop
+workweave, `cargo build` and `cargo test` resolve through the weave's
+workspace lockfile (`projects/project-aop/Cargo.lock`) and never touch this
+crate's, so copy that file over this crate's `Cargo.lock` once the tests
+pass, commit it, and confirm the `--locked` archive build. Don't hand-patch
+individual entries; that is how it drifted last time.
 
 **Build id.** A binary built outside a git checkout of this repo (from an
 extracted archive, say) reports build `unknown` unless `CULVERT_BUILD` is set
