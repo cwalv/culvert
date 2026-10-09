@@ -317,7 +317,7 @@ add a key.
 - **File.** `culvert serve` and `culvert connect` take `--config <path>`, a
   TOML file that overrides any subset of keys; with no file the compiled-in
   defaults apply, and they equal the shipped behaviour. Sections follow the
-  layers: `[transport.ws]`, `[transport.sse]`, `[reliable]`, `[mux]`,
+  layers: `[transport]`, `[transport.ws]`, `[transport.sse]`, `[reliable]`, `[mux]`,
   `[session]`, `[reconnect]`, `[forward.probe]`, `[telemetry]`. Values are
   plain numbers whose unit is in the key name (`keepalive_interval_ms`,
   `max_chunk_bytes`); there is no duration or size syntax. Forward specs,
