@@ -272,16 +272,19 @@ authenticated peer) is a capability byte (bit 0: liveness) followed by a
 JSON record `{protocol, build, transport}`. Readers ignore fields they do
 not know, so a later change adds a field (with a default) without a
 protocol bump; anything an older reader would misread is a `hello::PROTOCOL` bump.
-A peer of another protocol is refused on both sides (`protocol mismatch:
+A reader compares `protocol` before it reads the rest of the record, so
+another protocol may lay the record out anew and is still named. A peer of
+another protocol is refused on both sides (`protocol mismatch:
 the peer speaks protocol N (build X), this side speaks protocol M (build
 Y)`); the initiator, which learns it first, still delivers msg3 and waits
 for the responder to hang up, so the responder can log it too. A peer with
 no record is taken as protocol 1: an empty payload is 13a38ed/b394fb3, the
 capability byte alone dd24759; both are accepted and logged once, and
 older builds read at most byte 0 of ours. A different build of the same
-protocol is warned about once per change. `build` is the git commit (or
-`CULVERT_BUILD` at build time, via `build.rs`); `GET <base>/version` and
-`culvert --version` report the same.
+protocol is warned about once per change, as is a peer when either build is
+`unknown`. `build` is the 12-character commit of the git checkout whose root is
+this crate (or `CULVERT_BUILD` at build time, via `build.rs`), else
+`unknown`; `GET <base>/version` and `culvert --version` report the same.
 
 **Pre-authentication limits.** Before the Noise responder has pinned the
 peer's key, a client can make the server hold at most one message of
@@ -428,6 +431,10 @@ replacements, in milliseconds where they were seconds:
 `_INTERVAL_SECS`, `_TIMEOUT_SECS` -> `[forward.probe] idle_ms`,
 `interval_ms`, `timeout_ms`; `CULVERT_TELEMETRY_SECS` -> `[telemetry]
 interval_ms`, with `enabled = false` in place of `0`.
+
+**Build id.** A binary built outside a git checkout of this repo (from an
+extracted archive, say) reports build `unknown` unless `CULVERT_BUILD` is set
+at build time; set it to the commit for any such build that is deployed.
 
 **Who applies what.** The chost half needs root, because the units are system
 units running as the `culvert` user from root-owned paths: install
