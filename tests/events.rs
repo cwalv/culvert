@@ -23,6 +23,7 @@ use culvert::keys;
 use culvert::mux::Refused;
 use culvert::secure::SecureChannel;
 use culvert::session::{self, Role, SessionConfig};
+use culvert::transport::http::HttpClientTransport;
 use culvert::transport::ws::WsClientTransport;
 use culvert::transport::{mem, Transport, TransportSink, TransportSource};
 
@@ -567,6 +568,43 @@ async fn an_unpinned_client_is_told_which_key_to_check(kind: TransportKind, name
         assert!(reason.contains("--our-key"), "{reason}");
         assert!(reason.contains("--peer-pub"), "{reason}");
         task.abort();
+    })
+    .await
+    .expect("test timed out");
+}
+
+/// A server, or a hop, that streams a `/poll` with no event separator ends
+/// the sse client's attempt as `transport_error` before the handshake.
+#[tokio::test]
+async fn an_endless_sse_event_ends_as_transport_error() {
+    timeout(TEST_TIMEOUT, async {
+        let router = axum::Router::new().route(
+            "/poll",
+            axum::routing::get(|| async {
+                let endless = futures::stream::repeat_with(|| {
+                    Ok::<_, std::convert::Infallible>(bytes::Bytes::from_static(&[b'A'; 8192]))
+                });
+                (
+                    [("content-type", "text/event-stream")],
+                    axum::body::Body::from_stream(endless),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let fx = Fixture::new("ev-endless");
+        let client = fx.client_cfg(vec![], &[]);
+        let mut c = client.events.subscribe();
+        let t = HttpClientTransport::connect(&format!("http://{addr}"), &client.tuning)
+            .await
+            .unwrap();
+        assert!(session::establish(Box::new(t), &client, Role::Initiator)
+            .await
+            .is_err());
+        let e = down(&mut c, Cause::TransportError).await;
+        assert!(e.reason.unwrap_or_default().contains("sse event"));
+        server.abort();
     })
     .await
     .expect("test timed out");

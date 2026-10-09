@@ -220,6 +220,13 @@ impl Cause {
             if let Some(down) = c.downcast_ref::<Down>() {
                 return Cause::of_down(down);
             }
+            // The link's own end, before a mux carries it. A session gone
+            // there is the server hanging up mid-handshake, as a ws close.
+            if let Some(&end) = c.downcast_ref::<crate::transport::LinkEnd>() {
+                if end != crate::transport::LinkEnd::SessionGone {
+                    return Cause::of_down(&Down::Link(end));
+                }
+            }
         }
         otherwise
     }
@@ -910,6 +917,14 @@ mod tests {
             assert_eq!(Cause::of_down(&down), cause);
             let e = anyhow::Error::new(down).context("outer");
             assert_eq!(Cause::of_error(&e, Cause::HandshakeFailed), cause);
+        }
+        for (end, cause) in [
+            (LinkEnd::Oversized, Cause::TransportError),
+            (LinkEnd::Expired, Cause::SessionExpired),
+            (LinkEnd::SessionGone, Cause::HandshakeFailed),
+        ] {
+            let e = anyhow::Error::new(end).context("noise handshake");
+            assert_eq!(Cause::of_error(&e, Cause::HandshakeFailed), cause, "{end}");
         }
         let other = anyhow::anyhow!("something else");
         assert_eq!(
