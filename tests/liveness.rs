@@ -1,24 +1,22 @@
 //! Session liveness through the real stack (`serve::router`, the ws/sse
 //! client transports, `session::establish`/`run`, the forwarder), with a
-//! controllable TCP relay standing in for the egress proxy: it can cut every
-//! live connection, black-hole them (open but silent), or point new
-//! connections at a different server.
+//! [`FaultProxy`] standing in for the egress proxy and the route behind it.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::StreamExt;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::{timeout, Instant};
 
 use culvert::config::{ms, Config, MuxConfig};
+use culvert::faultproxy::{CloseReason, Event, FaultProxy};
 use culvert::forward::{DialPolicy, Endpoint, Forward};
 use culvert::keys;
 use culvert::mux;
@@ -130,14 +128,14 @@ enum Kind {
 fn spawn_client(url: String, kind: Kind, cfg: SessionConfig) -> JoinHandle<anyhow::Result<()>> {
     tokio::spawn(async move {
         let t: Box<dyn Transport> = match kind {
-            Kind::Ws => Box::new(WsClientTransport::connect(&url, &Config::DEFAULT).await?),
-            Kind::Sse => Box::new(HttpClientTransport::connect(&url, &Config::DEFAULT).await?),
+            Kind::Ws => Box::new(WsClientTransport::connect(&url, &cfg.tuning).await?),
+            Kind::Sse => Box::new(HttpClientTransport::connect(&url, &cfg.tuning).await?),
             Kind::SlowSse(delay) => {
                 let inner = HttpDialer::new(&url)?;
                 Box::new(
                     HttpClientTransport::over_dialer(
                         Arc::new(SlowPost { inner, delay }),
-                        &Config::DEFAULT,
+                        &cfg.tuning,
                     )
                     .await?,
                 )
@@ -270,90 +268,6 @@ async fn assert_ended(ended: &mut mpsc::UnboundedReceiver<()>, within: Duration,
 }
 
 // ---------------------------------------------------------------------------
-// Controllable TCP relay
-// ---------------------------------------------------------------------------
-
-struct Relay {
-    addr: SocketAddr,
-    target: Arc<Mutex<SocketAddr>>,
-    cut: watch::Sender<u64>,
-    blackhole: Arc<AtomicBool>,
-}
-
-impl Relay {
-    async fn start(target: SocketAddr) -> Relay {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let relay = Relay {
-            addr: listener.local_addr().unwrap(),
-            target: Arc::new(Mutex::new(target)),
-            cut: watch::channel(0).0,
-            blackhole: Arc::new(AtomicBool::new(false)),
-        };
-        let target = relay.target.clone();
-        let cut = relay.cut.clone();
-        let blackhole = relay.blackhole.clone();
-        tokio::spawn(async move {
-            while let Ok((inbound, _)) = listener.accept().await {
-                let to = *target.lock().unwrap();
-                let mut cut = cut.subscribe();
-                let blackhole = blackhole.clone();
-                tokio::spawn(async move {
-                    let Ok(outbound) = TcpStream::connect(to).await else {
-                        return;
-                    };
-                    let (ri, wi) = inbound.into_split();
-                    let (ro, wo) = outbound.into_split();
-                    tokio::select! {
-                        () = pump(ri, wo, &blackhole) => {}
-                        () = pump(ro, wi, &blackhole) => {}
-                        _ = cut.changed() => {}
-                    }
-                });
-            }
-        });
-        relay
-    }
-
-    fn url(&self) -> String {
-        format!("http://{}", self.addr)
-    }
-
-    /// Close every live connection (both ends see FIN).
-    fn cut(&self) {
-        self.cut.send_modify(|g| *g += 1);
-    }
-
-    /// Keep every connection open but deliver nothing more, either way.
-    fn blackhole(&self) {
-        self.blackhole.store(true, Ordering::SeqCst);
-    }
-
-    fn retarget(&self, to: SocketAddr) {
-        *self.target.lock().unwrap() = to;
-    }
-}
-
-async fn pump(
-    mut r: impl AsyncRead + Unpin,
-    mut w: impl AsyncWrite + Unpin,
-    blackhole: &AtomicBool,
-) {
-    let mut buf = [0u8; 16 * 1024];
-    loop {
-        let n = match r.read(&mut buf).await {
-            Ok(0) | Err(_) => return,
-            Ok(n) => n,
-        };
-        if blackhole.load(Ordering::SeqCst) {
-            std::future::pending::<()>().await;
-        }
-        if w.write_all(&buf[..n]).await.is_err() {
-            return;
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
 // 1. A dropped link closes every forwarded socket
 // ---------------------------------------------------------------------------
 
@@ -366,9 +280,9 @@ async fn link_drop_closes_forwarded_sockets_on_both_sides() {
         let mut echo_ended = echo_server(&echo);
 
         let server = spawn_server(fx.server_cfg(vec![], &[&echo])).await;
-        let relay = Relay::start(server).await;
+        let proxy = FaultProxy::start(server).await.unwrap();
         let client = spawn_client(
-            relay.url(),
+            proxy.url(),
             Kind::Ws,
             fx.client_cfg(vec![unix_forward(&local, &echo)], &[]),
         );
@@ -376,7 +290,7 @@ async fn link_drop_closes_forwarded_sockets_on_both_sides() {
         let mut sock = connect_unix(&local).await;
         assert_echo(&mut sock, b"before the drop").await;
 
-        relay.cut();
+        proxy.cut();
 
         assert_closed(&mut sock, BOUND).await;
         assert_ended(&mut echo_ended, BOUND, "server-side forwarded socket").await;
@@ -406,9 +320,9 @@ async fn link_drop_closes_a_half_closed_forward() {
         });
 
         let server = spawn_server(fx.server_cfg(vec![], &[&bye])).await;
-        let relay = Relay::start(server).await;
+        let proxy = FaultProxy::start(server).await.unwrap();
         let client = spawn_client(
-            relay.url(),
+            proxy.url(),
             Kind::Ws,
             fx.client_cfg(vec![unix_forward(&local, &bye)], &[]),
         );
@@ -421,7 +335,7 @@ async fn link_drop_closes_a_half_closed_forward() {
             .unwrap();
         assert_eq!(got, b"bye");
 
-        relay.cut();
+        proxy.cut();
         assert!(
             timeout(BOUND, client).await.is_ok(),
             "client session outlived its link"
@@ -440,10 +354,13 @@ async fn link_drop_closes_a_half_closed_forward() {
 // 2. Dead-peer detection
 // ---------------------------------------------------------------------------
 
-#[tokio::test]
-async fn blackholed_link_is_detected_on_both_sides() {
+/// A frozen link (no FIN, no RST, nothing delivered) closes the forwarded
+/// sockets on both sides once the peer has been silent for the dead-peer
+/// timeout: not before, since the last ping may have landed just before the
+/// freeze, and not much after.
+async fn frozen_link_is_detected_within_the_dead_peer_bound(kind: Kind, name: &str) {
     timeout(TEST_TIMEOUT, async {
-        let fx = Fixture::new("blackhole");
+        let fx = Fixture::new(name);
         let echo = fx.path("echo.sock");
         let local = fx.path("local.sock");
         let mut echo_ended = echo_server(&echo);
@@ -451,18 +368,34 @@ async fn blackholed_link_is_detected_on_both_sides() {
         let mut server_cfg = fx.server_cfg(vec![], &[&echo]);
         server_cfg.tuning.mux = FAST;
         let server = spawn_server(server_cfg).await;
-        let relay = Relay::start(server).await;
+        let proxy = FaultProxy::start(server).await.unwrap();
         let mut client_cfg = fx.client_cfg(vec![unix_forward(&local, &echo)], &[]);
         client_cfg.tuning.mux = FAST;
-        let client = spawn_client(relay.url(), Kind::Ws, client_cfg);
+        let client = spawn_client(proxy.url(), kind, client_cfg);
 
         let mut sock = connect_unix(&local).await;
-        assert_echo(&mut sock, b"before the black hole").await;
+        assert_echo(&mut sock, b"before the freeze").await;
 
-        relay.blackhole();
+        proxy.freeze();
+        let frozen_at = Instant::now();
+        let earliest = ms(FAST.dead_peer_timeout_ms - FAST.keepalive_interval_ms);
+        let latest = ms(FAST.dead_peer_timeout_ms) + Duration::from_secs(1);
 
-        assert_closed(&mut sock, BOUND).await;
-        assert_ended(&mut echo_ended, BOUND, "server-side forwarded socket").await;
+        let client_side = async {
+            assert_closed(&mut sock, latest).await;
+            frozen_at.elapsed()
+        };
+        let server_side = async {
+            assert_ended(&mut echo_ended, latest, "server-side forwarded socket").await;
+            frozen_at.elapsed()
+        };
+        let (client_after, server_after) = tokio::join!(client_side, server_side);
+        for (side, after) in [("client", client_after), ("server", server_after)] {
+            assert!(
+                after >= earliest,
+                "{side} side closed {after:?} after the freeze, before the dead-peer bound"
+            );
+        }
         assert!(
             timeout(BOUND, client).await.is_ok(),
             "client session outlived a dead link"
@@ -470,6 +403,16 @@ async fn blackholed_link_is_detected_on_both_sides() {
     })
     .await
     .expect("test timed out");
+}
+
+#[tokio::test]
+async fn frozen_ws_link_is_detected_within_the_dead_peer_bound() {
+    frozen_link_is_detected_within_the_dead_peer_bound(Kind::Ws, "frozen-ws").await;
+}
+
+#[tokio::test]
+async fn frozen_sse_link_is_detected_within_the_dead_peer_bound() {
+    frozen_link_is_detected_within_the_dead_peer_bound(Kind::Sse, "frozen-sse").await;
 }
 
 /// Uploading faster than the POSTs drain must not starve the SSE down
@@ -845,15 +788,15 @@ async fn sse_resume_after_server_restart_starts_fresh() {
 
         let before = spawn_server(fx.server_cfg(vec![], &[&echo])).await;
         let after = spawn_server(fx.server_cfg(vec![], &[&echo])).await;
-        let relay = Relay::start(before).await;
+        let proxy = FaultProxy::start(before).await.unwrap();
         let cfg = fx.client_cfg(vec![unix_forward(&local, &echo)], &[]);
 
-        let client = spawn_client(relay.url(), Kind::Sse, cfg.clone());
+        let client = spawn_client(proxy.url(), Kind::Sse, cfg.clone());
         let mut sock = connect_unix(&local).await;
         assert_echo(&mut sock, b"before the restart").await;
 
-        relay.retarget(after);
-        relay.cut();
+        proxy.retarget(after);
+        proxy.cut();
 
         // Well under the keepalive timeout: the refusal ends it, not silence.
         let quick = Duration::from_secs(3);
@@ -863,7 +806,7 @@ async fn sse_resume_after_server_restart_starts_fresh() {
         );
         assert_closed(&mut sock, quick).await;
 
-        let _fresh = spawn_client(relay.url(), Kind::Sse, cfg);
+        let _fresh = spawn_client(proxy.url(), Kind::Sse, cfg);
         let mut sock = connect_unix(&local).await;
         assert_echo(&mut sock, b"after the restart").await;
     })
@@ -937,6 +880,242 @@ async fn client_gives_up_on_a_server_that_never_answers_the_handshake() {
         .await
         .expect("client handshake against a mute server never gave up");
         assert!(res.is_err());
+    })
+    .await
+    .expect("test timed out");
+}
+
+// ---------------------------------------------------------------------------
+// 6. The egress proxy's silence cutoff and a resetting route
+// ---------------------------------------------------------------------------
+
+/// The egress proxy's ~10 s silence cutoff, scaled down.
+const CUTOFF: Duration = Duration::from_millis(1_500);
+/// Below the cutoff in the production ratio (4 s against 10 s).
+const KEEPALIVE_UNDER: u64 = 600;
+const KEEPALIVE_OVER: u64 = 2_000;
+
+/// Every keepalive on both sides at `interval_ms`, as a config file sets it.
+fn keepalives_every(interval_ms: u64) -> Config {
+    let cfg = Config::parse(&format!(
+        "[mux]\n\
+         keepalive_interval_ms = {interval_ms}\n\
+         dead_peer_timeout_ms = {}\n\
+         [transport.ws]\n\
+         ping_interval_ms = {interval_ms}\n\
+         [transport.sse]\n\
+         keepalive_interval_ms = {interval_ms}\n",
+        interval_ms * 5 / 2
+    ))
+    .unwrap();
+    cfg.validate().unwrap();
+    cfg
+}
+
+/// A tunnel through a [`FaultProxy`] killing connections silent for
+/// [`CUTOFF`], with one forwarded connection that has echoed once.
+struct SilencedLink {
+    _fx: Fixture,
+    proxy: FaultProxy,
+    events: tokio::sync::broadcast::Receiver<Event>,
+    client: JoinHandle<anyhow::Result<()>>,
+    sock: UnixStream,
+    echo_ended: mpsc::UnboundedReceiver<()>,
+}
+
+async fn silenced_link(kind: Kind, name: &str, keepalive_ms: u64) -> SilencedLink {
+    let fx = Fixture::new(name);
+    let echo = fx.path("echo.sock");
+    let local = fx.path("local.sock");
+    let echo_ended = echo_server(&echo);
+
+    let mut server_cfg = fx.server_cfg(vec![], &[&echo]);
+    server_cfg.tuning = keepalives_every(keepalive_ms);
+    let server = spawn_server(server_cfg).await;
+    let proxy = FaultProxy::start(server).await.unwrap();
+    proxy.set_silence_cutoff(Some(CUTOFF));
+    let events = proxy.events();
+    let mut client_cfg = fx.client_cfg(vec![unix_forward(&local, &echo)], &[]);
+    client_cfg.tuning = keepalives_every(keepalive_ms);
+    let client = spawn_client(proxy.url(), kind, client_cfg);
+
+    let mut sock = connect_unix(&local).await;
+    assert_echo(&mut sock, b"before idling").await;
+    SilencedLink {
+        _fx: fx,
+        proxy,
+        events,
+        client,
+        sock,
+        echo_ended,
+    }
+}
+
+/// The next connection the proxy closes, if one closes within `within`.
+async fn next_close(
+    events: &mut tokio::sync::broadcast::Receiver<Event>,
+    within: Duration,
+) -> Option<CloseReason> {
+    use tokio::sync::broadcast::error::RecvError;
+    timeout(within, async {
+        loop {
+            match events.recv().await {
+                Ok(Event::Closed(_, reason)) => return reason,
+                Ok(Event::Opened(_)) | Err(RecvError::Lagged(_)) => {}
+                Err(RecvError::Closed) => std::future::pending().await,
+            }
+        }
+    })
+    .await
+    .ok()
+}
+
+#[tokio::test]
+async fn ws_keepalives_hold_an_idle_link_open_through_the_silence_cutoff() {
+    timeout(TEST_TIMEOUT, async {
+        let mut link = silenced_link(Kind::Ws, "silence-ws", KEEPALIVE_UNDER).await;
+        let closed = next_close(&mut link.events, CUTOFF * 4).await;
+        assert_eq!(closed, None, "the proxy closed the idle link");
+        assert_echo(&mut link.sock, b"after idling past the cutoff").await;
+        assert!(!link.client.is_finished(), "client session ended");
+        assert_eq!(link.proxy.stats().silence, 0);
+        link.client.abort();
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn ws_keepalive_above_the_silence_cutoff_loses_the_link() {
+    timeout(TEST_TIMEOUT, async {
+        let mut link = silenced_link(Kind::Ws, "silence-ws-over", KEEPALIVE_OVER).await;
+        let closed = next_close(&mut link.events, CUTOFF + BOUND).await;
+        assert_eq!(closed, Some(CloseReason::Silence));
+        assert_closed(&mut link.sock, BOUND).await;
+        assert_ended(&mut link.echo_ended, BOUND, "server-side forwarded socket").await;
+        assert!(
+            timeout(BOUND, link.client).await.is_ok(),
+            "client session outlived its link"
+        );
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn sse_keepalives_hold_an_idle_link_open_through_the_silence_cutoff() {
+    timeout(TEST_TIMEOUT, async {
+        let mut link = silenced_link(Kind::Sse, "silence-sse", KEEPALIVE_UNDER).await;
+        let closed = next_close(&mut link.events, CUTOFF * 4).await;
+        assert_eq!(
+            closed, None,
+            "the proxy closed a connection of the idle link"
+        );
+        assert_echo(&mut link.sock, b"after idling past the cutoff").await;
+        assert!(!link.client.is_finished(), "client session ended");
+        link.client.abort();
+    })
+    .await
+    .expect("test timed out");
+}
+
+/// Unlike ws, an SSE session outlives its HTTP connections: the client
+/// re-polls and resumes after each silence kill.
+#[tokio::test]
+async fn sse_session_resumes_across_silence_kills() {
+    timeout(TEST_TIMEOUT, async {
+        let mut link = silenced_link(Kind::Sse, "silence-sse-over", KEEPALIVE_OVER).await;
+        let closed = next_close(&mut link.events, CUTOFF + BOUND).await;
+        assert_eq!(closed, Some(CloseReason::Silence));
+        let closed = next_close(&mut link.events, CUTOFF + BOUND).await;
+        assert_eq!(closed, Some(CloseReason::Silence));
+        assert_echo(&mut link.sock, b"after the silence kills").await;
+        assert!(!link.client.is_finished(), "client session ended");
+        link.client.abort();
+    })
+    .await
+    .expect("test timed out");
+}
+
+/// Forwards both ways (one listener per side), two connections on each.
+struct BusyLink {
+    _fx: Fixture,
+    proxy: FaultProxy,
+    client: JoinHandle<anyhow::Result<()>>,
+    socks: Vec<UnixStream>,
+    echo_ended: mpsc::UnboundedReceiver<()>,
+}
+
+async fn busy_link(kind: Kind, name: &str) -> BusyLink {
+    let fx = Fixture::new(name);
+    let echo = fx.path("echo.sock");
+    let client_side = fx.path("client-side.sock");
+    let server_side = fx.path("server-side.sock");
+    let echo_ended = echo_server(&echo);
+
+    let server =
+        spawn_server(fx.server_cfg(vec![unix_forward(&server_side, &echo)], &[&echo])).await;
+    let proxy = FaultProxy::start(server).await.unwrap();
+    let client = spawn_client(
+        proxy.url(),
+        kind,
+        fx.client_cfg(vec![unix_forward(&client_side, &echo)], &[&echo]),
+    );
+
+    let mut socks = Vec::new();
+    for listener in [&client_side, &server_side, &client_side, &server_side] {
+        let mut sock = connect_unix(listener).await;
+        assert_echo(&mut sock, b"before the reset").await;
+        socks.push(sock);
+    }
+    BusyLink {
+        _fx: fx,
+        proxy,
+        client,
+        socks,
+        echo_ended,
+    }
+}
+
+/// A ws session dies with its connection: a reset closes every forwarded
+/// socket on both sides at once, long before the dead-peer timeout could.
+#[tokio::test]
+async fn ws_reset_closes_every_forwarded_socket_at_once() {
+    timeout(TEST_TIMEOUT, async {
+        let mut link = busy_link(Kind::Ws, "reset-ws").await;
+        let at_once = ms(MuxConfig::DEFAULT.dead_peer_timeout_ms) / 6;
+
+        link.proxy.reset();
+        for sock in &mut link.socks {
+            assert_closed(sock, at_once).await;
+        }
+        for _ in 0..link.socks.len() {
+            assert_ended(&mut link.echo_ended, at_once, "peer-side forwarded socket").await;
+        }
+        assert!(
+            timeout(BOUND, link.client).await.is_ok(),
+            "client session outlived a reset link"
+        );
+        assert!(link.proxy.stats().reset >= 1);
+    })
+    .await
+    .expect("test timed out");
+}
+
+/// An SSE session resumes over fresh connections after a reset, so every
+/// forwarded socket survives it.
+#[tokio::test]
+async fn sse_session_survives_a_reset() {
+    timeout(TEST_TIMEOUT, async {
+        let mut link = busy_link(Kind::Sse, "reset-sse").await;
+
+        link.proxy.reset();
+        for sock in &mut link.socks {
+            assert_echo(sock, b"after the reset").await;
+        }
+        assert!(!link.client.is_finished(), "client session ended");
+        assert!(link.proxy.stats().reset >= 1);
+        link.client.abort();
     })
     .await
     .expect("test timed out");
