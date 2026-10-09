@@ -168,6 +168,8 @@ a 10 MB ws GET runs at 43 MB/s (from 4.7). Bounding each stream's send
 queue (against 9c06f17, same runs): 100 MB over ws 306-309 -> 445-492 MB/s,
 16 parallel over ws 492 -> 658 MB/s with peak RSS 58 -> 16 MB per process,
 sse within its run-to-run range (fwd 285 -> 274, 16 parallel 309 -> 296).
+`forward.copy_buffer_bytes` 64 KiB against tokio's 8 KiB: 16 parallel over
+ws 662 against 577-582 MB/s, at 0.70-0.74 against 0.79-0.83 CPU-s per 100 MB.
 
 Baseline at 211caf6 (24-core host, 5 reps), the numbers a change should move:
 - **ws Nagle stall**: 200 B echo p50 82 ms over ws (sse 0.42 ms, chisel
