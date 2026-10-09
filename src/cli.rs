@@ -105,6 +105,11 @@ pub struct ConnectArgs {
     /// fails, etc).
     #[arg(long, value_enum, default_value_t = TransportKind::Auto)]
     pub transport: TransportKind,
+    /// End a live session for this key, which then backs off for
+    /// `reconnect.bumped_backoff_ms`, instead of being refused while it lives
+    /// (sets `session.take_over`).
+    #[arg(long)]
+    pub take_over: bool,
     /// Tuning config (TOML); keys it omits keep their defaults.
     #[arg(long)]
     pub config: Option<PathBuf>,

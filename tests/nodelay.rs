@@ -12,6 +12,7 @@ use tokio::time::{timeout, Instant};
 
 use culvert::config::Config;
 use culvert::forward::{DialPolicy, Endpoint, Forward};
+use culvert::hello::SessionRole;
 use culvert::keys;
 use culvert::serve;
 use culvert::session::{self, Role, SessionConfig};
@@ -116,7 +117,7 @@ async fn session_sockets(kind: Kind, tuning: Config) -> Vec<(SocketAddr, SocketA
             Kind::Sse => Box::new(HttpClientTransport::connect(&url, &client_cfg.tuning).await?),
         };
         let mux = session::establish(t, &client_cfg, Role::Initiator).await?;
-        session::run(mux, &client_cfg, std::future::pending()).await
+        session::run(mux, &client_cfg, SessionRole::Main, std::future::pending()).await
     });
 
     let _fwd_conn = echo_through(&fwd).await;

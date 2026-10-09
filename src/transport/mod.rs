@@ -11,10 +11,13 @@
 //! avoid head-of-line blocking). Every concrete transport here is channel-backed,
 //! so the two halves are genuinely independent.
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
+use axum::extract::ConnectInfo;
+use axum::http::{Extensions, HeaderMap};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
@@ -31,6 +34,29 @@ pub trait Transport: Send {
     /// The peer has proved its key: release what is held only for
     /// unauthenticated peers.
     fn authenticated(&mut self) {}
+    /// Server only: where the peer connected from, for the operator.
+    fn remote(&self) -> Option<&str> {
+        None
+    }
+}
+
+/// Where an HTTP request came from: the socket's peer, and the client a
+/// reverse proxy names in `X-Forwarded-For`. The header is the client's word
+/// unless a proxy set it, so it is only ever shown, never trusted.
+pub fn remote_of(headers: &HeaderMap, extensions: &Extensions) -> Option<String> {
+    let socket = extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|info| info.0.to_string());
+    let forwarded = headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    match (forwarded, socket) {
+        (Some(client), Some(socket)) => Some(format!("{client} via {socket}")),
+        (Some(client), None) => Some(client.to_string()),
+        (None, socket) => socket,
+    }
 }
 
 /// The send half of a split [`Transport`].

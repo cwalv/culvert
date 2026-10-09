@@ -23,7 +23,7 @@ use async_trait::async_trait;
 use axum::body::Bytes;
 use axum::extract::DefaultBodyLimit;
 use axum::extract::{Query, State};
-use axum::http::StatusCode;
+use axum::http::{Extensions, HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::routing::{get, post};
 use axum::Router;
@@ -262,11 +262,17 @@ struct SidQuery {
 async fn poll(
     State(state): State<Arc<PollState>>,
     Query(q): Query<PollQuery>,
+    headers: HeaderMap,
+    extensions: Extensions,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, StatusCode> {
-    let attachment = state.registry.attach(&q.sid, q.ack).map_err(|r| match r {
-        Refusal::Gone => StatusCode::GONE,
-        Refusal::Busy => StatusCode::SERVICE_UNAVAILABLE,
-    })?;
+    let remote = super::remote_of(&headers, &extensions);
+    let attachment = state
+        .registry
+        .attach(&q.sid, q.ack, remote)
+        .map_err(|r| match r {
+            Refusal::Gone => StatusCode::GONE,
+            Refusal::Busy => StatusCode::SERVICE_UNAVAILABLE,
+        })?;
     let guard = attachment.guard; // dropped when the SSE stream is dropped
     let stream = tokio_stream::wrappers::ReceiverStream::new(attachment.sink_rx).map(move |seg| {
         // Hold the detach guard alive for the life of the stream.

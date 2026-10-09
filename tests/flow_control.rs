@@ -94,6 +94,10 @@ fn record(window: Option<u32>) -> Vec<u8> {
             build: "peer".into(),
             transport: "mem".into(),
             window,
+            admission: false,
+            role: None,
+            instance: None,
+            take_over: false,
         }),
     }
     .encode()

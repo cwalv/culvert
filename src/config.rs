@@ -225,17 +225,32 @@ impl MuxConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct SessionConfig {
-    /// Deadline for the Noise handshake, in milliseconds.
+    /// Deadline for the Noise handshake, in milliseconds; a client then
+    /// waits as long again for the server's verdict on the session.
+    #[schemars(extend("x-culvert-peer-coupled" = "a client's must exceed the server's session.takeover_timeout_ms (5000 on a server with defaults), or the client gives up on its verdict while the server replaces a session"))]
     pub handshake_timeout_ms: u64,
-    /// Server only: how long a new session waits for the one it supersedes to
-    /// release its listeners before binding its own, in milliseconds.
+    /// Server only: how long a session being replaced gets to tell its client
+    /// why and release its listeners before the new one binds its own, and
+    /// how long a refused session gets to tell its client why, in
+    /// milliseconds.
+    #[schemars(extend("x-culvert-peer-coupled" = "must stay below the client's session.handshake_timeout_ms (10000 on a client with defaults), or the client gives up on its verdict while this side replaces a session"))]
     pub takeover_timeout_ms: u64,
+    /// Client only: when another main session for the key is live, end it
+    /// rather than be refused (`connect --take-over`). A client that is
+    /// itself taken over stops asking.
+    pub take_over: bool,
+    /// How often a refusal is logged while refusals repeat, in milliseconds:
+    /// on the server per live session, on a client across its retries. The
+    /// first is always logged.
+    pub refusal_log_interval_ms: u64,
 }
 
 impl SessionConfig {
     pub const DEFAULT: SessionConfig = SessionConfig {
         handshake_timeout_ms: 10_000,
         takeover_timeout_ms: 5_000,
+        take_over: false,
+        refusal_log_interval_ms: 60_000,
     };
 }
 
@@ -253,6 +268,9 @@ pub struct ReconnectConfig {
     /// A session that lived at least this long resets the delay to
     /// `reconnect.backoff_initial_ms`, in milliseconds.
     pub backoff_reset_after_ms: u64,
+    /// Delay before redialing after another client took this one's session
+    /// over, in milliseconds. Long, so a bumped client does not fight back.
+    pub bumped_backoff_ms: u64,
 }
 
 impl ReconnectConfig {
@@ -261,6 +279,7 @@ impl ReconnectConfig {
         backoff_initial_ms: 500,
         backoff_max_ms: 30_000,
         backoff_reset_after_ms: 10_000,
+        bumped_backoff_ms: 300_000,
     };
 }
 
@@ -458,7 +477,12 @@ impl Config {
             "session.handshake_timeout_ms",
             self.session.handshake_timeout_ms,
         );
+        positive(
+            "session.refusal_log_interval_ms",
+            self.session.refusal_log_interval_ms,
+        );
         positive("reconnect.backoff_initial_ms", rc.backoff_initial_ms);
+        positive("reconnect.bumped_backoff_ms", rc.bumped_backoff_ms);
         positive("forward.probe.interval_ms", probe.interval_ms);
         positive("forward.probe.timeout_ms", probe.timeout_ms);
         positive("telemetry.interval_ms", self.telemetry.interval_ms);
@@ -540,6 +564,21 @@ impl Config {
                 "mux.dead_peer_timeout_ms ({}) does not exceed twice mux.keepalive_interval_ms on a peer \
                  with defaults ({}); such a peer is declared dead while idle",
                 mux.dead_peer_timeout_ms, peer.keepalive_interval_ms
+            ));
+        }
+        let peer = SessionConfig::DEFAULT;
+        if self.session.takeover_timeout_ms >= peer.handshake_timeout_ms {
+            warnings.push(format!(
+                "session.takeover_timeout_ms ({}) is not below session.handshake_timeout_ms on a client \
+                 with defaults ({}); it can give up on its verdict while a session is replaced",
+                self.session.takeover_timeout_ms, peer.handshake_timeout_ms
+            ));
+        }
+        if self.session.handshake_timeout_ms <= peer.takeover_timeout_ms {
+            warnings.push(format!(
+                "session.handshake_timeout_ms ({}) does not exceed session.takeover_timeout_ms on a server \
+                 with defaults ({}); this client can give up on its verdict while a session is replaced",
+                self.session.handshake_timeout_ms, peer.takeover_timeout_ms
             ));
         }
         let peer = ReliableConfig::DEFAULT;

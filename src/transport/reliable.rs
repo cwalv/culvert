@@ -439,6 +439,8 @@ pub struct ServerTransport {
     /// Counts this session against the unauthenticated-session cap until the
     /// peer authenticates or the session ends.
     unauthenticated: Option<OwnedSemaphorePermit>,
+    /// Where the `/poll` that started the session came from.
+    remote: Option<String>,
 }
 
 #[async_trait]
@@ -459,6 +461,7 @@ impl Transport for ServerTransport {
             outbound_tx,
             deliver_rx,
             unauthenticated,
+            remote: _,
         } = *self;
         let owner = unauthenticated.map(|permit| Arc::new(permit) as super::Owner);
         (
@@ -473,6 +476,10 @@ impl Transport for ServerTransport {
 
     fn authenticated(&mut self) {
         self.unauthenticated = None;
+    }
+
+    fn remote(&self) -> Option<&str> {
+        self.remote.as_deref()
     }
 }
 
@@ -566,9 +573,14 @@ impl SessionRegistry {
         })
     }
 
-    /// Handle a `GET /poll?sid&ack`: create the session if new, then attach a
-    /// fresh SSE sink and hand back the receiver to stream.
-    pub fn attach(self: &Arc<Self>, sid: &str, ack: u64) -> Result<Attachment, Refusal> {
+    /// Handle a `GET /poll?sid&ack` from `remote`: create the session if new,
+    /// then attach a fresh SSE sink and hand back the receiver to stream.
+    pub fn attach(
+        self: &Arc<Self>,
+        sid: &str,
+        ack: u64,
+        remote: Option<String>,
+    ) -> Result<Attachment, Refusal> {
         let mut sessions = self.sessions.lock().unwrap();
         // Drop a session whose pump has already exited (expired/hard-closed).
         if let Some(h) = sessions.get(sid) {
@@ -591,7 +603,7 @@ impl SessionRegistry {
                 return Err(Refusal::Busy);
             };
             self.refusing.store(false, Ordering::Relaxed);
-            let handle = self.spawn_session(sid.to_string(), permit);
+            let handle = self.spawn_session(sid.to_string(), permit, remote);
             sessions.insert(sid.to_string(), handle);
         }
         let handle = sessions.get(sid).unwrap();
@@ -631,7 +643,12 @@ impl SessionRegistry {
         }
     }
 
-    fn spawn_session(self: &Arc<Self>, sid: String, permit: OwnedSemaphorePermit) -> SessionHandle {
+    fn spawn_session(
+        self: &Arc<Self>,
+        sid: String,
+        permit: OwnedSemaphorePermit,
+        remote: Option<String>,
+    ) -> SessionHandle {
         let cap = self.cfg.channel_capacity as usize;
         let (poll_tx, poll_rx) = mpsc::channel::<PollEvent>(cap);
         let (segin_tx, segin_rx) = mpsc::channel::<Vec<u8>>(cap);
@@ -642,6 +659,7 @@ impl SessionRegistry {
             outbound_tx,
             deliver_rx,
             unauthenticated: Some(permit),
+            remote,
         };
         let handler = (self.handler)(transport);
         let handler = tokio::spawn(handler);
@@ -842,9 +860,9 @@ mod tests {
         });
         let mut attached = vec![];
         let lines = crate::testlog::capture(|| {
-            attached.push(registry.attach("a", 0).unwrap());
+            attached.push(registry.attach("a", 0, None).unwrap());
             for sid in ["b", "c", "d"] {
-                assert_eq!(registry.attach(sid, 0).err(), Some(Refusal::Busy));
+                assert_eq!(registry.attach(sid, 0, None).err(), Some(Refusal::Busy));
             }
         });
         assert_eq!(lines.len(), 1, "{lines:?}");
@@ -852,9 +870,9 @@ mod tests {
 
         held_rx.recv().await.unwrap().authenticated();
         let lines = crate::testlog::capture(|| {
-            attached.push(registry.attach("e", 0).unwrap());
+            attached.push(registry.attach("e", 0, None).unwrap());
             for sid in ["f", "g"] {
-                assert_eq!(registry.attach(sid, 0).err(), Some(Refusal::Busy));
+                assert_eq!(registry.attach(sid, 0, None).err(), Some(Refusal::Busy));
             }
         });
         assert_eq!(lines.len(), 1, "{lines:?}");

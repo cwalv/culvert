@@ -38,6 +38,7 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
 use axum::extract::ws::{Message as AxumMessage, WebSocket, WebSocketUpgrade};
+use axum::http::{Extensions, HeaderMap};
 use axum::routing::get;
 use axum::Router;
 use futures::stream::SplitSink;
@@ -396,16 +397,21 @@ where
     let cfg = Arc::new(cfg.transport.ws.clone());
     Router::new().route(
         "/ws",
-        get(move |upgrade: WebSocketUpgrade| {
-            let handler = handler.clone();
-            let cfg = cfg.clone();
-            async move {
-                upgrade
-                    .max_message_size(max_message)
-                    .max_frame_size(max_message)
-                    .on_upgrade(move |socket| handler(WsServerTransport::from_socket(socket, &cfg)))
-            }
-        }),
+        get(
+            move |headers: HeaderMap, extensions: Extensions, upgrade: WebSocketUpgrade| {
+                let handler = handler.clone();
+                let cfg = cfg.clone();
+                let remote = super::remote_of(&headers, &extensions);
+                async move {
+                    upgrade
+                        .max_message_size(max_message)
+                        .max_frame_size(max_message)
+                        .on_upgrade(move |socket| {
+                            handler(WsServerTransport::from_socket(socket, &cfg, remote))
+                        })
+                }
+            },
+        ),
     )
 }
 
@@ -414,10 +420,11 @@ pub struct WsServerTransport {
     outbound_tx: mpsc::Sender<Vec<u8>>,
     deliver_rx: mpsc::Receiver<Vec<u8>>,
     owner: Owner,
+    remote: Option<String>,
 }
 
 impl WsServerTransport {
-    fn from_socket(socket: WebSocket, cfg: &WsConfig) -> Self {
+    fn from_socket(socket: WebSocket, cfg: &WsConfig, remote: Option<String>) -> Self {
         let (write, read) = socket.split();
         let cap = cfg.channel_capacity as usize;
         let (outbound_tx, outbound_rx) = mpsc::channel::<Vec<u8>>(cap);
@@ -437,6 +444,7 @@ impl WsServerTransport {
             outbound_tx,
             deliver_rx,
             owner: Arc::new(owner),
+            remote,
         }
     }
 }
@@ -459,6 +467,7 @@ impl Transport for WsServerTransport {
             outbound_tx,
             deliver_rx,
             owner,
+            remote: _,
         } = *self;
         (
             Box::new(ChannelSink::new(outbound_tx, Some(owner.clone()))),
@@ -467,6 +476,10 @@ impl Transport for WsServerTransport {
     }
     fn name(&self) -> &'static str {
         "ws"
+    }
+
+    fn remote(&self) -> Option<&str> {
+        self.remote.as_deref()
     }
 }
 

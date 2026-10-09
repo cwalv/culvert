@@ -1,7 +1,9 @@
 use std::future::Future;
 use std::io;
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use anyhow::{Context, Result};
 use axum::routing::get;
@@ -13,7 +15,10 @@ use tokio::sync::{oneshot, Mutex as AsyncMutex};
 use crate::cli::ServeArgs;
 use crate::config::{ms, Config, TransportConfig};
 use crate::forward::{DialPolicy, Forward};
-use crate::session::{self, Role, SessionConfig};
+use crate::hello::{Ask, SessionRole};
+use crate::mux::Mux;
+use crate::proto::{Admitted, Bye, Cause};
+use crate::session::{self, Role, SessionConfig, Throttle};
 use crate::transport::http::{transport_router, ServerTransport};
 use crate::transport::ws::{ws_router, WsServerTransport};
 use crate::transport::Transport;
@@ -72,7 +77,11 @@ pub async fn listen(listener: TcpListener, app: Router, cfg: &TransportConfig) -
             tracing::warn!("set TCP_NODELAY on an accepted socket: {e}");
         }
     });
-    axum::serve(listener, app).await
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
 }
 
 /// Trim a trailing slash; "/" becomes "" (mount routes at the root).
@@ -93,11 +102,11 @@ type SessionHandler =
 pub fn router(base: &str, cfg: SessionConfig) -> Router {
     let tuning = cfg.tuning.clone();
     let cfg = Arc::new(cfg);
-    let current = Arc::new(Current::default());
+    let slot = Arc::new(Slot::default());
     let handler: Arc<SessionHandler> = Arc::new(move |t: Box<dyn Transport>| {
         let cfg = cfg.clone();
-        let current = current.clone();
-        Box::pin(async move { handle_session(t, &cfg, &current).await })
+        let slot = slot.clone();
+        Box::pin(async move { handle_session(t, &cfg, &slot).await })
     });
 
     let poll_handler = {
@@ -120,54 +129,177 @@ pub fn router(base: &str, cfg: SessionConfig) -> Router {
     }
 }
 
-/// The pinned peer's live session. Every authenticated session is that one
-/// peer, so a new one supersedes the last: it stops the previous session and
-/// waits for it to release its listeners before binding its own.
+/// The pinned peer's one main session, which owns the forwards.
 #[derive(Default)]
-struct Current(AsyncMutex<Option<Active>>);
+struct Slot(AsyncMutex<Option<Incumbent>>);
 
-struct Active {
-    stop: oneshot::Sender<()>,
+struct Incumbent {
+    from: String,
+    since: SystemTime,
+    instance: Option<String>,
+    mux: Arc<Mux>,
+    end: oneshot::Sender<Bye>,
     released: oneshot::Receiver<()>,
+    refusals: Throttle,
+}
+
+/// What becomes of a new main session from `from` asking `ask`: admitted,
+/// with what the session it replaces is told, or refused.
+fn judge(
+    incumbent: Option<&Incumbent>,
+    ask: &Ask,
+    from: &str,
+    cfg: &Config,
+) -> Result<Option<Bye>, Bye> {
+    let Some(inc) = incumbent.filter(|inc| !inc.mux.is_down()) else {
+        return Ok(None);
+    };
+    let heard = inc.mux.heard_ago();
+    let bye = |cause, reason| Bye { cause, reason };
+    if ask.instance.is_some() && ask.instance == inc.instance {
+        return Ok(Some(bye(
+            Cause::Superseded,
+            format!("superseded by a reconnect of the same client from {from}"),
+        )));
+    }
+    if heard >= ms(cfg.mux.dead_peer_timeout_ms) {
+        return Ok(Some(bye(
+            Cause::Superseded,
+            format!(
+                "not heard from for {} s; superseded by {from}",
+                heard.as_secs()
+            ),
+        )));
+    }
+    if ask.take_over {
+        return Ok(Some(bye(Cause::TakenOver, format!("taken over by {from}"))));
+    }
+    Err(bye(
+        Cause::Refused,
+        format!(
+            "a session for this key is live from {} since {}, last heard {} s ago; \
+             not taking over (use --take-over)",
+            inc.from,
+            httpdate::fmt_http_date(inc.since),
+            heard.as_secs()
+        ),
+    ))
 }
 
 /// One client session; runs identically whether the transport underneath is
 /// `/poll`+`/push` or `/ws`.
-async fn handle_session(t: Box<dyn Transport>, cfg: &SessionConfig, current: &Current) {
-    let mux = match session::establish(t, cfg, Role::Responder).await {
-        Ok(mux) => mux,
+async fn handle_session(t: Box<dyn Transport>, cfg: &SessionConfig, slot: &Slot) {
+    let from = t.remote().unwrap_or("an unknown address").to_string();
+    let (mux, peer) = match session::open(t, cfg, Role::Responder).await {
+        Ok(opened) => opened,
         Err(e) => {
-            tracing::warn!("session rejected: {e:#}");
+            tracing::warn!("session from {from} rejected: {e:#}");
             return;
         }
     };
-    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let ask = peer.ask();
+    if ask.role == SessionRole::Side {
+        if peer.admission() {
+            mux.admit(Admitted { replaced: None });
+        }
+        tracing::info!("side session from {from} established");
+        log_end(
+            &format!("side session from {from}"),
+            session::run(mux, cfg, SessionRole::Side, std::future::pending()).await,
+        );
+        return;
+    }
+    let (end_tx, end_rx) = oneshot::channel::<Bye>();
     let (released_tx, released_rx) = oneshot::channel::<()>();
-    {
-        let mut slot = current.0.lock().await;
-        let next = Active {
-            stop: stop_tx,
-            released: released_rx,
-        };
-        if let Some(prev) = slot.replace(next) {
-            if prev.stop.send(()).is_ok() {
-                tracing::info!("peer reconnected: ending its previous session");
+    let replaced = {
+        let mut slot = slot.0.lock().await;
+        match judge(slot.as_ref(), &ask, &from, &cfg.tuning) {
+            Err(bye) => {
+                let inc = slot.as_mut().expect("only a live session refuses");
+                if let Some(held) = inc.refusals.due() {
+                    tracing::warn!(
+                        cause = %bye.cause,
+                        "refusing a second main session from {from}: {}{}",
+                        bye.reason,
+                        session::held_note(held)
+                    );
+                }
+                drop(slot);
+                if peer.admission() {
+                    say_bye(&mux, bye, cfg).await;
+                }
+                mux.close();
+                return;
             }
-            let takeover = ms(cfg.tuning.session.takeover_timeout_ms);
-            if tokio::time::timeout(takeover, prev.released).await.is_err() {
-                tracing::warn!("previous session did not release within {takeover:?}");
+            Ok(replaced) => {
+                if let Some(prev) = slot.take() {
+                    if let Some(bye) = &replaced {
+                        match bye.cause {
+                            Cause::TakenOver => tracing::warn!(
+                                cause = %bye.cause,
+                                "the session from {} is {}",
+                                prev.from,
+                                bye.reason
+                            ),
+                            _ => tracing::info!(
+                                cause = %bye.cause,
+                                "the session from {}: {}",
+                                prev.from,
+                                bye.reason
+                            ),
+                        }
+                        let _ = prev.end.send(bye.clone());
+                    }
+                    let takeover = ms(cfg.tuning.session.takeover_timeout_ms);
+                    if tokio::time::timeout(takeover, prev.released).await.is_err() {
+                        tracing::warn!("previous session did not release within {takeover:?}");
+                    }
+                }
+                *slot = Some(Incumbent {
+                    from: from.clone(),
+                    since: SystemTime::now(),
+                    instance: ask.instance.clone(),
+                    mux: mux.clone(),
+                    end: end_tx,
+                    released: released_rx,
+                    refusals: Throttle::new(ms(cfg.tuning.session.refusal_log_interval_ms)),
+                });
+                replaced
             }
         }
-    }
-    tracing::info!("session established");
-    let stop = async {
-        let _ = stop_rx.await;
     };
-    match session::run(mux, cfg, stop).await {
-        Ok(()) => tracing::info!("session ended"),
-        Err(e) => tracing::warn!("session ended: {e:#}"),
+    if peer.admission() {
+        mux.admit(Admitted { replaced });
     }
+    tracing::info!("session from {from} established");
+    let ending = mux.clone();
+    let stop = async {
+        if let Ok(bye) = end_rx.await {
+            if peer.admission() {
+                say_bye(&ending, bye, cfg).await;
+            }
+        }
+    };
+    log_end(
+        &format!("session from {from}"),
+        session::run(mux, cfg, SessionRole::Main, stop).await,
+    );
     drop(released_tx);
+}
+
+/// Tells the peer why its session ends, waiting at most
+/// `session.takeover_timeout_ms` for that to leave.
+async fn say_bye(mux: &Mux, bye: Bye, cfg: &SessionConfig) {
+    mux.say_bye(bye);
+    let limit = ms(cfg.tuning.session.takeover_timeout_ms);
+    let _ = tokio::time::timeout(limit, mux.closed()).await;
+}
+
+fn log_end(what: &str, res: Result<()>) {
+    match res {
+        Ok(()) => tracing::info!("{what} ended"),
+        Err(e) => tracing::warn!("{what} ended: {e:#}"),
+    }
 }
 
 /// Log what the peer may dial here; an empty policy refuses every request,

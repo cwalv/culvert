@@ -53,6 +53,43 @@ pub struct Record {
     /// from builds before it, which bound nothing and credit every read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window: Option<u32>,
+    /// The sender takes part in admission: a server sends a client that says
+    /// so too its verdict (`Admitted` or `Bye`) before anything else, and such
+    /// a client waits for it before binding its forwards.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub admission: bool,
+    /// Client only; absent means a main session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<SessionRole>,
+    /// Client only: the client process, the same across its reconnects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<String>,
+    /// Client only: end a live main session for the key rather than be
+    /// refused.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub take_over: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !b
+}
+
+/// A key has at most one main session, which owns the forwards; side
+/// sessions own none and coexist with it and with each other.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SessionRole {
+    #[default]
+    Main,
+    Side,
+}
+
+/// What a client asks of the server in its handshake.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Ask {
+    pub role: SessionRole,
+    pub instance: Option<String>,
+    pub take_over: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,8 +101,8 @@ pub struct Hello {
 
 impl Hello {
     /// This build's payload for a session over `transport`, granting the
-    /// peer `window` bytes per stream.
-    pub fn ours(transport: &str, window: u32) -> Hello {
+    /// peer `window` bytes per stream; a client adds its [`Ask`].
+    pub fn ours(transport: &str, window: u32, ask: Option<&Ask>) -> Hello {
         Hello {
             liveness: true,
             record: Some(Record {
@@ -73,7 +110,29 @@ impl Hello {
                 build: BUILD.to_string(),
                 transport: transport.to_string(),
                 window: Some(window),
+                admission: true,
+                role: ask.map(|a| a.role),
+                instance: ask.and_then(|a| a.instance.clone()),
+                take_over: ask.is_some_and(|a| a.take_over),
             }),
+        }
+    }
+
+    /// The peer takes part in admission.
+    pub fn admission(&self) -> bool {
+        self.record.as_ref().is_some_and(|r| r.admission)
+    }
+
+    /// What a client peer asks; one that says nothing asks for a main
+    /// session and does not take over.
+    pub fn ask(&self) -> Ask {
+        match &self.record {
+            Some(r) => Ask {
+                role: r.role.unwrap_or_default(),
+                instance: r.instance.clone(),
+                take_over: r.take_over,
+            },
+            None => Ask::default(),
         }
     }
 
@@ -185,6 +244,10 @@ mod tests {
                 build: "other".into(),
                 transport: "ws".into(),
                 window: None,
+                admission: false,
+                role: None,
+                instance: None,
+                take_over: false,
             }),
         }
     }
@@ -193,14 +256,14 @@ mod tests {
 
     #[test]
     fn ours_round_trips() {
-        let hello = Hello::ours("ws", WINDOW);
+        let hello = Hello::ours("ws", WINDOW, None);
         assert_eq!(Hello::decode(&hello.encode()).unwrap(), hello);
     }
 
     /// A build that reads only byte 0 arms liveness against ours.
     #[test]
     fn byte_zero_still_announces_liveness() {
-        assert_eq!(Hello::ours("sse", WINDOW).encode()[0] & 1, 1);
+        assert_eq!(Hello::ours("sse", WINDOW, None).encode()[0] & 1, 1);
     }
 
     #[test]
@@ -231,7 +294,7 @@ mod tests {
     fn unknown_fields_and_capability_bits_are_ignored() {
         let mut bytes = vec![0b1000_0001];
         bytes.extend_from_slice(
-            br#"{"protocol":1,"build":"next","transport":"ws","role":"side","later":[1]}"#,
+            br#"{"protocol":1,"build":"next","transport":"ws","later":[1],"also":{"x":2}}"#,
         );
         let hello = Hello::decode(&bytes).unwrap();
         assert!(hello.liveness);
@@ -254,10 +317,47 @@ mod tests {
         for unversioned in [&[][..], &[1][..]] {
             assert_eq!(Hello::decode(unversioned).unwrap().mux_peer().window, None);
         }
-        let ours = Hello::decode(&Hello::ours("ws", WINDOW).encode()).unwrap();
+        let ours = Hello::decode(&Hello::ours("ws", WINDOW, None).encode()).unwrap();
         assert_eq!(ours.mux_peer().window, Some(WINDOW));
         let zero = br#"{"protocol":1,"build":"x","transport":"ws","window":0}"#;
         assert!(Hello::decode(&[&[1u8][..], zero].concat()).is_err());
+    }
+
+    /// A record from before admission, or without the client fields, asks
+    /// for a main session that does not take over and takes no part in
+    /// admission.
+    #[test]
+    fn admission_fields_are_optional() {
+        let before = br#"{"protocol":1,"build":"3127b40a1b2c","transport":"ws","window":65536}"#;
+        let hello = Hello::decode(&[&[1u8][..], before].concat()).unwrap();
+        assert!(!hello.admission());
+        assert_eq!(hello.ask(), Ask::default());
+        assert_eq!(hello.ask().role, SessionRole::Main);
+        for unversioned in [&[][..], &[1][..]] {
+            let hello = Hello::decode(unversioned).unwrap();
+            assert!(!hello.admission());
+            assert_eq!(hello.ask(), Ask::default());
+        }
+
+        let server = Hello::ours("ws", WINDOW, None);
+        let encoded = server.encode();
+        let json = std::str::from_utf8(&encoded[1..]).unwrap();
+        assert!(json.contains(r#""admission":true"#), "{json}");
+        for client_only in ["role", "instance", "take_over"] {
+            assert!(!json.contains(client_only), "{json}");
+        }
+        assert!(Hello::decode(&encoded).unwrap().admission());
+
+        let ask = Ask {
+            role: SessionRole::Side,
+            instance: Some("i-1".into()),
+            take_over: true,
+        };
+        let client = Hello::decode(&Hello::ours("sse", WINDOW, Some(&ask)).encode()).unwrap();
+        assert_eq!(client.ask(), ask);
+        let json = br#"{"protocol":1,"build":"x","transport":"ws","role":"side"}"#;
+        let side = Hello::decode(&[&[1u8][..], json].concat()).unwrap();
+        assert_eq!(side.ask().role, SessionRole::Side);
     }
 
     #[test]
@@ -297,6 +397,10 @@ mod tests {
                 build: "other".into(),
                 transport: "ws".into(),
                 window: None,
+                admission: false,
+                role: None,
+                instance: None,
+                take_over: false,
             }),
         }
     }
@@ -332,7 +436,7 @@ mod tests {
             "{lines:?}"
         );
 
-        let lines = crate::testlog::capture(|| log.note(&Hello::ours("ws", WINDOW)));
+        let lines = crate::testlog::capture(|| log.note(&Hello::ours("ws", WINDOW, None)));
         assert_eq!(lines.len(), 1, "{lines:?}");
         let level = if BUILD == UNKNOWN { "WARN" } else { "INFO" };
         assert!(lines[0].contains(level), "{lines:?}");

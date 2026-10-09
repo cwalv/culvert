@@ -52,7 +52,9 @@
       "$ref": "#/$defs/SessionConfig",
       "default": {
         "handshake_timeout_ms": 10000,
-        "takeover_timeout_ms": 5000
+        "takeover_timeout_ms": 5000,
+        "take_over": false,
+        "refusal_log_interval_ms": 60000
       }
     },
     "reconnect": {
@@ -61,7 +63,8 @@
         "enabled": true,
         "backoff_initial_ms": 500,
         "backoff_max_ms": 30000,
-        "backoff_reset_after_ms": 10000
+        "backoff_reset_after_ms": 10000,
+        "bumped_backoff_ms": 300000
       }
     },
     "forward": {
@@ -320,15 +323,29 @@
           "type": "integer",
           "format": "uint64",
           "minimum": 0,
-          "description": "Deadline for the Noise handshake, in milliseconds. Default: 10000. Each side may set its own value.",
-          "default": 10000
+          "description": "Deadline for the Noise handshake, in milliseconds; a client then waits as long again for the server's verdict on the session. Default: 10000. Coupled to the peer: a client's must exceed the server's session.takeover_timeout_ms (5000 on a server with defaults), or the client gives up on its verdict while the server replaces a session.",
+          "default": 10000,
+          "x-culvert-peer-coupled": "a client's must exceed the server's session.takeover_timeout_ms (5000 on a server with defaults), or the client gives up on its verdict while the server replaces a session"
         },
         "takeover_timeout_ms": {
           "type": "integer",
           "format": "uint64",
           "minimum": 0,
-          "description": "Server only: how long a new session waits for the one it supersedes to release its listeners before binding its own, in milliseconds. Default: 5000. Each side may set its own value.",
-          "default": 5000
+          "description": "Server only: how long a session being replaced gets to tell its client why and release its listeners before the new one binds its own, and how long a refused session gets to tell its client why, in milliseconds. Default: 5000. Coupled to the peer: must stay below the client's session.handshake_timeout_ms (10000 on a client with defaults), or the client gives up on its verdict while this side replaces a session.",
+          "default": 5000,
+          "x-culvert-peer-coupled": "must stay below the client's session.handshake_timeout_ms (10000 on a client with defaults), or the client gives up on its verdict while this side replaces a session"
+        },
+        "take_over": {
+          "type": "boolean",
+          "description": "Client only: when another main session for the key is live, end it rather than be refused (`connect --take-over`). A client that is itself taken over stops asking. Default: false. Each side may set its own value.",
+          "default": false
+        },
+        "refusal_log_interval_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "How often a refusal is logged while refusals repeat, in milliseconds: on the server per live session, on a client across its retries. The first is always logged. Default: 60000. Each side may set its own value.",
+          "default": 60000
         }
       },
       "description": "One authenticated session."
@@ -362,6 +379,13 @@
           "minimum": 0,
           "description": "A session that lived at least this long resets the delay to `reconnect.backoff_initial_ms`, in milliseconds. Default: 10000. Each side may set its own value.",
           "default": 10000
+        },
+        "bumped_backoff_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Delay before redialing after another client took this one's session over, in milliseconds. Long, so a bumped client does not fight back. Default: 300000. Each side may set its own value.",
+          "default": 300000
         }
       },
       "description": "Client only: the `connect` loop that dials a fresh session when one ends."

@@ -29,7 +29,56 @@ pub enum Frame {
     Close { id: StreamId, error: Option<String> },
     /// Liveness keepalive (sent well under the ~10s egress-proxy silence cutoff).
     Ping,
+    /// The server lets this session run; the first frame it sends a client
+    /// whose handshake record carries `admission`.
+    Admitted(Admitted),
+    /// The sender ends the session and hangs up after this frame. Sent only
+    /// to a peer whose handshake record carries `admission`.
+    Bye(Bye),
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Admitted {
+    /// What the session this one displaced was told.
+    pub replaced: Option<Bye>,
+}
+
+/// Why a session is not admitted or is ended in favour of another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Cause {
+    /// Another main session for the key is live: this one is not admitted.
+    Refused,
+    /// A newcomer asked to take over the live main session.
+    TakenOver,
+    /// The session was already lost: its own client reconnected, or it went
+    /// unheard for the dead-peer bound.
+    Superseded,
+}
+
+impl std::fmt::Display for Cause {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Cause::Refused => "refused",
+            Cause::TakenOver => "taken over",
+            Cause::Superseded => "superseded",
+        })
+    }
+}
+
+/// A session's end with its cause and a reason for the operator.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Bye {
+    pub cause: Cause,
+    pub reason: String,
+}
+
+impl std::fmt::Display for Bye {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.cause, self.reason)
+    }
+}
+
+impl std::error::Error for Bye {}
 
 impl Frame {
     pub fn encode(&self) -> Vec<u8> {
@@ -99,6 +148,41 @@ mod tests {
     #[test]
     fn roundtrips_ping() {
         roundtrip(Frame::Ping);
+    }
+
+    #[test]
+    fn roundtrips_admission() {
+        roundtrip(Frame::Admitted(Admitted { replaced: None }));
+        for cause in [Cause::Refused, Cause::TakenOver, Cause::Superseded] {
+            let bye = Bye {
+                cause,
+                reason: "why".into(),
+            };
+            roundtrip(Frame::Bye(bye.clone()));
+            roundtrip(Frame::Admitted(Admitted {
+                replaced: Some(bye),
+            }));
+        }
+    }
+
+    /// Frames appended after `Ping` leave every earlier frame's encoding as
+    /// it was, so an older reader still decodes them.
+    #[test]
+    fn admission_frames_leave_the_older_frames_alone() {
+        for (ours, theirs) in [
+            (Frame::Ping, SequenceFrame::Ping),
+            (
+                Frame::Close { id: 9, error: None },
+                SequenceFrame::Close { id: 9, error: None },
+            ),
+        ] {
+            assert_eq!(ours.encode(), postcard::to_stdvec(&theirs).unwrap());
+        }
+        let bye = Frame::Bye(Bye {
+            cause: Cause::Refused,
+            reason: "x".into(),
+        });
+        assert!(postcard::from_bytes::<SequenceFrame>(&bye.encode()).is_err());
     }
 
     #[test]

@@ -258,7 +258,7 @@ async fn frozen_client(
         Box::new(t),
         &client.private,
         &server.public,
-        &Hello::ours("ws", MuxConfig::DEFAULT.receive_window_bytes).encode(),
+        &Hello::ours("ws", MuxConfig::DEFAULT.receive_window_bytes, None).encode(),
     )
     .await
     .unwrap()

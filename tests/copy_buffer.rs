@@ -12,7 +12,7 @@ use tokio::time::{timeout, Instant};
 
 use culvert::config::Config;
 use culvert::forward::{DialPolicy, Endpoint, Forward};
-use culvert::hello::{Hello, Record, PROTOCOL};
+use culvert::hello::{Hello, Record, SessionRole, PROTOCOL};
 use culvert::keys;
 use culvert::proto::{Frame, StreamId};
 use culvert::secure::SecureChannel;
@@ -69,6 +69,10 @@ async fn session(copy_buffer: u32, forwards: Vec<Forward>, target: SocketAddr) -
             build: "peer".into(),
             transport: "mem".into(),
             window: Some(4 * SENT as u32),
+            admission: false,
+            role: None,
+            instance: None,
+            take_over: false,
         }),
     }
     .encode();
@@ -82,7 +86,9 @@ async fn session(copy_buffer: u32, forwards: Vec<Forward>, target: SocketAddr) -
     .await
     .expect("handshake hung");
     let mux = ours.unwrap();
-    tokio::spawn(async move { session::run(mux, &cfg, std::future::pending()).await });
+    tokio::spawn(async move {
+        session::run(mux, &cfg, SessionRole::Main, std::future::pending()).await
+    });
     theirs.unwrap()
 }
 

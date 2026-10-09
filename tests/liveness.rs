@@ -2,32 +2,26 @@
 //! client transports, `session::establish`/`run`, the forwarder), with a
 //! [`FaultProxy`] standing in for the egress proxy and the route behind it.
 
-use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use futures::StreamExt;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, UnixListener, UnixStream};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::{timeout, Instant};
 
 use culvert::config::{ms, Config, MuxConfig};
 use culvert::faultproxy::{CloseReason, Event, FaultProxy};
-use culvert::forward::{DialPolicy, Endpoint, Forward};
 use culvert::hello::Hello;
 use culvert::keys;
-use culvert::proto::{Frame, StreamId};
+use culvert::proto::{Admitted, Frame, StreamId};
 use culvert::secure::SecureChannel;
-use culvert::serve;
-use culvert::session::{self, Role, SessionConfig};
-use culvert::transport::http::{HttpClientTransport, HttpDialer};
-use culvert::transport::reliable::{Dialer, LinkSink, LinkSource};
+use culvert::session::{self, Role};
 use culvert::transport::ws::{ws_router, WsClientTransport, WsServerTransport};
-use culvert::transport::Transport;
+
+mod stack;
+use stack::*;
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(30);
 const FAST: MuxConfig = MuxConfig {
@@ -35,238 +29,6 @@ const FAST: MuxConfig = MuxConfig {
     dead_peer_timeout_ms: 1_000,
     ..MuxConfig::DEFAULT
 };
-const BOUND: Duration = Duration::from_secs(5);
-
-// ---------------------------------------------------------------------------
-// Fixture
-// ---------------------------------------------------------------------------
-
-struct Fixture {
-    dir: PathBuf,
-    server: snow::Keypair,
-    client: snow::Keypair,
-}
-
-impl Fixture {
-    fn new(name: &str) -> Fixture {
-        let dir = std::env::temp_dir().join(format!("culvert-live-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        Fixture {
-            dir,
-            server: keys::generate().unwrap(),
-            client: keys::generate().unwrap(),
-        }
-    }
-
-    fn path(&self, name: &str) -> PathBuf {
-        self.dir.join(name)
-    }
-
-    fn server_cfg(&self, forwards: Vec<Forward>, allow: &[&Path]) -> SessionConfig {
-        SessionConfig::new(
-            self.server.private.clone(),
-            self.client.public.clone(),
-            forwards,
-            policy(allow),
-            Config::default(),
-        )
-    }
-
-    fn client_cfg(&self, forwards: Vec<Forward>, allow: &[&Path]) -> SessionConfig {
-        SessionConfig::new(
-            self.client.private.clone(),
-            self.server.public.clone(),
-            forwards,
-            policy(allow),
-            Config::default(),
-        )
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
-
-fn policy(allow: &[&Path]) -> Arc<DialPolicy> {
-    let specs: Vec<String> = allow
-        .iter()
-        .map(|p| format!("unix:{}", p.display()))
-        .collect();
-    Arc::new(DialPolicy::parse(&specs).unwrap())
-}
-
-fn unix(p: &Path) -> Endpoint {
-    Endpoint::Unix(p.to_str().unwrap().to_string())
-}
-
-fn unix_forward(listen: &Path, dial_on_peer: &Path) -> Forward {
-    Forward {
-        listen: unix(listen),
-        dial_on_peer: unix(dial_on_peer),
-    }
-}
-
-async fn spawn_server(cfg: SessionConfig) -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let link = cfg.tuning.transport.clone();
-    tokio::spawn(async move { serve::listen(listener, serve::router("", cfg), &link).await });
-    addr
-}
-
-#[derive(Clone, Copy)]
-enum Kind {
-    Ws,
-    Sse,
-    /// SSE whose every POST takes this much longer, like a distant egress proxy.
-    SlowSse(Duration),
-}
-
-/// A client session as `culvert connect` runs one, minus the reconnect loop.
-fn spawn_client(url: String, kind: Kind, cfg: SessionConfig) -> JoinHandle<anyhow::Result<()>> {
-    tokio::spawn(async move {
-        let t: Box<dyn Transport> = match kind {
-            Kind::Ws => Box::new(WsClientTransport::connect(&url, &cfg.tuning).await?),
-            Kind::Sse => Box::new(HttpClientTransport::connect(&url, &cfg.tuning).await?),
-            Kind::SlowSse(delay) => {
-                let inner = HttpDialer::new(&url, &cfg.tuning)?;
-                Box::new(
-                    HttpClientTransport::over_dialer(
-                        Arc::new(SlowPost { inner, delay }),
-                        &cfg.tuning,
-                    )
-                    .await?,
-                )
-            }
-        };
-        let mux = session::establish(t, &cfg, Role::Initiator).await?;
-        session::run(mux, &cfg, std::future::pending()).await
-    })
-}
-
-struct SlowPost {
-    inner: HttpDialer,
-    delay: Duration,
-}
-
-#[async_trait]
-impl Dialer for SlowPost {
-    async fn dial(&self, ack: u64) -> anyhow::Result<(Box<dyn LinkSink>, Box<dyn LinkSource>)> {
-        let (inner, source) = self.inner.dial(ack).await?;
-        let delay = self.delay;
-        Ok((Box::new(SlowSink { inner, delay }), source))
-    }
-}
-
-struct SlowSink {
-    inner: Box<dyn LinkSink>,
-    delay: Duration,
-}
-
-#[async_trait]
-impl LinkSink for SlowSink {
-    async fn send(&mut self, segment: Vec<u8>) -> anyhow::Result<()> {
-        tokio::time::sleep(self.delay).await;
-        self.inner.send(segment).await
-    }
-}
-
-/// Echoes every connection; reports each connection's end (EOF or error).
-fn echo_server(path: &Path) -> mpsc::UnboundedReceiver<()> {
-    let listener = UnixListener::bind(path).unwrap();
-    let (ended_tx, ended_rx) = mpsc::unbounded_channel();
-    tokio::spawn(async move {
-        while let Ok((mut sock, _)) = listener.accept().await {
-            let ended_tx = ended_tx.clone();
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                loop {
-                    match sock.read(&mut buf).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            if sock.write_all(&buf[..n]).await.is_err() {
-                                break;
-                            }
-                        }
-                    }
-                }
-                let _ = ended_tx.send(());
-            });
-        }
-    });
-    ended_rx
-}
-
-async fn wait_for_path(path: &Path) {
-    let deadline = Instant::now() + BOUND;
-    while !path.exists() {
-        assert!(Instant::now() < deadline, "{} never bound", path.display());
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-}
-
-async fn connect_unix(path: &Path) -> UnixStream {
-    wait_for_path(path).await;
-    let deadline = Instant::now() + BOUND;
-    loop {
-        match UnixStream::connect(path).await {
-            Ok(s) => return s,
-            Err(e) => assert!(Instant::now() < deadline, "connect {}: {e}", path.display()),
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-}
-
-async fn connect_tcp(addr: &str) -> TcpStream {
-    let deadline = Instant::now() + BOUND;
-    loop {
-        match TcpStream::connect(addr).await {
-            Ok(s) => return s,
-            Err(e) => assert!(Instant::now() < deadline, "connect {addr}: {e}"),
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-}
-
-async fn assert_echo<S: AsyncRead + AsyncWrite + Unpin>(sock: &mut S, msg: &[u8]) {
-    sock.write_all(msg).await.unwrap();
-    let mut got = vec![0u8; msg.len()];
-    timeout(BOUND, sock.read_exact(&mut got))
-        .await
-        .expect("echo timed out")
-        .expect("echo read");
-    assert_eq!(got, msg);
-}
-
-/// The local end of a forwarded connection must see EOF within `within`, and
-/// writing to it afterwards must fail rather than vanish.
-async fn assert_closed<S: AsyncRead + AsyncWrite + Unpin>(sock: &mut S, within: Duration) {
-    let mut buf = [0u8; 64];
-    match timeout(within, sock.read(&mut buf)).await {
-        Err(_) => panic!("forwarded socket still open after {within:?}"),
-        Ok(Ok(0)) | Ok(Err(_)) => {}
-        Ok(Ok(n)) => panic!("unexpected {n} bytes instead of EOF"),
-    }
-    let mut failed = false;
-    for _ in 0..5 {
-        if sock.write_all(b"late").await.is_err() {
-            failed = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(failed, "write after the drop was silently accepted");
-}
-
-async fn assert_ended(ended: &mut mpsc::UnboundedReceiver<()>, within: Duration, what: &str) {
-    timeout(within, ended.recv())
-        .await
-        .unwrap_or_else(|_| panic!("{what}: still open after {within:?}"))
-        .expect("echo server gone");
-}
 
 // ---------------------------------------------------------------------------
 // 1. A dropped link closes every forwarded socket
@@ -487,7 +249,7 @@ async fn frozen_client_is_detected_by_server() {
             Box::new(t),
             &fx.client.private,
             &fx.server.public,
-            &Hello::ours("ws", MuxConfig::DEFAULT.receive_window_bytes).encode(),
+            &Hello::ours("ws", MuxConfig::DEFAULT.receive_window_bytes, None).encode(),
         )
         .await
         .unwrap();
@@ -500,8 +262,8 @@ async fn frozen_client_is_detected_by_server() {
     .expect("test timed out");
 }
 
-/// The server completes the handshake announcing liveness, then freezes
-/// before it ever pings.
+/// The server completes the handshake announcing liveness and admits the
+/// session, then freezes before it ever pings.
 #[tokio::test]
 async fn frozen_server_is_detected_by_client() {
     timeout(TEST_TIMEOUT, async {
@@ -513,14 +275,16 @@ async fn frozen_server_is_detected_by_client() {
             let server_priv = server_priv.clone();
             let client_pub = client_pub.clone();
             async move {
-                let chan = SecureChannel::responder(
+                let mut chan = SecureChannel::responder(
                     Box::new(t),
                     &server_priv,
                     &client_pub,
-                    &Hello::ours("ws", MuxConfig::DEFAULT.receive_window_bytes).encode(),
+                    &Hello::ours("ws", MuxConfig::DEFAULT.receive_window_bytes, None).encode(),
                 )
                 .await
                 .unwrap();
+                let admitted = Frame::Admitted(Admitted { replaced: None });
+                chan.send(&admitted.encode()).await.unwrap();
                 std::future::pending::<()>().await;
                 drop(chan);
             }
@@ -668,49 +432,8 @@ async fn client_keeps_a_server_without_hello() {
 }
 
 // ---------------------------------------------------------------------------
-// 3. A new session from the peer key supersedes the old one
+// 3. Unauthenticated connections leave the live session alone
 // ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn second_session_from_same_key_takes_over() {
-    timeout(TEST_TIMEOUT, async {
-        let fx = Fixture::new("takeover");
-        let echo = fx.path("echo.sock");
-        let _echo_ended = echo_server(&echo);
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let listen = format!("127.0.0.1:{port}");
-        let forward = Forward {
-            listen: Endpoint::Tcp(listen.clone()),
-            dial_on_peer: unix(&echo),
-        };
-        let server = spawn_server(fx.server_cfg(vec![forward], &[])).await;
-        let url = format!("http://{server}");
-
-        let first = spawn_client(url.clone(), Kind::Ws, fx.client_cfg(vec![], &[&echo]));
-        let mut old_conn = connect_tcp(&listen).await;
-        assert_echo(&mut old_conn, b"via the first session").await;
-
-        let second = spawn_client(url, Kind::Ws, fx.client_cfg(vec![], &[&echo]));
-
-        assert!(
-            timeout(BOUND, first).await.is_ok(),
-            "the superseded session is still running"
-        );
-        assert_closed(&mut old_conn, BOUND).await;
-        let mut new_conn = connect_tcp(&listen).await;
-        assert_echo(&mut new_conn, b"via the second session").await;
-        assert!(
-            !second.is_finished(),
-            "the newest session must own the forward"
-        );
-    })
-    .await
-    .expect("test timed out");
-}
 
 /// Connections that never authenticate (no handshake over /ws or /poll, or
 /// a handshake with the wrong key) end without touching the live session.
@@ -746,7 +469,7 @@ async fn unauthenticated_connections_do_not_take_over() {
             Box::new(t),
             &impostor.private,
             &fx.server.public,
-            &Hello::ours("ws", MuxConfig::DEFAULT.receive_window_bytes).encode(),
+            &Hello::ours("ws", MuxConfig::DEFAULT.receive_window_bytes, None).encode(),
         )
         .await
         .unwrap();

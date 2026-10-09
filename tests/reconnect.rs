@@ -80,7 +80,7 @@ impl MemDialer {
 #[async_trait]
 impl Dialer for MemDialer {
     async fn dial(&self, ack: u64) -> Result<(Box<dyn LinkSink>, Box<dyn LinkSource>)> {
-        let attachment = self.registry.attach(&self.sid, ack).map_err(|_| SessionGone)?;
+        let attachment = self.registry.attach(&self.sid, ack, None).map_err(|_| SessionGone)?;
         let ctl = Arc::new(ConnCtl {
             severed: AtomicBool::new(false),
             notify: Notify::new(),
@@ -441,7 +441,7 @@ async fn idle_session_expires_after_grace() {
 
     // Attach once, then drop the connection (guard + sink) to simulate the
     // client vanishing without a reconnect.
-    let attachment = registry.attach("idle-sess", 0).unwrap();
+    let attachment = registry.attach("idle-sess", 0, None).unwrap();
     drop(attachment);
 
     // Before grace elapses the session still exists.
@@ -488,7 +488,7 @@ async fn stalled_sse_stream_does_not_wedge_the_server_session() {
             }
         });
 
-        let attachment = registry.attach("stalled", 0).unwrap();
+        let attachment = registry.attach("stalled", 0, None).unwrap();
         let data = culvert::transport::reliable::Segment::Data {
             seq: 1,
             ack: 0,
