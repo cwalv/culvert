@@ -749,7 +749,9 @@ pub enum PushResult {
 
 /// Segments bound for the attached SSE stream go through `backlog`, handed to
 /// the stream only as it has room, so a slow down stream never stalls inbound
-/// segments, attaches or teardown.
+/// segments, attaches or teardown. Inbound segments are taken first: a down
+/// stream that always has room would otherwise leave them queued until
+/// `/push` refuses more.
 #[allow(clippy::too_many_arguments)]
 async fn server_pump(
     cfg: ReliableConfig,
@@ -795,6 +797,14 @@ async fn server_pump(
                 break;
             }
             () = deliver_tx.closed(), if !handler_done => handler_done = true,
+            incoming = segin_rx.recv() => match incoming {
+                None => break,
+                Some(bytes) => {
+                    if !handle_incoming(&mut endpoint, &bytes, &deliver_tx).await {
+                        handler_done = true;
+                    }
+                }
+            },
             permit = room(sink.clone().filter(|_| !backlog.is_empty())) => match permit {
                 Some(permit) => {
                     let segment = backlog.pop_front().expect("room is awaited only with a backlog");
@@ -845,14 +855,6 @@ async fn server_pump(
                         break;
                     }
                 },
-            },
-            incoming = segin_rx.recv() => match incoming {
-                None => break,
-                Some(bytes) => {
-                    if !handle_incoming(&mut endpoint, &bytes, &deliver_tx).await {
-                        handler_done = true;
-                    }
-                }
             },
         }
     }

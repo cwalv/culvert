@@ -111,6 +111,10 @@ pub struct SseConfig {
     /// authenticate at once; a `/poll` that would start one more gets `503`.
     /// Each lasts at most `session.handshake_timeout_ms` unauthenticated.
     pub max_unauthenticated_sessions: u32,
+    /// Client only: how long to wait before posting a `/push` again that
+    /// the server refused with `503` (its queue of inbound segments for the
+    /// session is full), in milliseconds. The link stays up meanwhile.
+    pub push_retry_ms: u64,
     /// Per-stream receive window advertised for a session over sse, in
     /// place of `mux.receive_window_bytes`, in bytes. A larger one lets
     /// parallel downloads overrun the server's `/push` queue while the
@@ -123,6 +127,7 @@ impl SseConfig {
     pub const DEFAULT: SseConfig = SseConfig {
         keepalive_interval_ms: 8_000,
         max_unauthenticated_sessions: 32,
+        push_retry_ms: 10,
         receive_window_bytes: 256 * 1024,
     };
 }
@@ -581,6 +586,7 @@ impl Config {
             "transport.sse.keepalive_interval_ms",
             self.transport.sse.keepalive_interval_ms,
         );
+        positive("transport.sse.push_retry_ms", tr.sse.push_retry_ms);
         positive("reliable.max_unacked_bytes", rel.max_unacked_bytes);
         positive("reliable.channel_capacity", rel.channel_capacity.into());
         positive(

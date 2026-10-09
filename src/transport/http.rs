@@ -115,6 +115,7 @@ pub struct HttpDialer {
     sid: String,
     setup_timeout: Duration,
     max_message: u32,
+    push_retry: Duration,
 }
 
 impl HttpDialer {
@@ -127,6 +128,7 @@ impl HttpDialer {
             sid: uuid::Uuid::new_v4().to_string(),
             setup_timeout: ms(cfg.transport.setup_timeout_ms),
             max_message: cfg.transport.max_message_bytes,
+            push_retry: ms(cfg.transport.sse.push_retry_ms),
         })
     }
 }
@@ -149,6 +151,7 @@ impl Dialer for HttpDialer {
         let sink = PushSink {
             http: self.http.clone(),
             push_url,
+            retry: self.push_retry,
         };
         Ok((Box::new(sink), Box::new(source)))
     }
@@ -158,20 +161,29 @@ impl Dialer for HttpDialer {
 struct PushSink {
     http: reqwest::Client,
     push_url: String,
+    retry: Duration,
 }
 
 #[async_trait]
 impl LinkSink for PushSink {
+    /// A `503` is the server's inbound queue for the session being full:
+    /// backpressure, so the same body goes again on the same link.
     async fn send(&mut self, segment: Vec<u8>) -> Result<()> {
-        self.http
-            .post(&self.push_url)
-            .body(segment)
-            .send()
-            .await
-            .context("POST /push")?
-            .error_for_status()
-            .context("/push status")?;
-        Ok(())
+        let body = Bytes::from(segment);
+        loop {
+            let resp = self
+                .http
+                .post(&self.push_url)
+                .body(body.clone())
+                .send()
+                .await
+                .context("POST /push")?;
+            if resp.status() != StatusCode::SERVICE_UNAVAILABLE {
+                resp.error_for_status().context("/push status")?;
+                return Ok(());
+            }
+            tokio::time::sleep(self.retry).await;
+        }
     }
 }
 

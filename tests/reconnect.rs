@@ -572,3 +572,50 @@ async fn stalled_sse_stream_does_not_wedge_the_server_session() {
     .await
     .expect("test timed out");
 }
+
+/// A down stream that always has room must not starve inbound segments: with
+/// the handler sending as fast as the stream drains, what the client pushes
+/// still reaches it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_busy_down_stream_does_not_starve_inbound_segments() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let (got_tx, mut got_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let registry = SessionRegistry::new(
+            ReliableConfig::DEFAULT,
+            MAX_UNAUTHENTICATED,
+            move |t: ServerTransport| {
+                let got_tx = got_tx.clone();
+                async move {
+                    let (mut sink, mut source) = Box::new(t).split();
+                    let flood = async { while sink.send(vec![0u8; 64]).await.is_ok() {} };
+                    let recv = async {
+                        while let Ok(Some(msg)) = source.recv().await {
+                            let _ = got_tx.send(msg);
+                        }
+                    };
+                    tokio::join!(flood, recv);
+                }
+            },
+        );
+        let mut attachment = registry.attach("busy", 0, None).unwrap();
+        let drain = tokio::spawn(async move { while attachment.sink_rx.recv().await.is_some() {} });
+        for seq in 1..=200u64 {
+            let data = culvert::transport::reliable::Segment::Data {
+                seq,
+                ack: 0,
+                payload: seq.to_be_bytes().to_vec(),
+            };
+            assert!(
+                matches!(registry.push("busy", data.encode()), PushResult::Ok),
+                "push {seq} refused"
+            );
+            let got = tokio::time::timeout(Duration::from_secs(5), got_rx.recv())
+                .await
+                .unwrap_or_else(|_| panic!("segment {seq} starved behind the down stream"));
+            assert_eq!(got.unwrap(), seq.to_be_bytes());
+        }
+        drain.abort();
+    })
+    .await
+    .expect("test timed out");
+}
