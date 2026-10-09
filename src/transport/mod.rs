@@ -50,33 +50,31 @@ impl Drop for AbortOnDrop {
     }
 }
 
+/// Whatever a transport's background tasks need to know it still has users;
+/// shared by its halves and dropped with the last of them.
+pub type Owner = Arc<dyn Send + Sync>;
+
 /// Channel-backed send half shared by every concrete transport.
 pub struct ChannelSink {
     tx: mpsc::Sender<Vec<u8>>,
-    _keepalive: Option<Arc<AbortOnDrop>>,
+    _owner: Option<Owner>,
 }
 
 /// Channel-backed receive half shared by every concrete transport.
 pub struct ChannelSource {
     rx: mpsc::Receiver<Vec<u8>>,
-    _keepalive: Option<Arc<AbortOnDrop>>,
+    _owner: Option<Owner>,
 }
 
 impl ChannelSink {
-    pub fn new(tx: mpsc::Sender<Vec<u8>>, keepalive: Option<Arc<AbortOnDrop>>) -> Self {
-        ChannelSink {
-            tx,
-            _keepalive: keepalive,
-        }
+    pub fn new(tx: mpsc::Sender<Vec<u8>>, owner: Option<Owner>) -> Self {
+        ChannelSink { tx, _owner: owner }
     }
 }
 
 impl ChannelSource {
-    pub fn new(rx: mpsc::Receiver<Vec<u8>>, keepalive: Option<Arc<AbortOnDrop>>) -> Self {
-        ChannelSource {
-            rx,
-            _keepalive: keepalive,
-        }
+    pub fn new(rx: mpsc::Receiver<Vec<u8>>, owner: Option<Owner>) -> Self {
+        ChannelSource { rx, _owner: owner }
     }
 }
 

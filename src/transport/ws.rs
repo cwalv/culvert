@@ -21,12 +21,17 @@
 //! `Pong` from any server, so the down direction carries traffic even from a
 //! server that sends no mux `Ping`.
 //!
+//! On either side the socket lives at most [`CLOSE_GRACE`] past the transport
+//! handle: long enough to flush what was queued and send a Close, never long
+//! enough for a silent or frozen peer to hold it open.
+//!
 //! **Server** (`ws_router`): an axum `GET /ws` route; each accepted connection
 //! is upgraded and handed to the session handler as a fresh
 //! `WsServerTransport`, run alongside `transport_router`'s `/poll`+`/push`
 //! routes so the server supports both transports simultaneously.
 
 use std::env;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -35,11 +40,11 @@ use async_trait::async_trait;
 use axum::extract::ws::{Message as AxumMessage, WebSocket, WebSocketUpgrade};
 use axum::routing::get;
 use axum::Router;
-use futures::stream::{SplitSink, SplitStream};
+use futures::stream::SplitSink;
 use futures::{SinkExt, StreamExt};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 use tokio_rustls::TlsConnector;
@@ -47,7 +52,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{client_async, WebSocketStream};
 use url::Url;
 
-use super::{ChannelSink, ChannelSource, Transport, TransportSink, TransportSource};
+use super::{ChannelSink, ChannelSource, Owner, Transport, TransportSink, TransportSource};
 
 /// WS ping period: under the ~10s egress-proxy silence cutoff.
 const PING_INTERVAL: Duration = Duration::from_secs(4);
@@ -55,6 +60,53 @@ const PING_INTERVAL: Duration = Duration::from_secs(4);
 /// Channel capacity between the pump tasks and the `Transport` handle,
 /// matching the other transports.
 const CHAN_CAP: usize = 64;
+
+/// How long a socket outlives its transport handle to flush and close.
+const CLOSE_GRACE: Duration = Duration::from_secs(2);
+
+/// Runs a socket's writer and reader until both finish, or until
+/// [`CLOSE_GRACE`] after `released` fires, then drops the socket.
+async fn run_socket(
+    writing: impl Future<Output = ()>,
+    reading: impl Future<Output = ()>,
+    released: oneshot::Receiver<()>,
+) {
+    let cutoff = async {
+        let _ = released.await;
+        tokio::time::sleep(CLOSE_GRACE).await;
+    };
+    tokio::select! {
+        _ = async { tokio::join!(writing, reading) } => {}
+        () = cutoff => {}
+    }
+}
+
+/// Forwards inbound binary frames upward until the socket ends or the
+/// transport handle is gone. Other frame types are not transport messages.
+async fn read_frames<S, M, E>(
+    mut read: S,
+    deliver_tx: mpsc::Sender<Vec<u8>>,
+    binary: impl Fn(M) -> Option<Vec<u8>>,
+) where
+    S: futures::Stream<Item = Result<M, E>> + Unpin,
+{
+    loop {
+        let msg = tokio::select! {
+            msg = read.next() => msg,
+            () = deliver_tx.closed() => return,
+        };
+        match msg {
+            Some(Ok(msg)) => {
+                if let Some(bytes) = binary(msg) {
+                    if deliver_tx.send(bytes).await.is_err() {
+                        return;
+                    }
+                }
+            }
+            Some(Err(_)) | None => return,
+        }
+    }
+}
 
 /// A type-erased async byte stream: either a bare TCP socket (`ws://`, tests
 /// only) or a TLS stream over one (`wss://`, direct or proxied).
@@ -66,17 +118,10 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncStream for T {}
 // ---------------------------------------------------------------------------
 
 /// Full-duplex client transport over a single WebSocket connection.
-///
-/// Unlike `HttpClientTransport`'s reliable pump, the writer/reader tasks here
-/// are not tied to this handle's `Drop` with a forceful abort: dropping the
-/// handle drops `outbound_tx`, so the writer drains whatever is already
-/// queued, sends a WS Close, and exits — which in turn makes the peer close
-/// its side, ending the reader. An abort-on-drop would risk discarding a
-/// just-sent message that hadn't reached the socket yet (this is exactly how
-/// `ServerTransport` in `reliable.rs` behaves: no task-lifetime field at all).
 pub struct WsClientTransport {
     outbound_tx: mpsc::Sender<Vec<u8>>,
     deliver_rx: mpsc::Receiver<Vec<u8>>,
+    owner: Owner,
 }
 
 impl WsClientTransport {
@@ -100,11 +145,20 @@ impl WsClientTransport {
         let (write, read) = ws.split();
         let (outbound_tx, outbound_rx) = mpsc::channel::<Vec<u8>>(CHAN_CAP);
         let (deliver_tx, deliver_rx) = mpsc::channel::<Vec<u8>>(CHAN_CAP);
-        tokio::spawn(client_writer(write, outbound_rx));
-        tokio::spawn(client_reader(read, deliver_tx));
+        let (owner, released) = oneshot::channel::<()>();
+        let reading = read_frames(read, deliver_tx, |msg| match msg {
+            Message::Binary(bytes) => Some(bytes.to_vec()),
+            _ => None,
+        });
+        tokio::spawn(run_socket(
+            client_writer(write, outbound_rx),
+            reading,
+            released,
+        ));
         WsClientTransport {
             outbound_tx,
             deliver_rx,
+            owner: Arc::new(owner),
         }
     }
 }
@@ -126,10 +180,11 @@ impl Transport for WsClientTransport {
         let WsClientTransport {
             outbound_tx,
             deliver_rx,
+            owner,
         } = *self;
         (
-            Box::new(ChannelSink::new(outbound_tx, None)),
-            Box::new(ChannelSource::new(deliver_rx, None)),
+            Box::new(ChannelSink::new(outbound_tx, Some(owner.clone()))),
+            Box::new(ChannelSource::new(deliver_rx, Some(owner))),
         )
     }
 }
@@ -165,28 +220,6 @@ async fn client_writer<S>(
                     }
                 }
             }
-        }
-    }
-}
-
-/// Forwards inbound binary frames upward; drops other frame types (Ping/Pong
-/// are answered automatically at the protocol level; Text/Close are not
-/// transport messages) and ends the pump on close or error.
-async fn client_reader<S>(
-    mut read: SplitStream<WebSocketStream<S>>,
-    deliver_tx: mpsc::Sender<Vec<u8>>,
-) where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    while let Some(msg) = read.next().await {
-        match msg {
-            Ok(Message::Binary(bytes)) => {
-                if deliver_tx.send(bytes.to_vec()).await.is_err() {
-                    return;
-                }
-            }
-            Ok(_) => continue,
-            Err(_) => return,
         }
     }
 }
@@ -345,13 +378,11 @@ where
     )
 }
 
-/// The handler-facing per-connection transport for one `/ws` session. Like
-/// [`WsClientTransport`], the writer/reader tasks are not abort-on-drop: they
-/// drain and close gracefully so a reply enqueued right before the handler
-/// returns still reaches the socket.
+/// The handler-facing per-connection transport for one `/ws` session.
 pub struct WsServerTransport {
     outbound_tx: mpsc::Sender<Vec<u8>>,
     deliver_rx: mpsc::Receiver<Vec<u8>>,
+    owner: Owner,
 }
 
 impl WsServerTransport {
@@ -359,11 +390,20 @@ impl WsServerTransport {
         let (write, read) = socket.split();
         let (outbound_tx, outbound_rx) = mpsc::channel::<Vec<u8>>(CHAN_CAP);
         let (deliver_tx, deliver_rx) = mpsc::channel::<Vec<u8>>(CHAN_CAP);
-        tokio::spawn(server_writer(write, outbound_rx));
-        tokio::spawn(server_reader(read, deliver_tx));
+        let (owner, released) = oneshot::channel::<()>();
+        let reading = read_frames(read, deliver_tx, |msg| match msg {
+            AxumMessage::Binary(bytes) => Some(bytes.to_vec()),
+            _ => None,
+        });
+        tokio::spawn(run_socket(
+            server_writer(write, outbound_rx),
+            reading,
+            released,
+        ));
         WsServerTransport {
             outbound_tx,
             deliver_rx,
+            owner: Arc::new(owner),
         }
     }
 }
@@ -385,10 +425,11 @@ impl Transport for WsServerTransport {
         let WsServerTransport {
             outbound_tx,
             deliver_rx,
+            owner,
         } = *self;
         (
-            Box::new(ChannelSink::new(outbound_tx, None)),
-            Box::new(ChannelSource::new(deliver_rx, None)),
+            Box::new(ChannelSink::new(outbound_tx, Some(owner.clone()))),
+            Box::new(ChannelSource::new(deliver_rx, Some(owner))),
         )
     }
 }
@@ -408,22 +449,6 @@ async fn server_writer(
         }
     }
     let _ = write.close().await; // transport handle dropped
-}
-
-/// Forwards inbound binary frames upward (Ping/Pong are answered
-/// automatically by axum; Text/Close are not transport messages).
-async fn server_reader(mut read: SplitStream<WebSocket>, deliver_tx: mpsc::Sender<Vec<u8>>) {
-    while let Some(msg) = read.next().await {
-        match msg {
-            Ok(AxumMessage::Binary(bytes)) => {
-                if deliver_tx.send(bytes.to_vec()).await.is_err() {
-                    return;
-                }
-            }
-            Ok(_) => continue,
-            Err(_) => return,
-        }
-    }
 }
 
 #[cfg(test)]
@@ -473,5 +498,51 @@ mod tests {
         chan.send(b"hi over ws").await.unwrap();
         let reply = chan.recv().await.unwrap().unwrap();
         assert_eq!(reply, b"echo:hi over ws");
+    }
+
+    /// Reads raw bytes off `tcp` (below the WebSocket layer, so nothing is
+    /// ever answered) until it closes; panics if it is still open after `within`.
+    async fn expect_tcp_closed(tcp: &TcpStream, within: Duration) {
+        let deadline = tokio::time::Instant::now() + within;
+        let mut buf = [0u8; 1024];
+        loop {
+            tokio::time::timeout_at(deadline, tcp.readable())
+                .await
+                .unwrap_or_else(|_| panic!("socket still open {within:?} after release"))
+                .unwrap();
+            match tcp.try_read(&mut buf) {
+                Ok(0) => return,
+                Ok(_) => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(_) => return,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn client_socket_closes_after_release_even_if_the_server_never_answers() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            tokio_tungstenite::accept_async(tcp).await.unwrap()
+        });
+        let client = WsClientTransport::connect(&format!("http://{addr}"))
+            .await
+            .unwrap();
+        let frozen = server.await.unwrap();
+        drop(client);
+        expect_tcp_closed(frozen.get_ref(), CLOSE_GRACE + Duration::from_secs(3)).await;
+    }
+
+    #[tokio::test]
+    async fn server_socket_closes_after_release_even_if_the_client_never_answers() {
+        let router = ws_router(|t: WsServerTransport| async move { drop(t) });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let (frozen, _) = client_async(format!("ws://{addr}/ws"), tcp).await.unwrap();
+        expect_tcp_closed(frozen.get_ref(), CLOSE_GRACE + Duration::from_secs(3)).await;
     }
 }
