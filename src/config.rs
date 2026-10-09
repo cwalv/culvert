@@ -202,6 +202,11 @@ pub struct MuxConfig {
     /// peer buffers whatever arrives and returns credit on every read.
     #[schemars(extend("x-culvert-peer-coupled" = "an older peer buffers up to this much per stream in memory, unbounded on its side"))]
     pub unadvertised_window_bytes: u32,
+    /// Most of one stream's outgoing data queued here ahead of the
+    /// transport, in bytes; at least `mux.max_chunk_bytes`. Every frame of
+    /// the session, a new stream's `Open` included, waits behind this much
+    /// per busy stream on a link slower than the sender.
+    pub send_queue_bytes: u32,
 }
 
 impl MuxConfig {
@@ -212,6 +217,7 @@ impl MuxConfig {
         receive_window_bytes: 2 * 1024 * 1024,
         credit_batch_bytes: 3 * 16 * 1024,
         unadvertised_window_bytes: 256 * 1024,
+        send_queue_bytes: 2 * 16 * 1024,
     };
 }
 
@@ -467,6 +473,12 @@ impl Config {
             errors.push(format!(
                 "mux.dead_peer_timeout_ms ({}) must exceed 2 x mux.keepalive_interval_ms ({})",
                 mux.dead_peer_timeout_ms, mux.keepalive_interval_ms
+            ));
+        }
+        if mux.send_queue_bytes < mux.max_chunk_bytes {
+            errors.push(format!(
+                "mux.send_queue_bytes ({}) must be at least mux.max_chunk_bytes ({})",
+                mux.send_queue_bytes, mux.max_chunk_bytes
             ));
         }
         if mux.max_chunk_bytes > MAX_CHUNK_LIMIT {
@@ -741,6 +753,17 @@ mod tests {
         let msg = format!("{:#}", cfg.validate().unwrap_err());
         assert!(msg.contains("mux.dead_peer_timeout_ms"), "{msg}");
         assert!(msg.contains("mux.keepalive_interval_ms"), "{msg}");
+    }
+
+    #[test]
+    fn a_send_queue_below_one_chunk_is_rejected() {
+        let mut cfg = Config::default();
+        cfg.mux.send_queue_bytes = cfg.mux.max_chunk_bytes - 1;
+        let msg = format!("{:#}", cfg.validate().unwrap_err());
+        assert!(msg.contains("mux.send_queue_bytes"), "{msg}");
+        assert!(msg.contains("mux.max_chunk_bytes"), "{msg}");
+        cfg.mux.send_queue_bytes = cfg.mux.max_chunk_bytes;
+        assert!(cfg.validate().unwrap().is_empty());
     }
 
     #[test]

@@ -42,5 +42,5 @@ name = "bench_harness"
 harness = false
 
 [dev-dependencies]
-tokio = { version = "1", features = ["process", "io-std", "signal"] }
+tokio = { version = "1", features = ["process", "io-std", "signal", "test-util"] }
 libc = "0.2"

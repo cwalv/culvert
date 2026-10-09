@@ -24,6 +24,9 @@
 //! reader dispatches incoming frames, and a pinger feeds `Ping` into the queue.
 //! A slow outbound send never stalls inbound processing, so inbound `Credit`
 //! keeps unblocking writers (no head-of-line blocking between directions).
+//! Each stream queues at most [`MuxConfig::send_queue_bytes`] of `Data` ahead
+//! of the writer, so every frame waits behind a few chunks per busy stream
+//! rather than behind their windows.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -35,7 +38,7 @@ use std::task::{ready, Context as TaskContext, Poll};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::{mpsc, watch, Mutex as AsyncMutex, Semaphore};
+use tokio::sync::{mpsc, watch, Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 
 use crate::config::{ms, MuxConfig};
@@ -43,6 +46,24 @@ use crate::proto::{Frame, StreamId};
 use crate::secure::{SecureChannel, SecureReader, SecureWriter};
 
 type Inbound = io::Result<Vec<u8>>;
+
+/// A frame for the writer, holding its stream's send-queue room until it is
+/// on the transport.
+struct Outgoing {
+    frame: Frame,
+    _queued: Option<OwnedSemaphorePermit>,
+}
+
+impl From<Frame> for Outgoing {
+    fn from(frame: Frame) -> Self {
+        Outgoing {
+            frame,
+            _queued: None,
+        }
+    }
+}
+
+type WriteTx = mpsc::UnboundedSender<Outgoing>;
 
 /// What the peer announced about itself in its handshake.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,6 +136,7 @@ struct Table {
     streams: HashMap<StreamId, StreamHandle>,
     down: watch::Sender<bool>,
     send_window: usize,
+    send_queue: usize,
     receiving: Receiving,
 }
 
@@ -125,6 +147,7 @@ impl Table {
             streams: HashMap::new(),
             down: watch::Sender::new(false),
             send_window: send_window as usize,
+            send_queue: cfg.send_queue_bytes.max(cfg.max_chunk_bytes) as usize,
             receiving: Receiving {
                 window: peer.window.map(|_| cfg.receive_window_bytes as usize),
                 batch: cfg.credit_batch_bytes as usize,
@@ -147,6 +170,7 @@ impl Table {
         self.streams.insert(id, handle);
         Registered {
             send_credit,
+            send_queue: Arc::new(Semaphore::new(self.send_queue)),
             outstanding,
             inbound_rx,
             receiving: self.receiving,
@@ -163,6 +187,7 @@ impl Table {
 
 struct Registered {
     send_credit: Arc<Semaphore>,
+    send_queue: Arc<Semaphore>,
     outstanding: Arc<AtomicUsize>,
     inbound_rx: mpsc::UnboundedReceiver<Inbound>,
     receiving: Receiving,
@@ -178,8 +203,10 @@ fn tunnel_down() -> io::Error {
 /// so it can be used directly with `tokio::io::copy_bidirectional`.
 pub struct Stream {
     id: StreamId,
-    write_tx: mpsc::UnboundedSender<Frame>,
+    write_tx: WriteTx,
     send_credit: Arc<Semaphore>,
+    /// Room for this stream's `Data` between here and the transport.
+    send_queue: Arc<Semaphore>,
     inbound_rx: mpsc::UnboundedReceiver<Inbound>,
     read_buf: Vec<u8>,
     read_pos: usize,
@@ -199,7 +226,7 @@ pub struct Stream {
 impl Stream {
     fn new(
         id: StreamId,
-        write_tx: mpsc::UnboundedSender<Frame>,
+        write_tx: WriteTx,
         table: SharedTable,
         max_chunk: usize,
     ) -> Self {
@@ -208,6 +235,7 @@ impl Stream {
             id,
             write_tx,
             send_credit: registered.send_credit,
+            send_queue: registered.send_queue,
             inbound_rx: registered.inbound_rx,
             read_buf: Vec::new(),
             read_pos: 0,
@@ -228,10 +256,11 @@ impl Stream {
 
     fn send_close_frame(&mut self) {
         if !self.write_close_sent {
-            let _ = self.write_tx.send(Frame::Close {
+            let close = Frame::Close {
                 id: self.id,
                 error: None,
-            });
+            };
+            let _ = self.write_tx.send(close.into());
             self.write_close_sent = true;
         }
     }
@@ -243,10 +272,11 @@ impl Stream {
             return;
         }
         self.outstanding.fetch_sub(self.consumed, Ordering::AcqRel);
-        let _ = self.write_tx.send(Frame::Credit {
+        let credit = Frame::Credit {
             id: self.id,
             bytes: self.consumed as u32,
-        });
+        };
+        let _ = self.write_tx.send(credit.into());
         self.consumed = 0;
     }
 }
@@ -319,6 +349,7 @@ impl AsyncWrite for Stream {
             let mut chunk = buf[..buf.len().min(self.max_chunk)].to_vec();
             let id = self.id;
             let credit = self.send_credit.clone();
+            let send_queue = self.send_queue.clone();
             let write_tx = self.write_tx.clone();
             self.write_fut = Some(Box::pin(async move {
                 // Waiting here until the peer grants credit IS the
@@ -334,9 +365,20 @@ impl AsyncWrite for Stream {
                 }
                 chunk.truncate(1 + more);
                 let n = chunk.len();
-                write_tx
-                    .send(Frame::Data { id, bytes: chunk })
-                    .map_err(|_| tunnel_down())?;
+                // Taken without awaiting when there is room, so the queue
+                // costs a busy writer no extra cooperative yields.
+                let queued = match send_queue.clone().try_acquire_many_owned(n as u32) {
+                    Ok(queued) => queued,
+                    Err(_) => send_queue
+                        .acquire_many_owned(n as u32)
+                        .await
+                        .map_err(|_| tunnel_down())?,
+                };
+                let data = Outgoing {
+                    frame: Frame::Data { id, bytes: chunk },
+                    _queued: Some(queued),
+                };
+                write_tx.send(data).map_err(|_| tunnel_down())?;
                 Ok(n)
             }));
         }
@@ -359,7 +401,7 @@ impl AsyncWrite for Stream {
 /// peer falls silent past [`MuxConfig::dead_peer_timeout_ms`], or [`Mux::close`] is called.
 /// Going down fails every stream (open or opened later) and ends `accept`.
 pub struct Mux {
-    write_tx: mpsc::UnboundedSender<Frame>,
+    write_tx: WriteTx,
     next_id: AtomicU32,
     table: SharedTable,
     accept_rx: AsyncMutex<mpsc::UnboundedReceiver<(String, Stream)>>,
@@ -414,10 +456,11 @@ impl Mux {
             self.table.clone(),
             self.max_chunk,
         );
-        let _ = self.write_tx.send(Frame::Open {
+        let open = Frame::Open {
             id,
             dial: dial.into(),
-        });
+        };
+        let _ = self.write_tx.send(open.into());
         stream
     }
 
@@ -453,8 +496,8 @@ impl Mux {
 #[allow(clippy::too_many_arguments)]
 async fn drive(
     secure: SecureChannel,
-    write_rx: mpsc::UnboundedReceiver<Frame>,
-    write_tx: mpsc::UnboundedSender<Frame>,
+    write_rx: mpsc::UnboundedReceiver<Outgoing>,
+    write_tx: WriteTx,
     table: SharedTable,
     accept_tx: mpsc::UnboundedSender<(String, Stream)>,
     ping_interval: Duration,
@@ -475,22 +518,22 @@ async fn drive(
 /// message. Being the sole writer, it can never interleave partial frames.
 async fn write_loop(
     mut writer: SecureWriter,
-    mut write_rx: mpsc::UnboundedReceiver<Frame>,
+    mut write_rx: mpsc::UnboundedReceiver<Outgoing>,
 ) -> String {
-    while let Some(frame) = write_rx.recv().await {
-        if let Err(e) = writer.send(&frame.encode()).await {
+    while let Some(out) = write_rx.recv().await {
+        if let Err(e) = writer.send(&out.frame.encode()).await {
             return format!("send failed: {e:#}");
         }
     }
     "frame queue closed".into()
 }
 
-async fn ping_loop(write_tx: &mpsc::UnboundedSender<Frame>, interval: Duration) -> String {
+async fn ping_loop(write_tx: &WriteTx, interval: Duration) -> String {
     let mut tick = tokio::time::interval(interval);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tick.tick().await;
-        if write_tx.send(Frame::Ping).is_err() {
+        if write_tx.send(Frame::Ping.into()).is_err() {
             return "frame queue closed".into();
         }
     }
@@ -504,7 +547,7 @@ async fn read_loop(
     mut reader: SecureReader,
     table: &SharedTable,
     accept_tx: &mpsc::UnboundedSender<(String, Stream)>,
-    write_tx: &mpsc::UnboundedSender<Frame>,
+    write_tx: &WriteTx,
     deadline: Option<Duration>,
     max_chunk: usize,
 ) -> String {

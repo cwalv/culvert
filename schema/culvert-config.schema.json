@@ -44,7 +44,8 @@
         "max_chunk_bytes": 16384,
         "receive_window_bytes": 2097152,
         "credit_batch_bytes": 49152,
-        "unadvertised_window_bytes": 262144
+        "unadvertised_window_bytes": 262144,
+        "send_queue_bytes": 32768
       }
     },
     "session": {
@@ -300,6 +301,13 @@
           "description": "Send window per stream toward a peer whose handshake advertises no receive window (a build from before advertising), in bytes. Such a peer buffers whatever arrives and returns credit on every read. Default: 262144. Coupled to the peer: an older peer buffers up to this much per stream in memory, unbounded on its side.",
           "default": 262144,
           "x-culvert-peer-coupled": "an older peer buffers up to this much per stream in memory, unbounded on its side"
+        },
+        "send_queue_bytes": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "description": "Most of one stream's outgoing data queued here ahead of the transport, in bytes; at least `mux.max_chunk_bytes`. Every frame of the session, a new stream's `Open` included, waits behind this much per busy stream on a link slower than the sender. Default: 32768. Each side may set its own value.",
+          "default": 32768
         }
       },
       "description": "The stream multiplexer: liveness and per-stream flow control."

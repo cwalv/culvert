@@ -314,3 +314,126 @@ async fn the_window_we_advertise_follows_the_transport() {
         tuning.mux.receive_window_bytes
     );
 }
+
+/// A link that carries `RATE` bytes per second each way.
+struct Paced(Box<dyn Transport>);
+struct PacedSink(Box<dyn TransportSink>);
+
+const RATE: f64 = 4_000_000.0;
+
+fn pace(len: usize) -> Duration {
+    Duration::from_secs_f64(len as f64 / RATE)
+}
+
+#[async_trait]
+impl Transport for Paced {
+    async fn send(&mut self, msg: Vec<u8>) -> Result<()> {
+        tokio::time::sleep(pace(msg.len())).await;
+        self.0.send(msg).await
+    }
+    async fn recv(&mut self) -> Result<Option<Vec<u8>>> {
+        self.0.recv().await
+    }
+    fn split(self: Box<Self>) -> (Box<dyn TransportSink>, Box<dyn TransportSource>) {
+        let (sink, source) = self.0.split();
+        (Box::new(PacedSink(sink)), source)
+    }
+    fn name(&self) -> &'static str {
+        "ws"
+    }
+}
+
+#[async_trait]
+impl TransportSink for PacedSink {
+    async fn send(&mut self, msg: Vec<u8>) -> Result<()> {
+        tokio::time::sleep(pace(msg.len())).await;
+        self.0.send(msg).await
+    }
+}
+
+/// Two sessions of this build on the defaults over a paced link.
+async fn paced_pair() -> (Arc<Mux>, Arc<Mux>) {
+    let a = keys::generate().unwrap();
+    let b = keys::generate().unwrap();
+    let policy = Arc::new(DialPolicy::parse(&[]).unwrap());
+    let cfg = |ours: &[u8], theirs: &[u8]| {
+        SessionConfig::new(
+            ours.to_vec(),
+            theirs.to_vec(),
+            vec![],
+            policy.clone(),
+            Config::default(),
+        )
+    };
+    let (ca, cb) = (cfg(&a.private, &b.public), cfg(&b.private, &a.public));
+    let (ta, tb) = mem::duplex();
+    let (ma, mb) = tokio::join!(
+        session::establish(Box::new(Paced(Box::new(ta))), &ca, Role::Initiator),
+        session::establish(Box::new(Paced(Box::new(tb))), &cb, Role::Responder),
+    );
+    (ma.unwrap(), mb.unwrap())
+}
+
+/// Saturated streams keep the link full, yet a new stream's round trip
+/// waits behind a few chunks of theirs, not behind their windows.
+#[tokio::test(start_paused = true)]
+async fn a_new_stream_is_not_queued_behind_bulk_windows() {
+    const BULK: usize = 4;
+    let (ours, theirs) = paced_pair().await;
+    let server = tokio::spawn(async move {
+        while let Some((dial, mut stream)) = theirs.accept().await {
+            tokio::spawn(async move {
+                if dial == "bulk" {
+                    let chunk = vec![7u8; 64 * 1024];
+                    while stream.write_all(&chunk).await.is_ok() {}
+                } else {
+                    let mut byte = [0u8; 1];
+                    while stream.read_exact(&mut byte).await.is_ok() {
+                        if stream.write_all(&byte).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let received = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    for _ in 0..BULK {
+        let mut stream = ours.open("bulk").await;
+        let received = received.clone();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 64 * 1024];
+            while let Ok(n @ 1..) = stream.read(&mut buf).await {
+                received.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+    }
+
+    let saturated = Duration::from_secs(2);
+    tokio::time::sleep(saturated).await;
+    let moved = received.load(std::sync::atomic::Ordering::Relaxed) as f64;
+    // The timer's 1 ms resolution holds a 16 KiB frame for 5 ms, about
+    // 80% of `RATE`.
+    assert!(
+        moved > 0.7 * RATE * saturated.as_secs_f64(),
+        "the bulk streams moved only {moved} bytes in {saturated:?}"
+    );
+
+    let started = tokio::time::Instant::now();
+    let mut probe = ours.open("probe").await;
+    probe.write_all(b"x").await.unwrap();
+    let mut byte = [0u8; 1];
+    timeout(BOUND, probe.read_exact(&mut byte))
+        .await
+        .expect("the probe's round trip hung")
+        .unwrap();
+    let waited = started.elapsed();
+    let windows = pace(BULK * MuxConfig::DEFAULT.receive_window_bytes as usize);
+    assert!(
+        waited < windows / 8,
+        "a new stream's round trip took {waited:?} behind {BULK} saturated streams \
+         ({windows:?} drains their windows)"
+    );
+    ours.close();
+    server.abort();
+}

@@ -164,7 +164,10 @@ ws echo p50 82 ms -> 0.21 ms; ws tunnel start to first byte 90 -> 8.6 ms;
 100 MB over ws 110-123 -> 300-312 MB/s at 0.77 against 1.6 CPU-s per 100 MB;
 16 parallel 10 MB GETs over ws 170 -> 530 MB/s; 100 MB over sse 81-83 ->
 186-287 MB/s, and 16 parallel over sse pass 5 of 5 at 303 MB/s; at 40 ms RTT
-a 10 MB ws GET runs at 43 MB/s (from 4.7).
+a 10 MB ws GET runs at 43 MB/s (from 4.7). Bounding each stream's send
+queue (against 9c06f17, same runs): 100 MB over ws 306-309 -> 445-492 MB/s,
+16 parallel over ws 492 -> 658 MB/s with peak RSS 58 -> 16 MB per process,
+sse within its run-to-run range (fwd 285 -> 274, 16 parallel 309 -> 296).
 
 Baseline at 211caf6 (24-core host, 5 reps), the numbers a change should move:
 - **ws Nagle stall**: 200 B echo p50 82 ms over ws (sse 0.42 ms, chisel
@@ -261,7 +264,13 @@ Baseline at 211caf6 (24-core host, 5 reps), the numbers a change should move:
    local socket or more than half the window is outstanding. A peer that
    advertises no window (every build before the field) keeps the old
    contract: it is sent `mux.unadvertised_window_bytes` (256 KiB), credited on
-   every read, and not bounded. Forwarded connections copy through
+   every read, and not bounded. Each stream queues at most
+   `mux.send_queue_bytes` (32 KiB) of `Data` ahead of the writer, so every
+   frame (a new stream's `Open` and reply, `Credit`, `Ping`) waits behind a
+   few chunks per busy stream rather than behind their windows: with 4
+   streams saturating a 4 MB/s link (`tests/flow_control.rs`), a new
+   stream's round trip takes 43 ms (2.5 s with the queue unbounded).
+   Forwarded connections copy through
    `forward.copy_buffer_bytes` (64 KiB) buffers, and every TCP socket a
    session opens or accepts sets `TCP_NODELAY` (`transport.tcp_nodelay`,
    `forward.tcp_nodelay`). Stream handles are `AsyncRead + AsyncWrite` so the
@@ -410,9 +419,8 @@ Known gaps before production-hardening (none block a first real run):
 - **Flow control toward older builds** stays as it was: a peer that
   advertises no window is credited on every read and its inbound queue is
   not bounded (it never read our window, so it cannot be held to it).
-- **Memory grows with the window**: a stream can hold a window in the
-  receiver's queue and another in the sender's frame queue, so 16 saturated
-  ws streams peak at ~60 MB RSS per process (15 MB with 256 KiB windows).
+- **Memory grows with the window**: a stream whose local reader stalls
+  holds up to its window (2 MiB over ws) in the receiver's queue.
 - **Dead-peer detection needs both ends current**: pre-liveness builds (up to
   13a38ed, including the cell's b394fb3 client) send no liveness bit and no mux
   `Ping`, so neither side arms a deadline against them. Mixed versions keep
