@@ -167,7 +167,7 @@ URL dialed on the client. A session's end, or a stream's failure, carries a
 `setup_failed`, `forward_failed`, `closed`, `stopped`; for streams
 `tunnel_down`, `io_error`, `dial_failed`, `not_allowed`, `bad_spec`. Every
 refused attempt is an event, though the log line about refusals is
-throttled. Forwarded connections the probe opens emit none.
+throttled. Idle forward probes emit none.
 
 With `[events.otlp] endpoint = "http://127.0.0.1:4318/v1/logs"` the same
 events also go as OTLP/HTTP JSON log records to that collector, batched, and
