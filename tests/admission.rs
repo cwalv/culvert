@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
+use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::task::JoinHandle;
 use tokio::time::{timeout, Instant};
 use tracing::Instrument;
@@ -17,6 +18,7 @@ use tracing::Instrument;
 use culvert::cli::TransportKind;
 use culvert::config::{ms, Config, MuxConfig};
 use culvert::connect;
+use culvert::events::{Event, Kind as EventKind};
 use culvert::faultproxy::FaultProxy;
 use culvert::forward::{Endpoint, Forward};
 use culvert::hello::{Hello, Record, SessionRole, PROTOCOL};
@@ -699,44 +701,59 @@ fn dialer(fx: &Fixture, echo: &Path) -> SessionConfig {
     cfg
 }
 
-/// The newcomer binds the server's forward only once the session it replaces
-/// has let go of it; a newcomer that bound first would fail on the bind.
-async fn assert_handed_over(listen: &str, newcomer: &JoinHandle<anyhow::Result<()>>, logs: &Logs) {
+/// Waits for the server's forward to be bound for the process.
+async fn bound_once(events: &mut UnboundedReceiver<Event>) {
+    timeout(BOUND, async {
+        while events.recv().await.expect("no events").event != EventKind::ForwardBound {}
+    })
+    .await
+    .expect("the server's forward was never bound");
+}
+
+/// A new connection to the server's forward goes to the newcomer's session,
+/// and the forward's listener, bound once for the process, was neither
+/// released nor bound again across the takeover.
+async fn assert_handed_over(
+    listen: &str,
+    newcomer: &JoinHandle<anyhow::Result<()>>,
+    events: &mut UnboundedReceiver<Event>,
+) {
     let mut fresh = connect_tcp(listen).await;
     assert_echo(&mut fresh, b"via the newcomer").await;
     assert!(!newcomer.is_finished(), "the newcomer's session ended");
-    assert!(
-        logs.matching(&["did not release"]).is_empty(),
-        "{:#?}",
-        logs.lines()
-    );
-    assert!(
-        logs.matching(&["forward listen side"]).is_empty(),
-        "{:#?}",
-        logs.lines()
-    );
+    while let Ok(e) = events.try_recv() {
+        assert!(
+            !matches!(
+                e.event,
+                EventKind::ForwardBound | EventKind::ForwardUnbound | EventKind::ForwardBindFailed
+            ),
+            "{e:#?}"
+        );
+    }
 }
 
 #[tokio::test]
 async fn take_over_hands_the_servers_forward_to_the_newcomer() {
-    let logs = Logs::capture();
     timeout(TEST_TIMEOUT, async {
         let fx = Fixture::new("handoff");
         let echo = fx.path("echo.sock");
         let _echo = echo_server(&echo);
         let listen = free_tcp();
-        let server = spawn_server(tcp_forward_server(&fx, &listen, &echo)).await;
+        let server_cfg = tcp_forward_server(&fx, &listen, &echo);
+        let mut events = server_cfg.events.subscribe();
+        let server = spawn_server(server_cfg).await;
         let url = format!("http://{server}");
 
         let a = dial_loop(url.clone(), TransportKind::Ws, dialer(&fx, &echo), "A");
         let mut old = connect_tcp(&listen).await;
         assert_echo(&mut old, b"via the first session").await;
+        bound_once(&mut events).await;
 
         let mut b_cfg = dialer(&fx, &echo);
         b_cfg.tuning.session.take_over = true;
         let b = spawn_client(url, Kind::Ws, b_cfg);
         assert_closed(&mut old, BOUND).await;
-        assert_handed_over(&listen, &b, &logs).await;
+        assert_handed_over(&listen, &b, &mut events).await;
         a.abort();
         b.abort();
     })
@@ -759,6 +776,7 @@ async fn a_reconnect_of_the_same_client_takes_the_servers_forward_back() {
         let listen = free_tcp();
         let mut server_cfg = tcp_forward_server(&fx, &listen, &echo);
         server_cfg.tuning.mux = slow;
+        let mut events = server_cfg.events.subscribe();
         let server = spawn_server(server_cfg).await;
         let mut a_cfg = dialer(&fx, &echo);
         a_cfg.tuning.mux = slow;
@@ -767,11 +785,12 @@ async fn a_reconnect_of_the_same_client_takes_the_servers_forward_back() {
         let lost = spawn_client(proxy.url(), Kind::Ws, a_cfg.clone());
         let mut old = connect_tcp(&listen).await;
         assert_echo(&mut old, b"via the first session").await;
+        bound_once(&mut events).await;
         proxy.freeze();
 
         let again = spawn_client(format!("http://{server}"), Kind::Ws, a_cfg);
         assert_closed(&mut old, BOUND).await;
-        assert_handed_over(&listen, &again, &logs).await;
+        assert_handed_over(&listen, &again, &mut events).await;
         assert_eq!(
             logs.matching(&["replaced a lost one", "same client"]).len(),
             1
@@ -783,11 +802,10 @@ async fn a_reconnect_of_the_same_client_takes_the_servers_forward_back() {
     .expect("test timed out");
 }
 
-/// A session taken over while its link is stalled under a backlog lets go of
-/// the server's forward at once; telling its client why waits behind the
-/// backlog, and the newcomer does not.
+/// New connections to the server's forward go to the newcomer's session at
+/// once, though telling the stalled incumbent why waits behind its backlog.
 #[tokio::test]
-async fn a_stalled_incumbent_releases_its_forward_before_its_bye_drains() {
+async fn a_newcomer_gets_new_connections_while_a_stalled_incumbents_bye_drains() {
     let logs = Logs::capture();
     timeout(TEST_TIMEOUT, async {
         let fx = Fixture::new("stalled");
@@ -802,6 +820,7 @@ async fn a_stalled_incumbent_releases_its_forward_before_its_bye_drains() {
         let mut server_cfg = tcp_forward_server(&fx, &listen, &echo);
         server_cfg.tuning.mux = slow;
         server_cfg.tuning.session.takeover_timeout_ms = 1_000;
+        let mut events = server_cfg.events.subscribe();
         let server = spawn_server(server_cfg).await;
 
         let window = 256 * 1024 * 1024;
@@ -814,6 +833,7 @@ async fn a_stalled_incumbent_releases_its_forward_before_its_bye_drains() {
         let a = spawn_client(proxy.url(), Kind::Ws, a_cfg);
         let mut old = connect_tcp(&listen).await;
         assert_echo(&mut old, b"via the first session").await;
+        bound_once(&mut events).await;
         proxy.freeze();
 
         let (_rd, mut wr) = old.into_split();
@@ -856,7 +876,7 @@ async fn a_stalled_incumbent_releases_its_forward_before_its_bye_drains() {
         })
         .await
         .unwrap_or_else(|_| panic!("the newcomer was not admitted: {:#?}", logs.lines()));
-        assert_handed_over(&listen, &b, &logs).await;
+        assert_handed_over(&listen, &b, &mut events).await;
         assert_eq!(logs.matching(&["is taken over by"]).len(), 1);
         pump.abort();
         a.abort();

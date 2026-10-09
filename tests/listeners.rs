@@ -397,3 +397,42 @@ async fn a_refused_client_lets_go_of_its_tcp_forward() {
     .await
     .expect("test timed out");
 }
+
+/// A client that lets go of a unix path another client on this host has
+/// since bound there leaves that client's socket file alone.
+#[tokio::test]
+async fn a_bumped_client_leaves_the_newcomers_socket_file() {
+    timeout(TEST_TIMEOUT, async {
+        let fx = Fixture::new("keep-file");
+        let echo = fx.path("echo.sock");
+        let _echo = echo_server(&echo);
+        let mut server = fx.server_cfg(vec![], &[&echo]);
+        server.tuning = tuning();
+        let addr = spawn_server(server).await;
+        let proxy = FaultProxy::start(addr).await.unwrap();
+        let shared = fx.path("shared.sock");
+        let mut a = fx.client_cfg(vec![unix_forward(&shared, &echo)], &[]);
+        a.tuning = tuning();
+        let mut a_ev = a.events.subscribe();
+        let a_task = dial_loop(proxy.url(), a);
+        next(&mut a_ev, Kind::ForwardBound).await;
+
+        proxy.freeze();
+        let mut b = fx.client_cfg(vec![unix_forward(&shared, &echo)], &[]);
+        b.tuning = tuning();
+        b.tuning.session.take_over = true;
+        let mut b_ev = b.events.subscribe();
+        let b_task = dial_loop(format!("http://{addr}"), b);
+        next(&mut b_ev, Kind::ForwardBound).await;
+        a_task.abort();
+        let _ = a_task.await;
+        next(&mut a_ev, Kind::ForwardUnbound).await;
+        let mut sock = tokio::net::UnixStream::connect(&shared)
+            .await
+            .expect("the bumped client removed the newcomer's socket file");
+        assert_echo(&mut sock, b"via the newcomer").await;
+        b_task.abort();
+    })
+    .await
+    .expect("test timed out");
+}
