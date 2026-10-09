@@ -468,8 +468,8 @@ impl Exporter<'_> {
                 Err(e) => {
                     if !failing {
                         tracing::warn!(
-                            "events: export to {} failed, retrying for up to every {retry_max:?} \
-                             while holding up to {} events: {e}",
+                            "events: export to {} failed; retrying at most {retry_max:?} apart, \
+                             holding up to {} events: {e}",
                             self.cfg.endpoint,
                             self.cfg.queue_max_events + self.cfg.batch_max_events
                         );
