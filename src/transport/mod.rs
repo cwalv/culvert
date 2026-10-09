@@ -18,7 +18,7 @@ use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use axum::extract::ConnectInfo;
 use axum::http::{Extensions, HeaderMap};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 #[async_trait]
@@ -64,6 +64,11 @@ pub fn remote_of(headers: &HeaderMap, extensions: &Extensions) -> Option<String>
 #[async_trait]
 pub trait TransportSink: Send {
     async fn send(&mut self, msg: Vec<u8>) -> Result<()>;
+    /// Ends the send direction once every message sent is on the network,
+    /// or as far toward it as the transport can tell; nothing is sent after.
+    async fn close(&mut self) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// The receive half of a split [`Transport`].
@@ -132,9 +137,10 @@ pub(crate) fn recv_closed(slot: &EndSlot) -> Result<Option<Vec<u8>>> {
 
 /// Channel-backed send half shared by every concrete transport.
 pub struct ChannelSink {
-    tx: mpsc::Sender<Vec<u8>>,
+    tx: Option<mpsc::Sender<Vec<u8>>>,
     _owner: Option<Owner>,
     ended: Option<EndSlot>,
+    flushed: Option<oneshot::Receiver<()>>,
 }
 
 /// Channel-backed receive half shared by every concrete transport.
@@ -147,15 +153,24 @@ pub struct ChannelSource {
 impl ChannelSink {
     pub fn new(tx: mpsc::Sender<Vec<u8>>, owner: Option<Owner>) -> Self {
         ChannelSink {
-            tx,
+            tx: Some(tx),
             _owner: owner,
             ended: None,
+            flushed: None,
         }
     }
 
     /// Fails with what `slot` holds once the channel closes.
     pub fn ending(mut self, slot: EndSlot) -> Self {
         self.ended = Some(slot);
+        self
+    }
+
+    /// [`TransportSink::close`] waits for `flushed`, which the pump draining
+    /// the channel fires (or drops) once it has put the last message on the
+    /// network after the channel closed.
+    pub fn flushed(mut self, flushed: oneshot::Receiver<()>) -> Self {
+        self.flushed = Some(flushed);
         self
     }
 }
@@ -179,10 +194,22 @@ impl ChannelSource {
 #[async_trait]
 impl TransportSink for ChannelSink {
     async fn send(&mut self, msg: Vec<u8>) -> Result<()> {
-        match self.tx.send(msg).await {
-            Ok(()) => Ok(()),
-            Err(_) => Err(ended(&self.ended).unwrap_or_else(|| anyhow!("transport sink closed"))),
+        let sent = match &self.tx {
+            Some(tx) => tx.send(msg).await.is_ok(),
+            None => false,
+        };
+        match sent {
+            true => Ok(()),
+            false => Err(ended(&self.ended).unwrap_or_else(|| anyhow!("transport sink closed"))),
         }
+    }
+
+    async fn close(&mut self) -> Result<()> {
+        self.tx = None;
+        if let Some(flushed) = self.flushed.take() {
+            let _ = flushed.await;
+        }
+        Ok(())
     }
 }
 

@@ -33,7 +33,7 @@ use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::task::{ready, Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
 
@@ -122,6 +122,7 @@ struct StreamHandle {
     /// Remaining send-window for this stream, replenished by inbound `Credit`
     /// frames from the peer. Closed when the mux goes down.
     send_credit: Arc<Semaphore>,
+    refusal: Arc<OnceLock<Refused>>,
 }
 
 impl StreamHandle {
@@ -134,6 +135,49 @@ impl StreamHandle {
     fn fail(&mut self) {
         self.fail_inbound("tunnel down");
         self.send_credit.close();
+    }
+
+    /// The peer dropped the stream for `reason`: it reads and writes no more.
+    fn refused(&mut self, reason: String) {
+        let refused = Refused(reason);
+        if let Some(tx) = self.inbound_tx.take() {
+            let _ = tx.send(Err(refused.clone().into()));
+        }
+        let _ = self.refusal.set(refused);
+        self.send_credit.close();
+    }
+}
+
+/// The peer closed a stream with a reason: it did not take the stream on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refused(pub String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the peer refused the stream: {}", self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+impl Refused {
+    /// The refusal an I/O error on a stream carries, if any.
+    pub fn of(e: &io::Error) -> Option<&Refused> {
+        e.get_ref()?.downcast_ref()
+    }
+}
+
+impl From<Refused> for io::Error {
+    fn from(refused: Refused) -> io::Error {
+        io::Error::new(io::ErrorKind::ConnectionRefused, refused)
+    }
+}
+
+/// Why a stream write failed: the peer's refusal, else the tunnel.
+fn write_failed(refusal: &OnceLock<Refused>) -> io::Error {
+    match refusal.get() {
+        Some(refused) => refused.clone().into(),
+        None => tunnel_down(),
     }
 }
 
@@ -150,6 +194,8 @@ struct Table {
     bye: Option<Bye>,
     /// Why the mux went down, first cause only.
     why: Option<Down>,
+    /// [`Mux::finish`] was called: the transport ending is this side's doing.
+    finishing: bool,
 }
 
 impl Table {
@@ -167,17 +213,20 @@ impl Table {
             admitted: watch::Sender::new(None),
             bye: None,
             why: None,
+            finishing: false,
         }))
     }
 
     fn register(&mut self, id: StreamId) -> Registered {
         let send_credit = Arc::new(Semaphore::new(self.send_window));
         let outstanding = Arc::new(AtomicUsize::new(0));
+        let refusal = Arc::new(OnceLock::new());
         let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
         let mut handle = StreamHandle {
             inbound_tx: Some(inbound_tx),
             outstanding: outstanding.clone(),
             send_credit: send_credit.clone(),
+            refusal: refusal.clone(),
         };
         if *self.down.borrow() {
             handle.fail();
@@ -189,6 +238,7 @@ impl Table {
             outstanding,
             inbound_rx,
             receiving: self.receiving,
+            refusal,
         }
     }
 
@@ -207,6 +257,7 @@ struct Registered {
     outstanding: Arc<AtomicUsize>,
     inbound_rx: mpsc::UnboundedReceiver<Inbound>,
     receiving: Receiving,
+    refusal: Arc<OnceLock<Refused>>,
 }
 
 type SharedTable = Arc<StdMutex<Table>>;
@@ -281,6 +332,7 @@ pub struct Stream {
     max_chunk: usize,
     /// Whether `Close` (our half-close) has been sent; it is sent exactly once.
     write_close_sent: bool,
+    refusal: Arc<OnceLock<Refused>>,
 }
 
 impl Stream {
@@ -302,6 +354,7 @@ impl Stream {
             table,
             max_chunk,
             write_close_sent: false,
+            refusal: registered.refusal,
         }
     }
 
@@ -309,12 +362,14 @@ impl Stream {
         self.id
     }
 
-    fn send_close_frame(&mut self) {
+    /// Drop the stream, telling the peer why it was not taken on.
+    pub fn refuse(mut self, reason: String) {
+        self.send_close(Some(reason));
+    }
+
+    fn send_close(&mut self, error: Option<String>) {
         if !self.write_close_sent {
-            let close = Frame::Close {
-                id: self.id,
-                error: None,
-            };
+            let close = Frame::Close { id: self.id, error };
             let _ = self.write_tx.send(close.into());
             self.write_close_sent = true;
         }
@@ -338,7 +393,7 @@ impl Stream {
 
 impl Drop for Stream {
     fn drop(&mut self) {
-        self.send_close_frame();
+        self.send_close(None);
         self.table.lock().unwrap().streams.remove(&self.id);
     }
 }
@@ -406,16 +461,21 @@ impl AsyncWrite for Stream {
             let credit = self.send_credit.clone();
             let send_queue = self.send_queue.clone();
             let write_tx = self.write_tx.clone();
+            let refusal = self.refusal.clone();
             self.write_fut = Some(Box::pin(async move {
                 // Waiting here until the peer grants credit IS the
                 // backpressure. Whatever credit there is goes out at once,
                 // so a sender never waits on more than the window holds.
-                credit.acquire().await.map_err(|_| tunnel_down())?.forget();
+                credit
+                    .acquire()
+                    .await
+                    .map_err(|_| write_failed(&refusal))?
+                    .forget();
                 let more = (chunk.len() - 1).min(credit.available_permits());
                 if more > 0 {
                     credit
                         .try_acquire_many(more as u32)
-                        .map_err(|_| tunnel_down())?
+                        .map_err(|_| write_failed(&refusal))?
                         .forget();
                 }
                 chunk.truncate(1 + more);
@@ -446,7 +506,7 @@ impl AsyncWrite for Stream {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         // Half-close only: our read direction stays open until the Stream drops.
-        self.send_close_frame();
+        self.send_close(None);
         Poll::Ready(Ok(()))
     }
 }
@@ -539,11 +599,14 @@ impl Mux {
         let _ = self.write_tx.send(Frame::Admitted(admitted).into());
     }
 
-    /// Tell the peer why its session ends; the mux goes down once that is on
-    /// the transport.
-    pub fn say_bye(&self, bye: Bye) {
+    /// End the session from this side: `bye`, if the peer takes part in
+    /// admission, else a `Ping`, goes out behind every frame already queued,
+    /// the transport flushes, and then the mux goes down ([`Mux::closed`]).
+    /// Frames queued after this are never sent.
+    pub fn finish(&self, bye: Option<Bye>) {
+        self.table.lock().unwrap().finishing = true;
         let _ = self.write_tx.send(Outgoing {
-            frame: Frame::Bye(bye),
+            frame: bye.map_or(Frame::Ping, Frame::Bye),
             _queued: None,
             last: true,
         });
@@ -638,7 +701,7 @@ impl DownWatch {
 pub enum Down {
     /// [`Mux::close`] on this side.
     Closed,
-    /// This side sent a `Bye`.
+    /// This side finished the session ([`Mux::finish`]).
     SaidBye,
     /// The peer sent a `Bye`, which [`Mux::bye`] holds.
     PeerBye,
@@ -658,7 +721,7 @@ impl std::fmt::Display for Down {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Down::Closed => f.write_str("closed"),
-            Down::SaidBye => f.write_str("said bye"),
+            Down::SaidBye => f.write_str("finished"),
             Down::PeerBye => f.write_str("the peer ended the session"),
             Down::PeerClosed => f.write_str("transport closed"),
             Down::PeerSilent(limit) => write!(f, "peer silent for {limit:?}"),
@@ -710,6 +773,11 @@ async fn drive(
         down = read_loop(reader, &table, &accept_tx, &write_tx, deadline, max_chunk, &gauges) => down,
         down = ping_loop(&write_tx, pinging, &gauges) => down,
     };
+    // Flushing a finish can end the transport under the reader.
+    let down = match down {
+        Down::PeerClosed if table.lock().unwrap().finishing => Down::SaidBye,
+        down => down,
+    };
     match &down {
         Down::SaidBye | Down::PeerBye => tracing::debug!("mux down: {down}"),
         _ => tracing::info!("mux down: {down}"),
@@ -732,6 +800,9 @@ async fn write_loop(
             gauges.sent.fetch_add(bytes.len() as u64, Ordering::Relaxed);
         }
         if out.last {
+            if let Err(e) = writer.close().await {
+                return Down::failed("flush", &e);
+            }
             return Down::SaidBye;
         }
     }
@@ -834,11 +905,14 @@ async fn read_loop(
                     sem.add_permits(bytes as usize);
                 }
             }
-            Frame::Close { id, .. } => {
-                // Half-close: only the peer's write direction is done; our
-                // write direction (send_credit) stays live.
+            Frame::Close { id, error } => {
                 if let Some(handle) = table.lock().unwrap().streams.get_mut(&id) {
-                    handle.inbound_tx = None;
+                    match error {
+                        Some(reason) => handle.refused(reason),
+                        // Half-close: only the peer's write direction is
+                        // done; ours (send_credit) stays live.
+                        None => handle.inbound_tx = None,
+                    }
                 }
             }
             Frame::Ping => {}
@@ -1190,6 +1264,61 @@ mod tests {
 
         assert_eq!(got_on_client, s2c_expected, "server->client stream intact");
         assert_eq!(got_on_server, c2s_expected, "client->server stream intact");
+    }
+
+    /// What a stream queued before [`Mux::finish`] reaches the peer over a
+    /// slow link before the mux goes down; [`Mux::close`] would drop it.
+    #[tokio::test]
+    async fn finish_sends_everything_queued_before_it() {
+        let (client_mux, server_mux) = mux_pair_latency(4, Duration::from_millis(2)).await;
+        let mut out = client_mux.open("bulk").await;
+        let (_dial, mut inbound) =
+            tokio::time::timeout(Duration::from_secs(5), server_mux.accept())
+                .await
+                .unwrap()
+                .unwrap();
+        let payload: Vec<u8> = (0..300_000).map(|i| (i % 251) as u8).collect();
+        out.write_all(&payload).await.unwrap();
+        client_mux.finish(None);
+        let mut got = vec![0u8; payload.len()];
+        tokio::time::timeout(Duration::from_secs(10), inbound.read_exact(&mut got))
+            .await
+            .expect("the queued bytes never arrived")
+            .expect("the stream failed before its queued bytes arrived");
+        assert_eq!(got, payload);
+        tokio::time::timeout(Duration::from_secs(5), client_mux.closed())
+            .await
+            .expect("a finished mux must go down");
+        assert_eq!(client_mux.down(), Some(Down::SaidBye));
+    }
+
+    /// A stream the peer refuses fails both ways with the peer's reason.
+    #[tokio::test]
+    async fn a_refused_stream_fails_both_ways_with_the_reason() {
+        let (client_mux, server_mux) = mux_pair().await;
+        let mut stream = client_mux.open("nowhere").await;
+        let (_dial, theirs) = tokio::time::timeout(Duration::from_secs(5), server_mux.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        theirs.refuse("not_allowed: not listed".into());
+        let mut buf = [0u8; 8];
+        let read = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap_err();
+        let refused = Refused::of(&read).expect("no reason on the read error");
+        assert_eq!(refused.0, "not_allowed: not listed");
+        let write = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Err(e) = stream.write_all(&[0u8; 4096]).await {
+                    return e;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(Refused::of(&write), Some(refused));
     }
 
     /// A build from before liveness and window advertisement.

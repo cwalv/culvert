@@ -317,7 +317,7 @@ async fn handle_session(t: Box<dyn Transport>, cfg: &SessionConfig, slot: &Slot)
 /// Tells the peer why its session ends, waiting at most
 /// `session.takeover_timeout_ms` for that to leave.
 async fn say_bye(mux: &Mux, bye: Bye, cfg: &SessionConfig) {
-    mux.say_bye(bye);
+    mux.finish(Some(bye));
     let limit = ms(cfg.tuning.session.takeover_timeout_ms);
     let _ = tokio::time::timeout(limit, mux.closed()).await;
 }

@@ -72,6 +72,7 @@
       "default": {
         "tcp_nodelay": true,
         "copy_buffer_bytes": 65536,
+        "dial_timeout_ms": 10000,
         "probe": {
           "enabled": true,
           "idle_ms": 60000,
@@ -418,6 +419,13 @@
           "minimum": 0,
           "description": "Size of each of the two buffers a forwarded connection copies through, one per direction, in bytes: the most read from a local socket, or handed to it, at once. Default: 65536. Each side may set its own value.",
           "default": 65536
+        },
+        "dial_timeout_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Deadline for dialing a forward's target for the peer, in milliseconds; a dial that misses it fails the stream with `dial_timeout`, which the peer is told. Default: 10000. Each side may set its own value.",
+          "default": 10000
         },
         "probe": {
           "$ref": "#/$defs/ProbeConfig",

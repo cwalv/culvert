@@ -295,6 +295,10 @@ pub struct ForwardConfig {
     /// through, one per direction, in bytes: the most read from a local
     /// socket, or handed to it, at once.
     pub copy_buffer_bytes: u32,
+    /// Deadline for dialing a forward's target for the peer, in
+    /// milliseconds; a dial that misses it fails the stream with
+    /// `dial_timeout`, which the peer is told.
+    pub dial_timeout_ms: u64,
     pub probe: ProbeConfig,
 }
 
@@ -438,6 +442,7 @@ impl ForwardConfig {
     pub const DEFAULT: ForwardConfig = ForwardConfig {
         tcp_nodelay: true,
         copy_buffer_bytes: 64 * 1024,
+        dial_timeout_ms: 10_000,
         probe: ProbeConfig::DEFAULT,
     };
 }
@@ -545,6 +550,7 @@ impl Config {
         );
         positive("reconnect.backoff_initial_ms", rc.backoff_initial_ms);
         positive("reconnect.bumped_backoff_ms", rc.bumped_backoff_ms);
+        positive("forward.dial_timeout_ms", self.forward.dial_timeout_ms);
         positive("forward.probe.interval_ms", probe.interval_ms);
         positive("forward.probe.timeout_ms", probe.timeout_ms);
         positive("telemetry.interval_ms", self.telemetry.interval_ms);

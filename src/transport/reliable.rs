@@ -40,7 +40,7 @@ use std::time::Duration;
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
@@ -256,6 +256,8 @@ pub struct ClientTransport {
     /// remains.
     pump: Arc<AbortOnDrop>,
     ended: EndSlot,
+    /// Resolves once the pump has posted everything sent before the sink closed.
+    flushed: oneshot::Receiver<()>,
 }
 
 #[async_trait]
@@ -281,9 +283,14 @@ impl Transport for ClientTransport {
             deliver_rx,
             pump,
             ended,
+            flushed,
         } = *self;
         (
-            Box::new(ChannelSink::new(outbound_tx, Some(pump.clone())).ending(ended.clone())),
+            Box::new(
+                ChannelSink::new(outbound_tx, Some(pump.clone()))
+                    .ending(ended.clone())
+                    .flushed(flushed),
+            ),
             Box::new(ChannelSource::new(deliver_rx, Some(pump)).ending(ended)),
         )
     }
@@ -305,6 +312,7 @@ impl ClientTransport {
         let (outbound_tx, outbound_rx) = mpsc::channel::<Vec<u8>>(cap);
         let (deliver_tx, deliver_rx) = mpsc::channel::<Vec<u8>>(cap);
         let ended = EndSlot::default();
+        let (flushed_tx, flushed) = oneshot::channel();
         let pump = tokio::spawn(client_pump(
             dialer,
             first,
@@ -312,12 +320,14 @@ impl ClientTransport {
             deliver_tx,
             cfg.clone(),
             ended.clone(),
+            flushed_tx,
         ));
         ClientTransport {
             outbound_tx,
             deliver_rx,
             pump: Arc::new(AbortOnDrop(pump)),
             ended,
+            flushed,
         }
     }
 }
@@ -358,6 +368,8 @@ async fn sleep_until_some(at: Option<Instant>) {
 
 /// One send at a time keeps segments in order on the wire; the in-flight send
 /// runs beside `source.recv()`, so a slow upload never stalls the down stream.
+/// Once the outbound channel closes, the pump posts what it holds and
+/// returns, dropping `_flushed`.
 async fn client_pump(
     dialer: Arc<dyn Dialer>,
     first: (Box<dyn LinkSink>, Box<dyn LinkSource>),
@@ -365,7 +377,9 @@ async fn client_pump(
     deliver_tx: mpsc::Sender<Vec<u8>>,
     cfg: ReliableConfig,
     ended: EndSlot,
+    _flushed: oneshot::Sender<()>,
 ) {
+    let mut closing = false;
     let mut endpoint = Endpoint::new(cfg.max_unacked_bytes as usize);
     let ack_flush = ms(cfg.ack_flush_ms);
     let backoff_max = ms(cfg.redial_backoff_max_ms);
@@ -401,6 +415,7 @@ async fn client_pump(
             if let Some(sink) = idle.take() {
                 match backlog.pop_front() {
                     Some(segment) => posting = Some(post(sink, segment)),
+                    None if closing => return,
                     None => idle = Some(sink),
                 }
             }
@@ -419,8 +434,8 @@ async fn client_pump(
                         backlog.push_back(segment);
                     }
                 }
-                outbound = outbound_rx.recv(), if idle.is_some() => match outbound {
-                    None => return, // transport handle dropped
+                outbound = outbound_rx.recv(), if idle.is_some() && !closing => match outbound {
+                    None => closing = true,
                     Some(payload) => match endpoint.queue_outbound(payload) {
                         Ok(segment) => backlog.push_back(segment),
                         Err(Overflow) => {
@@ -458,6 +473,9 @@ pub struct ServerTransport {
     /// Where the `/poll` that started the session came from.
     remote: Option<String>,
     ended: EndSlot,
+    /// Resolves once the pump has handed down what was sent before the sink
+    /// closed, or gave up.
+    flushed: oneshot::Receiver<()>,
 }
 
 #[async_trait]
@@ -483,10 +501,15 @@ impl Transport for ServerTransport {
             unauthenticated,
             remote: _,
             ended,
+            flushed,
         } = *self;
         let owner = unauthenticated.map(|permit| Arc::new(permit) as super::Owner);
         (
-            Box::new(ChannelSink::new(outbound_tx, owner.clone()).ending(ended.clone())),
+            Box::new(
+                ChannelSink::new(outbound_tx, owner.clone())
+                    .ending(ended.clone())
+                    .flushed(flushed),
+            ),
             Box::new(ChannelSource::new(deliver_rx, owner).ending(ended)),
         )
     }
@@ -677,12 +700,14 @@ impl SessionRegistry {
         let (deliver_tx, deliver_rx) = mpsc::channel::<Vec<u8>>(cap);
 
         let ended = EndSlot::default();
+        let (flushed_tx, flushed) = oneshot::channel();
         let transport = ServerTransport {
             outbound_tx,
             deliver_rx,
             unauthenticated: Some(permit),
             remote,
             ended: ended.clone(),
+            flushed,
         };
         let handler = (self.handler)(transport);
         let handler = tokio::spawn(handler);
@@ -697,6 +722,7 @@ impl SessionRegistry {
             sessions,
             sid,
             ended,
+            flushed_tx,
         ));
 
         SessionHandle {
@@ -729,6 +755,7 @@ async fn server_pump(
     sessions: Arc<StdMutex<HashMap<String, SessionHandle>>>,
     sid: String,
     ended: EndSlot,
+    _flushed: oneshot::Sender<()>,
 ) {
     let grace = ms(cfg.session_grace_ms);
     let ack_flush = ms(cfg.ack_flush_ms);

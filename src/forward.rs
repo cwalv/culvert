@@ -11,7 +11,7 @@ use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use crate::config::{ms, Config, ForwardConfig, ProbeConfig};
 use crate::events::{Cause, Kind, Scope};
 use crate::metrics::{ForwardStat, Metrics};
-use crate::mux::{DownWatch, Mux, Stream};
+use crate::mux::{DownWatch, Mux, Refused, Stream};
 
 /// A forwardable endpoint: a Unix-domain socket path or a TCP host:port.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -153,8 +153,30 @@ impl Listener {
     }
 }
 
-/// Connect to `ep`.
+/// A dial that missed `forward.dial_timeout_ms`.
+#[derive(Debug)]
+pub struct DialTimeout(pub std::time::Duration);
+
+impl std::fmt::Display for DialTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "timed out after {:?}", self.0)
+    }
+}
+
+impl std::error::Error for DialTimeout {}
+
+/// Connect to `ep` within `forward.dial_timeout_ms`.
 pub async fn dial(ep: &Endpoint, cfg: &ForwardConfig) -> Result<Box<dyn Socket>> {
+    let limit = ms(cfg.dial_timeout_ms);
+    match tokio::time::timeout(limit, dial_now(ep, cfg)).await {
+        Ok(dialed) => dialed,
+        Err(_) => {
+            Err(anyhow::Error::new(DialTimeout(limit)).context(format!("dial {}", ep.to_spec())))
+        }
+    }
+}
+
+async fn dial_now(ep: &Endpoint, cfg: &ForwardConfig) -> Result<Box<dyn Socket>> {
     match ep {
         Endpoint::Unix(path) => {
             let sock = UnixStream::connect(path)
@@ -316,12 +338,27 @@ impl StreamEvents {
         });
     }
 
-    fn failed(self, cause: Cause, reason: String) {
+    /// The stream was not taken on: the peer is told why, as `<cause>:
+    /// <reason>` in its `Close`.
+    fn refused(self, stream: Stream, cause: Cause, reason: String) {
+        stream.refuse(format!("{cause}: {reason}"));
         self.closed(&Relayed {
             to_peer: 0,
             from_peer: 0,
             failed: Some((cause, reason)),
         });
+    }
+}
+
+/// What a peer's refusal of a stream says: its cause, if it names one this
+/// build knows, and its reason.
+fn peer_refusal(refused: &Refused) -> (Cause, String) {
+    match refused.0.split_once(": ") {
+        Some((name, reason)) => match Cause::named(name) {
+            Some(cause) => (cause, reason.to_string()),
+            None => (Cause::DialFailed, refused.0.clone()),
+        },
+        None => (Cause::DialFailed, refused.0.clone()),
     }
 }
 
@@ -350,6 +387,11 @@ async fn accept_loop(
         tokio::spawn(async move {
             let relayed = relay(sock, stream, down, copy_buffer).await;
             stat.on_close(relayed.to_peer, relayed.from_peer);
+            if let Some((cause, _)) = &relayed.failed {
+                if cause.is_dial() {
+                    stat.on_dial_failure(cause.as_str());
+                }
+            }
             events.closed(&relayed);
         });
     }
@@ -407,7 +449,7 @@ pub async fn run_accept_side(
                 Ok(ep) => ep,
                 Err(e) => {
                     tracing::warn!("peer requested an unparseable dial spec '{dial_spec}': {e:#}");
-                    events.failed(Cause::BadSpec, format!("{e:#}"));
+                    events.refused(stream, Cause::BadSpec, format!("{e:#}"));
                     return;
                 }
             };
@@ -416,17 +458,21 @@ pub async fn run_accept_side(
                 // arbitrary specs must not grow the registry.
                 tracing::warn!("refused dial of non-allowed endpoint '{dial_spec}'");
                 metrics.forward("notallowed").on_dial_failure("notallowed");
-                events.failed(Cause::NotAllowed, "not in --allow-dial".into());
+                events.refused(stream, Cause::NotAllowed, "not in --allow-dial".into());
                 return;
             }
             let stat = metrics.forward(&dial_spec);
             let sock = match dial(&ep, &cfg).await {
                 Ok(sock) => sock,
                 Err(e) => {
-                    let reason = classify_dial_error(&e);
+                    let class = classify_dial_error(&e);
                     tracing::warn!("dial {dial_spec} failed: {e:#}");
-                    stat.on_dial_failure(&reason);
-                    events.failed(Cause::DialFailed, format!("{e:#}"));
+                    stat.on_dial_failure(&class);
+                    let cause = match class.as_str() {
+                        "timeout" => Cause::DialTimeout,
+                        _ => Cause::DialFailed,
+                    };
+                    events.refused(stream, cause, format!("{e:#}"));
                     return;
                 }
             };
@@ -461,11 +507,14 @@ async fn relay(
     let failed = tokio::select! {
         copied = tokio::io::copy_bidirectional_with_sizes(&mut local, &mut stream, buffer, buffer) => match copied {
             Ok(_) => None,
-            Err(_) if down.is_down() => Some((Cause::TunnelDown, "tunnel down".to_string())),
-            Err(e) => {
-                tracing::debug!("forward relay ended: {e}");
-                Some((Cause::IoError, e.to_string()))
-            }
+            Err(e) => match Refused::of(&e) {
+                Some(refused) => Some(peer_refusal(refused)),
+                None if down.is_down() => Some((Cause::TunnelDown, "tunnel down".to_string())),
+                None => {
+                    tracing::debug!("forward relay ended: {e}");
+                    Some((Cause::IoError, e.to_string()))
+                }
+            },
         },
         () = down.clone().closed() => Some((Cause::TunnelDown, "tunnel down".to_string())),
     };
@@ -522,6 +571,9 @@ impl AsyncWrite for Counted<'_> {
 
 /// Map a dial error to a compact class for telemetry.
 fn classify_dial_error(e: &anyhow::Error) -> String {
+    if e.root_cause().is::<DialTimeout>() {
+        return "timeout".to_string();
+    }
     if let Some(io) = e.root_cause().downcast_ref::<std::io::Error>() {
         use std::io::ErrorKind::*;
         return match io.kind() {

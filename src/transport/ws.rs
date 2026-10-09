@@ -58,13 +58,19 @@ use super::{ChannelSink, ChannelSource, Owner, Transport, TransportSink, Transpo
 use crate::config::{ms, Config, TransportConfig, WsConfig};
 
 /// Runs a socket's writer and reader until both finish, or until
-/// `close_grace` after `released` fires, then drops the socket.
+/// `close_grace` after `released` fires, then drops the socket. `flushed`
+/// fires once the writer is done.
 async fn run_socket(
     writing: impl Future<Output = ()>,
     reading: impl Future<Output = ()>,
     released: oneshot::Receiver<()>,
     close_grace: Duration,
+    flushed: oneshot::Sender<()>,
 ) {
+    let writing = async {
+        writing.await;
+        let _ = flushed.send(());
+    };
     let cutoff = async {
         let _ = released.await;
         tokio::time::sleep(close_grace).await;
@@ -117,6 +123,7 @@ pub struct WsClientTransport {
     deliver_rx: mpsc::Receiver<Vec<u8>>,
     owner: Owner,
     url: String,
+    flushed: oneshot::Receiver<()>,
 }
 
 impl WsClientTransport {
@@ -150,6 +157,7 @@ impl WsClientTransport {
         let (outbound_tx, outbound_rx) = mpsc::channel::<Vec<u8>>(cap);
         let (deliver_tx, deliver_rx) = mpsc::channel::<Vec<u8>>(cap);
         let (owner, released) = oneshot::channel::<()>();
+        let (flushed_tx, flushed) = oneshot::channel();
         let reading = read_frames(read, deliver_tx, |msg| match msg {
             Message::Binary(bytes) => Some(bytes.to_vec()),
             _ => None,
@@ -159,12 +167,14 @@ impl WsClientTransport {
             reading,
             released,
             ms(cfg.close_grace_ms),
+            flushed_tx,
         ));
         WsClientTransport {
             outbound_tx,
             deliver_rx,
             owner: Arc::new(owner),
             url: url.to_string(),
+            flushed,
         }
     }
 }
@@ -188,9 +198,10 @@ impl Transport for WsClientTransport {
             deliver_rx,
             owner,
             url: _,
+            flushed,
         } = *self;
         (
-            Box::new(ChannelSink::new(outbound_tx, Some(owner.clone()))),
+            Box::new(ChannelSink::new(outbound_tx, Some(owner.clone())).flushed(flushed)),
             Box::new(ChannelSource::new(deliver_rx, Some(owner))),
         )
     }
@@ -428,6 +439,7 @@ pub struct WsServerTransport {
     deliver_rx: mpsc::Receiver<Vec<u8>>,
     owner: Owner,
     remote: Option<String>,
+    flushed: oneshot::Receiver<()>,
 }
 
 impl WsServerTransport {
@@ -437,6 +449,7 @@ impl WsServerTransport {
         let (outbound_tx, outbound_rx) = mpsc::channel::<Vec<u8>>(cap);
         let (deliver_tx, deliver_rx) = mpsc::channel::<Vec<u8>>(cap);
         let (owner, released) = oneshot::channel::<()>();
+        let (flushed_tx, flushed) = oneshot::channel();
         let reading = read_frames(read, deliver_tx, |msg| match msg {
             AxumMessage::Binary(bytes) => Some(bytes.to_vec()),
             _ => None,
@@ -446,12 +459,14 @@ impl WsServerTransport {
             reading,
             released,
             ms(cfg.close_grace_ms),
+            flushed_tx,
         ));
         WsServerTransport {
             outbound_tx,
             deliver_rx,
             owner: Arc::new(owner),
             remote,
+            flushed,
         }
     }
 }
@@ -475,9 +490,10 @@ impl Transport for WsServerTransport {
             deliver_rx,
             owner,
             remote: _,
+            flushed,
         } = *self;
         (
-            Box::new(ChannelSink::new(outbound_tx, Some(owner.clone()))),
+            Box::new(ChannelSink::new(outbound_tx, Some(owner.clone())).flushed(flushed)),
             Box::new(ChannelSource::new(deliver_rx, Some(owner))),
         )
     }

@@ -103,6 +103,8 @@ pub enum Cause {
     IoError,
     /// The endpoint a stream asked for could not be dialed.
     DialFailed,
+    /// Dialing the endpoint a stream asked for missed `forward.dial_timeout_ms`.
+    DialTimeout,
     /// A stream asked for an endpoint `--allow-dial` does not list.
     NotAllowed,
     /// A stream asked for an endpoint spec that does not parse.
@@ -110,7 +112,7 @@ pub enum Cause {
 }
 
 impl Cause {
-    pub const ALL: [Cause; 23] = [
+    pub const ALL: [Cause; 24] = [
         Cause::PeerClosed,
         Cause::PingTimeout,
         Cause::DecryptError,
@@ -132,6 +134,7 @@ impl Cause {
         Cause::TunnelDown,
         Cause::IoError,
         Cause::DialFailed,
+        Cause::DialTimeout,
         Cause::NotAllowed,
         Cause::BadSpec,
     ];
@@ -159,9 +162,15 @@ impl Cause {
             Cause::TunnelDown => "tunnel_down",
             Cause::IoError => "io_error",
             Cause::DialFailed => "dial_failed",
+            Cause::DialTimeout => "dial_timeout",
             Cause::NotAllowed => "not_allowed",
             Cause::BadSpec => "bad_spec",
         }
+    }
+
+    /// The cause named `name`.
+    pub fn named(name: &str) -> Option<Cause> {
+        Cause::ALL.into_iter().find(|c| c.as_str() == name)
     }
 
     pub fn of_bye(cause: proto::Cause) -> Cause {
@@ -207,6 +216,14 @@ impl Cause {
             }
         }
         otherwise
+    }
+
+    /// The peer did not take a stream on.
+    pub fn is_dial(self) -> bool {
+        matches!(
+            self,
+            Cause::DialFailed | Cause::DialTimeout | Cause::NotAllowed | Cause::BadSpec
+        )
     }
 
     /// An end nobody needs to look at: this side chose it.

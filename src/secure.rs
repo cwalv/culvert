@@ -290,6 +290,11 @@ impl SecureWriter {
         };
         self.sink.send(ciphertext).await
     }
+
+    /// Hand everything sent to the network and end this direction.
+    pub async fn close(&mut self) -> Result<()> {
+        self.sink.close().await
+    }
 }
 
 impl SecureReader {

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::timeout;
 
@@ -17,8 +17,10 @@ use culvert::config::{Config, MuxConfig, TelemetryConfig};
 use culvert::connect;
 use culvert::events::{Cause, Event, Kind, Side};
 use culvert::faultproxy::FaultProxy;
+use culvert::forward::{DialPolicy, Endpoint, Forward};
 use culvert::hello::{Hello, Record, SessionRole, BUILD, PROTOCOL};
 use culvert::keys;
+use culvert::mux::Refused;
 use culvert::secure::SecureChannel;
 use culvert::session::{self, Role, SessionConfig};
 use culvert::transport::http::{HttpClientTransport, HttpDialer};
@@ -822,9 +824,9 @@ async fn a_server_that_cannot_be_reached_ends_as_setup_failed() {
     .expect("test timed out");
 }
 
-/// A stream the accepting side cannot serve ends at once with why: an
-/// endpoint not allowed, one that cannot be dialed, a spec that does not
-/// parse.
+/// A stream the accepting side cannot serve ends at once with why, on both
+/// sides: an endpoint not allowed, one that cannot be dialed, a spec that
+/// does not parse.
 #[tokio::test]
 async fn streams_the_peer_cannot_dial_report_why() {
     timeout(TEST_TIMEOUT, async {
@@ -845,13 +847,92 @@ async fn streams_the_peer_cannot_dial_report_why() {
             (format!("unix:{}", missing.display()), Cause::DialFailed),
             ("nonsense".to_string(), Cause::BadSpec),
         ] {
-            let _stream = session.mux.open(spec.clone()).await;
+            let mut stream = session.mux.open(spec.clone()).await;
             let open = next(&mut s, Kind::StreamOpen).await;
             let closed = next(&mut s, Kind::StreamClosed).await;
             assert_eq!(closed.stream, open.stream);
             assert_eq!(closed.forward.as_deref(), Some(spec.as_str()));
             assert_eq!(closed.cause, Some(cause), "{closed:#?}");
+            let read = timeout(BOUND, stream.read(&mut [0u8; 8]))
+                .await
+                .expect("the refused stream stayed open")
+                .unwrap_err();
+            let told = Refused::of(&read).expect("the refusal carries no reason");
+            assert!(told.0.starts_with(&format!("{cause}: ")), "{told:?}");
         }
+    })
+    .await
+    .expect("test timed out");
+}
+
+/// A loopback TCP address whose accept queue is full, so a dial to it hangs
+/// until it times out.
+async fn black_hole() -> (tokio::net::TcpListener, Vec<tokio::net::TcpStream>, String) {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let listener = socket.listen(0).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut queued = Vec::new();
+    loop {
+        match timeout(
+            Duration::from_millis(200),
+            tokio::net::TcpStream::connect(addr),
+        )
+        .await
+        {
+            Ok(Ok(s)) => queued.push(s),
+            Ok(Err(e)) => panic!("connect {addr}: {e}"),
+            Err(_) => return (listener, queued, addr.to_string()),
+        }
+        assert!(queued.len() < 64, "the accept queue never filled");
+    }
+}
+
+/// A dial that misses `forward.dial_timeout_ms` reaches the listening side
+/// as the stream's cause, and its forward counts it as a dial failure.
+#[tokio::test]
+async fn a_dial_timeout_reaches_the_listening_side() {
+    timeout(TEST_TIMEOUT, async {
+        let fx = Fixture::new("ev-dialto");
+        let (_hole, _queued, hole) = black_hole().await;
+        let target = Endpoint::Tcp(hole.clone());
+        let mut server = server_cfg(&fx, &[]);
+        server.policy = Arc::new(DialPolicy::parse(&[target.to_spec()]).unwrap());
+        server.tuning.forward.dial_timeout_ms = 300;
+        let mut s = server.events.subscribe();
+        let addr = spawn_server(server).await;
+        let local = fx.path("local.sock");
+        let mut client = fx.client_cfg(
+            vec![Forward {
+                listen: unix(&local),
+                dial_on_peer: target.clone(),
+            }],
+            &[],
+        );
+        client.tuning = fast();
+        let mut c = client.events.subscribe();
+        let metrics = client.metrics.clone();
+        let task = spawn_client(format!("http://{addr}"), stack::Kind::Ws, client);
+
+        let mut sock = connect_unix(&local).await;
+        let closed = next(&mut c, Kind::StreamClosed).await;
+        assert_eq!(closed.cause, Some(Cause::DialTimeout), "{closed:#?}");
+        let reason = closed.reason.unwrap();
+        assert!(
+            reason.contains("timed out") && reason.contains(&hole),
+            "{reason}"
+        );
+        let theirs = next(&mut s, Kind::StreamClosed).await;
+        assert_eq!(theirs.cause, Some(Cause::DialTimeout), "{theirs:#?}");
+        assert_closed(&mut sock, BOUND).await;
+        let summary = metrics
+            .all()
+            .into_iter()
+            .find(|(spec, _)| *spec == target.to_spec())
+            .expect("no stat for the forward")
+            .1;
+        assert!(summary.contains("dial_fail=1"), "{summary}");
+        task.abort();
     })
     .await
     .expect("test timed out");
