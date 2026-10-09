@@ -149,7 +149,9 @@ Kill any manually-started `serve`/`connect` when done — never leave one runnin
    secure channel. Frames: `Open{id,dial}`, `Data{id,bytes}`, `Credit{id,bytes}`,
    `Close{id,error}`, `Ping`; `postcard`-encoded, one frame per Noise message.
    `mux.max_chunk_bytes` = 16 KiB per Data payload; `mux.initial_credit_bytes`
-   = 256 KiB send window. Both peers must use the same values.
+   = 256 KiB send window. Both are limits the sender sets for itself: the
+   receiver accepts any `Data` that fits one Noise message and returns credit
+   for what it drains, so the peers' values need not match.
    **Credit-based backpressure is required**: a sender may only send up to its
    remaining credit; the receiver replenishes with `Credit` as it drains bytes to
    its local socket. Stream handles are `AsyncRead + AsyncWrite` so the
@@ -190,7 +192,9 @@ sizes, channel capacities) lives in one typed struct, `config::Config`
 the session path, `&Config` to the transport constructors and routers,
 `MuxConfig` to `Mux::start`, `ReliableConfig` to the reliable layer. There is
 no global config, so a test can run several differently configured instances
-in one process. Do not add a literal for a networking value anywhere else:
+in one process; each `SessionConfig` also owns its forward `Metrics`, whose
+telemetry logger `serve::run` / `connect::run` drive with that instance's
+`[telemetry]`. Do not add a literal for a networking value anywhere else:
 add a key.
 
 - **File.** `culvert serve` and `culvert connect` take `--config <path>`, a
@@ -205,22 +209,33 @@ add a key.
   dotted key path (`serde(deny_unknown_fields)` +
   `serde_path_to_error`). `Config::validate` holds the semantic checks, each
   error naming every key involved (e.g. `mux.dead_peer_timeout_ms` must exceed
-  2 x `mux.keepalive_interval_ms`); a keepalive at or above the proxy's
-  ~10 s cutoff is a warning.
+  2 x `mux.keepalive_interval_ms`; `reliable.max_unacked_bytes` must hold one
+  encrypted `mux.initial_credit_bytes` window). Warnings: a keepalive at or
+  above the proxy's ~10 s cutoff, a resend buffer below four windows, and a
+  peer-coupled value a peer on the defaults cannot meet.
+- **Peer coupling.** No key has to be equal on both ends, but some are
+  constrained by the peer's values, and nothing on the wire carries or checks
+  them yet: this side's `mux.keepalive_interval_ms` must stay under half the
+  peer's `mux.dead_peer_timeout_ms` (and vice versa), and the server's
+  `reliable.session_grace_ms` must exceed the client's
+  `reliable.redial_backoff_max_ms`. The schema states each such constraint
+  (`x-culvert-peer-coupled`); every other key says each side may set its own.
 - **Schema.** `schema/culvert-config.schema.json` is generated from the Rust
-  types by `schemars`: each key's doc comment, its default, and whether both
-  peers must use the same value (`x-culvert-peers-must-agree`, today
-  `mux.max_chunk_bytes` and `mux.initial_credit_bytes`; nothing checks this
-  on the wire yet). A unit test fails when the committed file drifts; after
-  changing a key run `cargo run -- config schema > schema/culvert-config.schema.json`.
+  types by `schemars`: each key's doc comment, its default and its peer
+  coupling. A unit test fails when the committed file drifts; after changing
+  a key run `cargo run -- config schema > schema/culvert-config.schema.json`.
 - **Subcommands.** `culvert config schema` prints the schema; `culvert config
-  defaults` prints the default config as TOML headed by a `#:schema` line for
-  editors, and that output loads back unchanged through `--config`.
+  defaults` prints every key at its default, headed by `#:schema
+  ./culvert-config.schema.json` so editors check against the schema written
+  next to the file by the same binary (a schema from `main` may know keys an
+  older binary rejects). The output loads back unchanged through `--config`,
+  but it is a reference: a deployed file should hold only the keys it
+  changes, or it pins today's defaults across later upgrades.
 
 ## Milestone status
 
 All milestones through 0.3.0 and the liveness work landed. `cargo build` +
-`cargo test` (71 tests) + `cargo clippy --all-targets` are clean, and a live
+`cargo test` (76 tests) + `cargo clippy --all-targets` are clean, and a live
 loopback — real `serve` + `connect` over localhost, forwarding a Unix socket to
 an echo server, 300 KiB (> the initial credit) — round-trips byte-intact.
 
@@ -282,6 +297,17 @@ until it does. Add `--allow-dial` for each endpoint the server's forwards
 target (today `unix:/tmp/muse-echo.sock`, for 8787's
 `unix:/tmp/chost-probe.sock => peer:unix:/tmp/muse-echo.sock`) in the same
 change that replaces the binary.
+
+**`--config`** exists only from this build on; an older binary exits with
+"unexpected argument '--config'". Add it to a unit in the same change that
+installs a binary that has it, and take it out again on a rollback. The
+`CULVERT_*` environment knobs are gone and now silently ignored; their
+replacements, in milliseconds where they were seconds:
+`CULVERT_RECONNECT=0` -> `[reconnect] enabled = false`; `CULVERT_PROBE=0` ->
+`[forward.probe] enabled = false`; `CULVERT_PROBE_IDLE_SECS`,
+`_INTERVAL_SECS`, `_TIMEOUT_SECS` -> `[forward.probe] idle_ms`,
+`interval_ms`, `timeout_ms`; `CULVERT_TELEMETRY_SECS` -> `[telemetry]
+interval_ms`, with `enabled = false` in place of `0`.
 
 **Who applies what.** The chost half needs root, because the units are system
 units running as the `culvert` user from root-owned paths: install

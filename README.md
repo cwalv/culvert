@@ -69,27 +69,33 @@ culvert connect https://YOUR.DOMAIN/culvert \
 Both `serve` and `connect` take `--config <path>`: a TOML file of tuning
 values (keepalive and dead-peer intervals, timeouts, backoffs, buffer and
 window sizes). Every key is optional and an omitted one keeps its default, so
-no file at all means the shipped behaviour. Units are in the key names:
+no file at all means the shipped behaviour. Write only the keys you change:
+a file listing every key pins today's defaults across later upgrades. Units
+are in the key names:
 
 ```toml
-#:schema https://raw.githubusercontent.com/cwalv/culvert/main/schema/culvert-config.schema.json
+#:schema ./culvert-config.schema.json
 
-[mux]
-keepalive_interval_ms = 4000
-dead_peer_timeout_ms = 12000
+[forward.probe]
+idle_ms = 120000
 ```
 
 ```sh
-culvert config defaults > culvert.toml   # every key with its default
-culvert config schema                    # the JSON Schema (also in schema/)
+culvert config schema > culvert-config.schema.json   # next to the config file
+culvert config defaults                              # every key at its default, for reference
 culvert connect ... --config culvert.toml
 ```
 
-Unknown keys, wrong types and inconsistent values (a dead-peer timeout not
-above twice the keepalive interval, say) are rejected at startup with the key
-path. The schema (`schema/culvert-config.schema.json`) describes every key, its
-unit and default, and marks the values both ends must set identically
-(`mux.max_chunk_bytes`, `mux.initial_credit_bytes`).
+Write the schema with the same binary that reads the config: it rejects keys
+it does not know, and a newer schema may list some. Unknown keys, wrong types
+and inconsistent values (a dead-peer timeout not above twice the keepalive
+interval, say) are rejected at startup with the key path. The schema (also
+committed as `schema/culvert-config.schema.json`) describes every key, its
+unit and default, and which values are constrained by the peer's: the mux
+keepalive must stay under half the peer's dead-peer timeout, and the server's
+SSE session grace must exceed the client's redial backoff cap, so change
+those on both ends together. An older binary refuses `--config`; add the flag
+only with a binary that has it.
 
 ## Deployment prerequisites (server side)
 
