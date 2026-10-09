@@ -622,7 +622,9 @@ async fn side_sessions_coexist_and_own_no_forwards() {
 
 /// A side session never becomes a main one: a server from before admission
 /// would make it so, so the client stops before the handshake message that
-/// would establish it there. A main session still opens.
+/// would establish it there. It stops short of a server that does not report
+/// refusals too, since its stream goes to an endpoint chosen per call. A
+/// main session still opens.
 #[tokio::test]
 async fn a_side_session_stops_short_of_a_server_without_admission() {
     timeout(TEST_TIMEOUT, async {
@@ -639,10 +641,25 @@ async fn a_side_session_stops_short_of_a_server_without_admission() {
                 instance: None,
                 take_over: false,
                 pong: false,
+                refusals: false,
             }),
         };
-        for server_hello in [Vec::new(), before_admission.encode()] {
-            for role in [SessionRole::Side, SessionRole::Main] {
+        let before_refusals = Hello {
+            record: before_admission.record.clone().map(|r| Record {
+                admission: true,
+                ..r
+            }),
+            ..before_admission.clone()
+        };
+        for (server_hello, roles) in [
+            (Vec::new(), &[SessionRole::Side, SessionRole::Main][..]),
+            (
+                before_admission.encode(),
+                &[SessionRole::Side, SessionRole::Main],
+            ),
+            (before_refusals.encode(), &[SessionRole::Side]),
+        ] {
+            for &role in roles {
                 let mut cfg = fx.client_cfg(vec![], &[]);
                 cfg.role = role;
                 let (a, b) = mem::duplex();
@@ -662,6 +679,7 @@ async fn a_side_session_stops_short_of_a_server_without_admission() {
                             format!("{err:#}").contains("predates side sessions"),
                             "{err:#}"
                         );
+                        assert!(err.downcast_ref::<session::OldServer>().is_some());
                         assert!(server.is_err(), "the server established the side session");
                     }
                     SessionRole::Main => {

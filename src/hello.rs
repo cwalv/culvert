@@ -71,6 +71,11 @@ pub struct Record {
     /// The sender answers a `TimedPing` with a `Pong`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub pong: bool,
+    /// The sender dials only what its `--allow-dial` lists, and closes a
+    /// stream it does not take on or that fails with the cause, so a stream
+    /// that ends without one ended cleanly.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub refusals: bool,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -118,6 +123,7 @@ impl Hello {
                 instance: ask.and_then(|a| a.instance.clone()),
                 take_over: ask.is_some_and(|a| a.take_over),
                 pong: true,
+                refusals: true,
             }),
         }
     }
@@ -125,6 +131,12 @@ impl Hello {
     /// The peer takes part in admission.
     pub fn admission(&self) -> bool {
         self.record.as_ref().is_some_and(|r| r.admission)
+    }
+
+    /// The peer polices its dials and says why a stream ended badly: a
+    /// stream to an endpoint chosen per call may go over it.
+    pub fn refusals(&self) -> bool {
+        self.record.as_ref().is_some_and(|r| r.refusals)
     }
 
     /// What a client peer asks; one that says nothing asks for a main
@@ -275,6 +287,7 @@ mod tests {
                 instance: None,
                 take_over: false,
                 pong: false,
+                refusals: false,
             }),
         }
     }
@@ -430,6 +443,7 @@ mod tests {
                 instance: None,
                 take_over: false,
                 pong: false,
+                refusals: false,
             }),
         }
     }

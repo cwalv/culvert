@@ -27,10 +27,10 @@ use crate::session::{self, SessionConfig, Shutdown};
 /// cause of every code but 0.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Exit {
-    /// 0: both directions ended cleanly.
+    /// 0: both directions ended and neither end reported a failure.
     Clean,
     /// 1: anything else: a config or key file, stdin or stdout failing, an
-    /// interrupt.
+    /// interrupt, the stream failing at the peer's endpoint (`io_error`).
     Failed,
     /// 2: a bad command line, or no control socket named.
     Usage,
@@ -53,6 +53,8 @@ pub enum Exit {
     /// 8: the daemon's answer was not the control protocol, or it said the
     /// request was bad.
     Protocol,
+    /// 9: the peer's build predates stdio streams (`old_peer`).
+    OldPeer,
 }
 
 impl Exit {
@@ -67,6 +69,7 @@ impl Exit {
             Exit::TunnelDown => 6,
             Exit::NoControl => 7,
             Exit::Protocol => 8,
+            Exit::OldPeer => 9,
         }
     }
 
@@ -78,6 +81,7 @@ impl Exit {
             control::NO_SESSION => Exit::NoTunnel,
             "tunnel_down" | "shutdown" => Exit::TunnelDown,
             control::BAD_REQUEST => Exit::Protocol,
+            control::OLD_PEER => Exit::OldPeer,
             _ => Exit::Failed,
         }
     }
@@ -86,8 +90,10 @@ impl Exit {
 /// The exit codes, for `--help`.
 pub const EXIT_CODES: &str = "\
 Exit codes:
-  0  both directions ended cleanly
-  1  other failure: config or key file, stdin/stdout, interrupted
+  0  both directions ended and neither end reported a failure (as over TCP,
+     not proof that the peer's endpoint read the last bytes)
+  1  other failure: config or key file, stdin/stdout, interrupted, or the
+     stream failed at the peer's endpoint (io_error)
   2  bad command line, or no control socket named
   3  not_allowed: the peer's --allow-dial does not list the endpoint
   4  dial_failed / dial_timeout: the peer could not reach the endpoint
@@ -96,6 +102,8 @@ Exit codes:
   6  the tunnel went down, or the peer or the daemon stopped, mid-stream
   7  control socket missing, refusing connections, or permission denied
   8  control protocol error
+  9  old_peer: the peer's build predates stdio streams (it may dial what its
+     --allow-dial does not list, and cannot say why it refused); upgrade it
 stderr names the cause.";
 
 /// Exits the process with `exit`'s code. A pending read of stdin is never
@@ -285,6 +293,10 @@ async fn carry_once(
         Ok(None) => {
             say("connect", "interrupted before the tunnel came up");
             return Exit::Failed;
+        }
+        Err(e) if e.downcast_ref::<session::OldServer>().is_some() => {
+            say("connect", format!("{}: {e:#}", control::OLD_PEER));
+            return Exit::OldPeer;
         }
         Err(e) => {
             say("connect", format!("no tunnel: {e:#}"));

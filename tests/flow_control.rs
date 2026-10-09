@@ -102,6 +102,7 @@ fn record(window: Option<u32>) -> Vec<u8> {
             instance: None,
             take_over: false,
             pong: false,
+            refusals: false,
         }),
     }
     .encode()

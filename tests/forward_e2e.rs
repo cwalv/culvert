@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use culvert::config::{Config, MuxConfig};
 use culvert::events::{Events, Scope, Side};
-use culvert::forward::{self, DialPolicy, Endpoint, Forward, Listeners};
+use culvert::forward::{self, DialPolicy, Endpoint, Forward, Listeners, Refusals};
 use culvert::keys;
 use culvert::mux::{Mux, Peer};
 use culvert::secure::SecureChannel;
@@ -127,7 +127,7 @@ async fn run_test(allow_echo: bool) {
         )
         .await
         .unwrap();
-    let _published = listeners.publish(&mux, &scope);
+    let _published = listeners.publish(&mux, &scope, Refusals(true));
 
     // Wait for the client-side listener socket to actually exist before dialing it.
     for _ in 0..200 {

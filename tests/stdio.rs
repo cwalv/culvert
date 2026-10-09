@@ -17,11 +17,15 @@ use tokio::task::JoinHandle;
 use tokio::time::{timeout, Instant};
 
 use culvert::config::{Config, ControlConfig, MuxConfig};
-use culvert::control::{self, ControlSocket, End};
-use culvert::events::{Event, Kind as EventKind};
+use culvert::control::{self, ControlSocket, End, Request};
+use culvert::events::{Event, Kind as EventKind, Scope, Side};
 use culvert::faultproxy::FaultProxy;
+use culvert::forward::Refusals;
 use culvert::hello::SessionRole;
+use culvert::mux::{Mux, Peer};
+use culvert::secure::SecureChannel;
 use culvert::session::SessionConfig;
+use culvert::transport::mem;
 
 mod stack;
 use stack::*;
@@ -349,6 +353,17 @@ async fn no_session_within_the_wait_exits_5() {
     assert!(started.elapsed() >= Duration::from_millis(300));
 }
 
+/// The frames of a whole control-socket answer.
+fn frames(mut answer: &[u8]) -> Vec<(u8, Vec<u8>)> {
+    let mut out = Vec::new();
+    while !answer.is_empty() {
+        let len = u32::from_be_bytes(answer[1..5].try_into().unwrap()) as usize;
+        out.push((answer[0], answer[5..5 + len].to_vec()));
+        answer = &answer[5 + len..];
+    }
+    out
+}
+
 /// A request made before the session is up waits for it.
 #[tokio::test]
 async fn a_request_waits_for_the_session() {
@@ -359,14 +374,38 @@ async fn a_request_waits_for_the_session() {
     let client_cfg = fx.client_cfg(vec![], &[]);
     let ctl = fx.path("c.ctl");
     let _control = control_at(&client_cfg, &ctl);
-    let child = stdio_cmd(&ctl, &peer(&echo)).spawn().unwrap();
-    let ran = tokio::spawn(feed(child, b"early".to_vec()));
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut conn = UnixStream::connect(&ctl).await.unwrap();
+    let mut request = serde_json::to_vec(&Request {
+        dial: format!("unix:{}", echo.display()),
+    })
+    .unwrap();
+    request.extend_from_slice(b"\nearly");
+    conn.write_all(&request).await.unwrap();
+    conn.shutdown().await.unwrap();
+    let mut byte = [0u8; 1];
+    assert!(
+        timeout(Duration::from_millis(200), conn.read(&mut byte))
+            .await
+            .is_err(),
+        "answered with no session up"
+    );
+
     let server = spawn_server(server_cfg).await;
     let _client = spawn_client(format!("http://{server}"), Kind::Ws, client_cfg);
-    let ran = ran.await.unwrap();
-    assert_eq!(ran.code, Some(0), "{}", ran.err);
-    assert_eq!(ran.out, b"early");
+    let mut answer = Vec::new();
+    timeout(BOUND, conn.read_to_end(&mut answer))
+        .await
+        .expect("no answer once the session came up")
+        .unwrap();
+    let end = serde_json::to_vec(&End::default()).unwrap();
+    assert_eq!(
+        frames(&answer),
+        [
+            (control::DATA, b"early".to_vec()),
+            (control::EOF, vec![]),
+            (control::END, end),
+        ]
+    );
 }
 
 /// Leaves a socket file at `path` that nothing listens on. A child another
@@ -437,6 +476,33 @@ async fn the_config_file_names_the_control_socket() {
     assert_eq!(ran.out, b"via the config");
 }
 
+/// `culvert stdio` keeps stdout for the stream: what its config file warns
+/// about goes to stderr.
+#[tokio::test]
+async fn culvert_stdio_logs_to_stderr() {
+    let p = pair("stdiologs", Kind::Ws, Config::default()).await;
+    let file = p.fx.path("c.toml");
+    std::fs::write(
+        &file,
+        format!(
+            "[control]\nsocket = \"{}\"\n[mux]\nkeepalive_interval_ms = 200\ndead_peer_timeout_ms = 1000\n",
+            p.client_ctl.display()
+        ),
+    )
+    .unwrap();
+    let ran = run(
+        culvert()
+            .args(["stdio", "--config"])
+            .arg(&file)
+            .arg(peer(&p.server_echo)),
+        b"only the stream",
+    )
+    .await;
+    assert_eq!(ran.code, Some(0), "{}", ran.err);
+    assert_eq!(ran.out, b"only the stream");
+    assert!(ran.err.contains("WARN"), "{}", ran.err);
+}
+
 /// A daemon answering outside the protocol exits 8.
 #[tokio::test]
 async fn a_malformed_answer_exits_8() {
@@ -473,6 +539,72 @@ async fn a_bad_request_is_answered_with_bad_request() {
         let end: End = serde_json::from_slice(&answer[5..]).unwrap();
         assert_eq!(end.cause.as_deref(), Some(control::BAD_REQUEST), "{end:?}");
     }
+}
+
+/// A request line longer than `control::MAX_REQUEST_BYTES` is answered with
+/// `bad_request` at once, not buffered until the request timeout.
+#[tokio::test]
+async fn an_overlong_request_is_cut_off() {
+    let fx = Fixture::new("longreq");
+    let mut cfg = fx.client_cfg(vec![], &[]);
+    cfg.tuning.control.request_timeout_ms = 60_000;
+    let ctl = fx.path("c.ctl");
+    let _control = control_at(&cfg, &ctl);
+    let mut conn = UnixStream::connect(&ctl).await.unwrap();
+    conn.write_all(&vec![b'a'; control::MAX_REQUEST_BYTES + 1000])
+        .await
+        .unwrap();
+    let mut answer = Vec::new();
+    timeout(BOUND, conn.read_to_end(&mut answer))
+        .await
+        .expect("an overlong request was still being read")
+        .unwrap();
+    let frames = frames(&answer);
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    assert_eq!(frames[0].0, control::END);
+    let end: End = serde_json::from_slice(&frames[0].1).unwrap();
+    assert_eq!(end.cause.as_deref(), Some(control::BAD_REQUEST), "{end:?}");
+    drop(conn);
+}
+
+/// Both ends of a session over memory, neither saying anything about
+/// itself in its handshake, as builds before versioning do.
+async fn unversioned_pair(fx: &Fixture) -> (std::sync::Arc<Mux>, Mux) {
+    let (a, b) = mem::duplex();
+    let (ours, theirs) = tokio::join!(
+        SecureChannel::initiator(Box::new(a), &fx.client.private, &fx.server.public, &[]),
+        SecureChannel::responder(Box::new(b), &fx.server.private, &fx.client.public, &[]),
+    );
+    let peer = Peer::like(&MuxConfig::DEFAULT);
+    (
+        std::sync::Arc::new(Mux::start(ours.unwrap(), true, MuxConfig::DEFAULT, peer)),
+        Mux::start(theirs.unwrap(), false, MuxConfig::DEFAULT, peer),
+    )
+}
+
+/// A session whose peer predates stdio streams, which may dial what its
+/// `--allow-dial` does not list and cannot say why it refused a stream,
+/// carries none: the request ends `old_peer`, exit 9, and no stream opens.
+#[tokio::test]
+async fn a_peer_that_predates_stdio_streams_carries_none() {
+    let fx = Fixture::new("oldpeer");
+    let cfg = fx.client_cfg(vec![], &[]);
+    let ctl = fx.path("c.ctl");
+    let _control = control_at(&cfg, &ctl);
+    let (ours, theirs) = unversioned_pair(&fx).await;
+    let scope = Scope::new(&cfg.events, Side::Client);
+    let _published = cfg.listeners.publish(&ours, &scope, Refusals(false));
+    let ran = run(&mut stdio_cmd(&ctl, "peer:unix:/x.sock"), b"x").await;
+    assert_eq!(ran.code, Some(9), "{}", ran.err);
+    assert!(
+        ran.err.starts_with("culvert stdio: old_peer: "),
+        "{}",
+        ran.err
+    );
+    assert!(ran.out.is_empty());
+    let _marker = ours.open("marker").await;
+    let (first, _) = timeout(BOUND, theirs.accept()).await.unwrap().unwrap();
+    assert_eq!(first, "marker", "a stream went to the old peer");
 }
 
 /// The daemon's stream events name the listener `stdio`.
@@ -881,6 +1013,142 @@ async fn connect_stdio_half_closes_each_way() {
         timeout(BOUND, read.recv()).await.unwrap().unwrap(),
         b"after its EOF"
     );
+}
+
+/// A one-off whose session ends while the peer's last bytes still wait for
+/// stdout hands every one of them on before it exits 6.
+#[tokio::test]
+async fn connect_stdio_hands_on_the_peers_last_bytes_when_the_session_ends() {
+    let fx = Fixture::new("oneoff-tail");
+    let talker = fx.path("talk.sock");
+    // Within one receive window, so the server sends it all with no credit.
+    let data = pattern(192 * 1024);
+    let listener = UnixListener::bind(&talker).unwrap();
+    let (wrote, written) = tokio::sync::oneshot::channel();
+    let sent = data.clone();
+    tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        sock.write_all(&sent).await.unwrap();
+        let _ = wrote.send(());
+        // Held open: the session ends before the stream does.
+        tokio::time::sleep(LONG).await;
+        drop(sock);
+    });
+    let mut server_cfg = fx.server_cfg(vec![], &[&talker]);
+    server_cfg.tuning.session.shutdown_drain_ms = 300;
+    let mut events = server_cfg.events.subscribe();
+    let shutdown = server_cfg.shutdown.clone();
+    let server = spawn_server(server_cfg).await;
+    let mut child = one_off(&fx, &format!("http://{server}"), "ws", &peer(&talker))
+        .spawn()
+        .unwrap();
+    let stdin = child.stdin.take().unwrap();
+    timeout(BOUND, written).await.unwrap().unwrap();
+    // stdout is not read until the server's Bye, behind its last bytes, is
+    // out: those bytes then wait in the one-off for stdout.
+    shutdown.begin();
+    next_event(&mut events, |e| {
+        e.event == EventKind::SessionDown && e.role == Some(SessionRole::Side)
+    })
+    .await;
+    let mut got = Vec::new();
+    timeout(BOUND, child.stdout.take().unwrap().read_to_end(&mut got))
+        .await
+        .expect("stdout still open after the session ended")
+        .unwrap();
+    let status = timeout(BOUND, child.wait()).await.unwrap().unwrap();
+    let mut err = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut err)
+        .await
+        .unwrap();
+    assert_eq!(status.code(), Some(6), "{err}");
+    assert!(
+        got == data,
+        "{} of {} bytes reached stdout: {err}",
+        got.len(),
+        data.len()
+    );
+    drop(stdin);
+}
+
+/// A one-off sees EOF and exits 6 at once when its ws link is reset, and
+/// within the dead-peer bound when the link goes silent.
+#[tokio::test]
+async fn connect_stdio_exits_6_promptly_when_the_link_goes_down() {
+    for freeze in [false, true] {
+        let fx = Fixture::new(if freeze {
+            "oneoff-freeze"
+        } else {
+            "oneoff-reset"
+        });
+        let echo = fx.path("e.sock");
+        echo_server(&echo);
+        let mut server_cfg = fx.server_cfg(vec![], &[&echo]);
+        server_cfg.tuning.mux = MuxConfig {
+            keepalive_interval_ms: 200,
+            dead_peer_timeout_ms: 1_000,
+            ..MuxConfig::DEFAULT
+        };
+        let server = spawn_server(server_cfg).await;
+        let proxy = FaultProxy::start(server).await.unwrap();
+        let file = fx.path("c.toml");
+        std::fs::write(
+            &file,
+            "[mux]\nkeepalive_interval_ms = 200\ndead_peer_timeout_ms = 1000\n",
+        )
+        .unwrap();
+        let mut child = one_off(&fx, &proxy.url(), "ws", &peer(&echo))
+            .arg("--config")
+            .arg(&file)
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        stdin.write_all(b"ping").await.unwrap();
+        let mut got = [0u8; 4];
+        timeout(BOUND, stdout.read_exact(&mut got))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&got, b"ping");
+
+        let downed = Instant::now();
+        if freeze {
+            proxy.freeze();
+        } else {
+            proxy.reset();
+        }
+        let mut rest = Vec::new();
+        timeout(BOUND, stdout.read_to_end(&mut rest))
+            .await
+            .expect("stdout still open after the drop")
+            .unwrap();
+        let status = timeout(BOUND, child.wait()).await.unwrap().unwrap();
+        let took = downed.elapsed();
+        let mut err = String::new();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut err)
+            .await
+            .unwrap();
+        assert_eq!(status.code(), Some(6), "freeze={freeze}: {err}");
+        assert!(
+            err.contains("culvert connect: tunnel_down"),
+            "freeze={freeze}: {err}"
+        );
+        let bound = match freeze {
+            false => Duration::from_millis(500),
+            true => Duration::from_millis(2_000),
+        };
+        assert!(took < bound, "freeze={freeze}: exited after {took:?}");
+        drop(stdin);
+    }
 }
 
 /// The one-off's exit codes: 3 for the server's policy, 4 for a dial that

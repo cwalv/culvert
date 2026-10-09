@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result};
 use tokio::sync::watch;
 
 use crate::config::{ms, Config};
@@ -184,6 +184,23 @@ impl std::fmt::Display for NoVerdict {
 
 impl std::error::Error for NoVerdict {}
 
+/// A side session's server predates side sessions and stdio streams; holds
+/// its build.
+#[derive(Debug)]
+pub struct OldServer(pub String);
+
+impl std::fmt::Display for OldServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the server (build {}) predates side sessions and stdio streams; upgrade it",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for OldServer {}
+
 /// An authenticated session: its mux, what the peer said about itself, and
 /// its lifecycle events.
 pub struct Session {
@@ -283,17 +300,18 @@ async fn handshake(
                 let half = SecureChannel::initiate(t, &cfg.our_key, &cfg.peer_pub).await?;
                 answered.store(true, Ordering::Relaxed);
                 // A server without admission would make a side session its
-                // main one, ending the live main session: stop before message
-                // 3, which is what would establish it.
+                // main one, ending the live main session, and one without
+                // refusals may dial what its policy does not list: stop
+                // before message 3, which is what would establish it.
                 if cfg.role == SessionRole::Side {
                     if let Ok(server) = Hello::decode(half.peer_hello()) {
-                        if !server.admission() {
-                            return Err(anyhow!(
-                                "the server (build {}) predates side sessions; upgrade it",
+                        if !server.admission() || !server.refusals() {
+                            return Err(OldServer(
                                 server
                                     .record
-                                    .map_or(crate::hello::UNKNOWN.into(), |r| r.build)
-                            ));
+                                    .map_or(crate::hello::UNKNOWN.into(), |r| r.build),
+                            )
+                            .into());
                         }
                     }
                 }
@@ -449,7 +467,10 @@ pub async fn forward(
                 .bind(&cfg.forwards, &cfg.tuning, &cfg.metrics, &process, patience)
                 .await?;
             cfg.metrics.track(mux);
-            Some(cfg.listeners.publish(mux, scope))
+            Some(
+                cfg.listeners
+                    .publish(mux, scope, forward::Refusals(session.peer.refusals())),
+            )
         }
         SessionRole::Side => None,
     };

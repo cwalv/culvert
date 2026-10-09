@@ -289,7 +289,7 @@ impl Default for Listeners {
 enum Live {
     Gap,
     /// Held weakly: the listeners never keep a session's tunnel up.
-    Up(Weak<Mux>, Box<Scope>, Draining),
+    Up(Weak<Mux>, Box<Scope>, Draining, Refusals),
     /// Released: connections still waiting are closed.
     Released,
 }
@@ -298,6 +298,11 @@ enum Live {
 /// connections then wait for the next session.
 #[derive(Clone, Default)]
 struct Draining(Arc<AtomicBool>);
+
+/// Whether the session's peer polices its dials and says why a stream ended
+/// badly ([`crate::hello::Hello::refusals`]).
+#[derive(Clone, Copy)]
+pub struct Refusals(pub bool);
 
 /// A live session, as a connection uses it.
 struct Route {
@@ -309,8 +314,8 @@ struct Route {
 impl Live {
     fn session(&self) -> Option<Route> {
         match self {
-            Live::Up(_, _, draining) if draining.0.load(Ordering::Relaxed) => None,
-            Live::Up(mux, scope, draining) => {
+            Live::Up(_, _, draining, _) if draining.0.load(Ordering::Relaxed) => None,
+            Live::Up(mux, scope, draining, _) => {
                 mux.upgrade().filter(|mux| !mux.is_down()).map(|mux| Route {
                     mux,
                     scope: Scope::clone(scope),
@@ -318,6 +323,13 @@ impl Live {
                 })
             }
             _ => None,
+        }
+    }
+
+    fn refusals(&self) -> Refusals {
+        match self {
+            Live::Up(_, _, _, refusals) => *refusals,
+            _ => Refusals(false),
         }
     }
 }
@@ -414,12 +426,14 @@ impl Listeners {
         Ok(())
     }
 
-    /// New connections go to `mux` until the returned guard drops.
-    pub fn publish(&self, mux: &Arc<Mux>, scope: &Scope) -> Published<'_> {
+    /// New connections go to `mux`, whose peer `refusals` describes, until
+    /// the returned guard drops.
+    pub fn publish(&self, mux: &Arc<Mux>, scope: &Scope, refusals: Refusals) -> Published<'_> {
         self.live.send_replace(Live::Up(
             Arc::downgrade(mux),
             Box::new(scope.clone()),
             Draining::default(),
+            refusals,
         ));
         Published {
             listeners: self,
@@ -428,15 +442,17 @@ impl Listeners {
     }
 
     /// [`carry`] `sock` over the session these listeners publish: a stream
-    /// the caller asks for itself, as forwarded connections are carried.
+    /// to an endpoint the caller chose, carried as forwarded connections
+    /// are, but only over a session whose peer polices its dials and says
+    /// why a stream ended badly.
     pub async fn carry(
         &self,
         sock: &mut dyn Socket,
         at: &Endpoints,
         stat: &ForwardStat,
         cfg: &ForwardConfig,
-    ) -> Option<Relayed> {
-        carry(sock, self.live.subscribe(), at, stat, cfg).await
+    ) -> Result<Relayed, NotCarried> {
+        carry(sock, self.live.subscribe(), at, stat, cfg, Refusals(true)).await
     }
 
     /// Close every listener, unlinking each unix path still ours, and every
@@ -464,7 +480,7 @@ pub struct Published<'a> {
 impl Drop for Published<'_> {
     fn drop(&mut self) {
         self.listeners.live.send_if_modified(|live| match live {
-            Live::Up(mux, _, _) if mux.ptr_eq(&self.mux) => {
+            Live::Up(mux, _, _, _) if mux.ptr_eq(&self.mux) => {
                 *live = Live::Gap;
                 true
             }
@@ -499,17 +515,17 @@ impl Drop for BoundForward {
     }
 }
 
-/// The live session, waiting until `deadline` for one; `None` if none comes
-/// or the listeners are released.
+/// The live session and what its peer reports, waiting until `deadline`
+/// for one; `None` if none comes or the listeners are released.
 async fn live_session(
     mut live: watch::Receiver<Live>,
     deadline: tokio::time::Instant,
-) -> Option<Route> {
+) -> Option<(Route, Refusals)> {
     let waiting = async {
         loop {
             let now = live.borrow_and_update().clone();
             if let Some(up) = now.session() {
-                return Some(up);
+                return Some((up, now.refusals()));
             }
             if matches!(now, Live::Released) || live.changed().await.is_err() {
                 return None;
@@ -615,38 +631,57 @@ async fn accept_loop(
         let at = at.clone();
         let stat = stat.clone();
         let cfg = cfg.clone();
-        tokio::spawn(async move { carry(&mut *sock, live, &at, &stat, &cfg).await });
+        tokio::spawn(
+            async move { carry(&mut *sock, live, &at, &stat, &cfg, Refusals(false)).await },
+        );
     }
 }
 
+/// Why [`Listeners::carry`] relayed nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotCarried {
+    /// No session came up within `forward.session_wait_ms`, or the
+    /// listeners were released.
+    NoSession,
+    /// The live session's peer predates [`Refusals`].
+    OldPeer,
+}
+
 /// Relays `sock` to `at.dial` on the peer over the live session, waiting up
-/// to `forward.session_wait_ms` for one. A connection the peer refuses
-/// because it is shutting down starts over on the next session, what it had
-/// sent replayed first, unless the peer had answered it or it sent more than
-/// `forward.replay_bytes`. `None` if no session came before anything was
-/// relayed.
+/// to `forward.session_wait_ms` for one, and only over one whose peer
+/// `needs` [`Refusals`]. A connection the peer refuses because it is
+/// shutting down starts over on the next session, what it had sent replayed
+/// first, unless the peer had answered it or it sent more than
+/// `forward.replay_bytes`. An error if nothing was relayed.
 async fn carry(
     sock: &mut dyn Socket,
     live: watch::Receiver<Live>,
     at: &Endpoints,
     stat: &ForwardStat,
     cfg: &ForwardConfig,
-) -> Option<Relayed> {
+    needs: Refusals,
+) -> Result<Relayed, NotCarried> {
     let wait = ms(cfg.session_wait_ms);
     let deadline = tokio::time::Instant::now() + wait;
     let mut replay = Replay::up_to(cfg.replay_bytes as usize);
     let mut refused = None;
     let relayed = loop {
-        let Some(route) = live_session(live.clone(), deadline).await else {
+        let Some((route, refusals)) = live_session(live.clone(), deadline).await else {
             tracing::debug!(
                 "forward {}: no session within {wait:?}; closing a connection",
                 at.dial
             );
             match refused {
                 Some(relayed) => break relayed,
-                None => return None,
+                None => return Err(NotCarried::NoSession),
             }
         };
+        if needs.0 && !refusals.0 {
+            match refused {
+                Some(relayed) => break relayed,
+                None => return Err(NotCarried::OldPeer),
+            }
+        }
         if refused.is_none() {
             stat.on_open();
         }
@@ -667,7 +702,7 @@ async fn carry(
             stat.on_dial_failure(cause.as_str());
         }
     }
-    Some(relayed)
+    Ok(relayed)
 }
 
 /// One stream to `at.dial` over `route`, from `stream_open` to
@@ -850,7 +885,11 @@ async fn relay(
         delivered: &delivered,
     };
     let cut = AtomicBool::new(false);
-    let mut peer = ToPeer { stream, cut: &cut };
+    let mut peer = ToPeer {
+        stream,
+        cut: &cut,
+        broken: false,
+    };
     let tunnel_down = || Some((Cause::TunnelDown, "tunnel down".to_string()));
     let copied = {
         let copy = tokio::io::copy_bidirectional_with_sizes(&mut local, &mut peer, buffer, buffer);
@@ -872,8 +911,6 @@ async fn relay(
         }
     };
     let failed = match copied {
-        None => tunnel_down(),
-        Some(Ok(_)) => None,
         Some(Err(e)) => match Refused::of(&e) {
             Some(refused) => Some(peer_refusal(refused)),
             None if down.is_down() => tunnel_down(),
@@ -884,6 +921,9 @@ async fn relay(
                 Some((Cause::IoError, reason))
             }
         },
+        _ if peer.broken => tunnel_down(),
+        None => tunnel_down(),
+        Some(Ok(_)) => None,
     };
     Relayed {
         to_peer: local.read,
@@ -892,11 +932,14 @@ async fn relay(
     }
 }
 
-/// The stream as a relay copies to it: once `cut`, writes to the peer wait
+/// The stream as a relay copies to and from it. A stream the tunnel took
+/// down reads as an EOF (`broken`), since a copy that reads an error drops
+/// what it holds for the local socket. Once `cut`, writes to the peer wait
 /// rather than fail, so they never end the copy toward the local socket.
 struct ToPeer<'a> {
     stream: Stream,
     cut: &'a AtomicBool,
+    broken: bool,
 }
 
 impl AsyncRead for ToPeer<'_> {
@@ -905,7 +948,13 @@ impl AsyncRead for ToPeer<'_> {
         cx: &mut TaskContext<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.stream).poll_read(cx, buf)
+        match ready!(Pin::new(&mut self.stream).poll_read(cx, buf)) {
+            Err(e) if Refused::of(&e).is_none() => {
+                self.broken = true;
+                Poll::Ready(Ok(()))
+            }
+            read => Poll::Ready(read),
+        }
     }
 }
 
@@ -1139,11 +1188,14 @@ mod tests {
     }
 
     impl Relaying {
-        /// Sends `n` bytes and EOF from the client, then ends the session
-        /// with a Bye behind them, and waits until the server's mux is down.
-        async fn send_then_end(&mut self, n: usize) {
+        /// Sends `n` bytes, and EOF if `eof`, from the client, then ends
+        /// the session with a Bye behind them, and waits until the server's
+        /// mux is down.
+        async fn send_then_end(&mut self, n: usize, eof: bool) {
             self.out.write_all(&vec![7u8; n]).await.unwrap();
-            self.out.shutdown().await.unwrap();
+            if eof {
+                self.out.shutdown().await.unwrap();
+            }
             self.client.finish(Some(Bye {
                 cause: ProtoCause::Done,
                 reason: "done".into(),
@@ -1167,7 +1219,7 @@ mod tests {
     #[tokio::test]
     async fn bytes_received_before_the_mux_goes_down_reach_the_local_socket() {
         let mut r = relaying(ForwardConfig::DEFAULT).await;
-        r.send_then_end(100_000).await;
+        r.send_then_end(100_000, true).await;
         let mut got = Vec::new();
         timeout(BOUND, r.local.read_to_end(&mut got))
             .await
@@ -1177,12 +1229,30 @@ mod tests {
         assert_eq!(r.relayed().await.from_peer, 1 + 100_000);
     }
 
+    /// Without the peer's EOF too, every byte the peer sent before its Bye
+    /// reaches the local socket, which then reads EOF, and the relay says
+    /// the tunnel went down.
+    #[tokio::test]
+    async fn bytes_queued_when_the_mux_goes_down_without_an_eof_all_reach_the_local_socket() {
+        let mut r = relaying(ForwardConfig::DEFAULT).await;
+        r.send_then_end(100_000, false).await;
+        let mut got = Vec::new();
+        timeout(BOUND, r.local.read_to_end(&mut got))
+            .await
+            .expect("the local socket never read EOF")
+            .unwrap();
+        assert_eq!(got.len(), 1 + 100_000);
+        let relayed = r.relayed().await;
+        assert_eq!(relayed.from_peer, 1 + 100_000);
+        assert_eq!(relayed.failed.map(|f| f.0), Some(Cause::TunnelDown));
+    }
+
     /// A local side still writing after the mux went down does not cut
     /// short the delivery of what the peer sent.
     #[tokio::test]
     async fn a_local_side_still_writing_does_not_end_the_drain() {
         let mut r = relaying(ForwardConfig::DEFAULT).await;
-        r.send_then_end(100_000).await;
+        r.send_then_end(100_000, true).await;
         r.local.write_all(b"x").await.unwrap();
         let mut got = Vec::new();
         timeout(BOUND, r.local.read_to_end(&mut got))
@@ -1202,7 +1272,7 @@ mod tests {
             ..ForwardConfig::DEFAULT
         };
         let mut r = relaying(cfg).await;
-        r.send_then_end(100_000).await;
+        r.send_then_end(100_000, true).await;
         let downed = std::time::Instant::now();
         let local = r.local;
         let relayed = timeout(BOUND, r.relaying)

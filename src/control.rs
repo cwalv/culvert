@@ -25,7 +25,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWrite
 use tokio::net::{UnixListener, UnixStream};
 
 use crate::config::{ms, ControlConfig, ForwardConfig};
-use crate::forward::{Endpoint, Endpoints, Listeners, Relayed};
+use crate::forward::{Endpoint, Endpoints, Listeners, NotCarried, Relayed};
 use crate::metrics::ForwardStat;
 use crate::session::SessionConfig;
 
@@ -39,6 +39,9 @@ pub const MAX_REQUEST_BYTES: usize = 4096;
 /// Most bytes of an [`End`] payload.
 pub const MAX_END_BYTES: usize = 64 * 1024;
 
+/// Why a stream is not carried over a peer that predates stdio streams.
+pub const OLD_PEER_REASON: &str = "the peer's build predates stdio streams: it may dial endpoints its --allow-dial does not list and cannot say why it refused one; upgrade it";
+
 /// What a stdio stream's events name as its listener.
 pub const LISTEN_LABEL: &str = "stdio";
 
@@ -50,6 +53,11 @@ pub const NO_SESSION: &str = "no_session";
 /// The request was missing, late or malformed.
 pub const BAD_REQUEST: &str = "bad_request";
 
+/// The peer's build predates stdio streams: it may dial endpoints its
+/// `--allow-dial` does not list, and a refusal from it reads as a clean
+/// end.
+pub const OLD_PEER: &str = "old_peer";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Request {
     /// The endpoint the peer dials, as in a forward's `peer:` target.
@@ -57,7 +65,7 @@ pub struct Request {
 }
 
 /// How a stream ended: no cause for a clean end of both directions, else an
-/// event cause name or [`NO_SESSION`] / [`BAD_REQUEST`].
+/// event cause name or [`NO_SESSION`] / [`BAD_REQUEST`] / [`OLD_PEER`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct End {
     pub cause: Option<String>,
@@ -270,8 +278,8 @@ async fn answer(conn: UnixStream, desk: &Desk) {
                 .carry(&mut framed, &at, &desk.stat, &desk.forward)
                 .await
             {
-                Some(relayed) => End::of(&relayed),
-                None => {
+                Ok(relayed) => End::of(&relayed),
+                Err(NotCarried::NoSession) => {
                     tracing::debug!("stdio stream to {}: no session", at.dial);
                     End::failed(
                         NO_SESSION,
@@ -280,6 +288,10 @@ async fn answer(conn: UnixStream, desk: &Desk) {
                             ms(desk.forward.session_wait_ms)
                         ),
                     )
+                }
+                Err(NotCarried::OldPeer) => {
+                    tracing::warn!("stdio stream to {} refused: {OLD_PEER_REASON}", at.dial);
+                    End::failed(OLD_PEER, OLD_PEER_REASON)
                 }
             }
         }

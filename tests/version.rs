@@ -92,6 +92,7 @@ fn other_protocol() -> Vec<u8> {
             instance: None,
             take_over: false,
             pong: false,
+            refusals: false,
         }),
     }
     .encode()
