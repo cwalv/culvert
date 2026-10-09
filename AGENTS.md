@@ -251,7 +251,9 @@ Baseline at 211caf6 (24-core host, 5 reps), the numbers a change should move:
    One Noise message ≈ 65519 plaintext bytes max.
 3. **Mux** (`src/proto.rs` frames; `src/mux.rs`) — many logical streams over one
    secure channel. Frames: `Open{id,dial}`, `Data{id,bytes}`, `Credit{id,bytes}`,
-   `Close{id,error}`, `Ping`; `postcard`-encoded (payloads as byte strings,
+   `Close{id,error}`, `Ping`, and the server's session verdict `Admitted`
+/ `Bye{cause,reason}` (sent only to a client whose record carries
+`admission`); `postcard`-encoded (payloads as byte strings,
    which encode exactly as a sequence of `u8`), one frame per Noise message.
    `mux.max_chunk_bytes` = 16 KiB per Data payload, a limit the sender sets
    for itself: the receiver accepts any `Data` that fits one Noise message.
@@ -303,8 +305,11 @@ Baseline at 211caf6 (24-core host, 5 reps), the numbers a change should move:
 **Handshake payload** (`src/hello.rs`): each side's Noise handshake payload
 (msg2 from the responder, msg3 from the initiator, read only from an
 authenticated peer) is a capability byte (bit 0: liveness) followed by a
-JSON record `{protocol, build, transport, window}` (`window`, the sender's
-per-stream receive window, is absent from builds before it). Readers ignore fields they do
+JSON record `{protocol, build, transport, window, admission, role,
+instance, take_over}` (`window`, the sender's per-stream receive window, is
+absent from builds before it; `admission` says the sender takes part in
+admission; `role` (main/side, absent = main), `instance` and `take_over`
+come from clients only). Readers ignore fields they do
 not know, so a later change adds a field (with a default) without a
 protocol bump; anything an older reader would misread is a `hello::PROTOCOL` bump.
 A reader compares `protocol` before it reads the rest of the record, so
@@ -334,10 +339,30 @@ upgrades and is bounded by the handshake deadline alone.
 ends: `establish` runs the Noise handshake under a 10 s deadline
 (`session.handshake_timeout_ms`), checks the peer's protocol and starts the
 mux; `run` forwards both ways until the mux goes down or a stop
-signal fires, then closes the mux so stray relays fail too. The server keeps
-**one live session**: every authenticated session is the one pinned peer, so a
-new one stops its predecessor and waits for it to release its listeners before
-binding its own (see `serve.rs`).
+signal fires, then closes the mux so stray relays fail too.
+
+**Admission** (`serve.rs`). Every authenticated session is the one pinned
+peer, and the server keeps one **main** session for it, which alone binds
+forwards (on both ends). A new main session is judged against the live one
+(`serve::judge`): no live one, admitted; the same client `instance`
+reconnecting, or a live one unheard (no inbound frame) for
+`mux.dead_peer_timeout_ms`, **superseded**; the newcomer asked `take_over`,
+the live one is **taken over**; otherwise the newcomer is **refused**. A
+replaced session is told why and given `session.takeover_timeout_ms` to
+release its listeners before the new one binds. The typed cause at each of
+these points is `proto::Bye { cause, reason }`, logged with a `cause` field.
+A client whose server takes part in admission waits for the verdict
+(`Admitted`, or `Bye` as an error) before `run` binds anything: binding a
+unix forward unlinks the path first, so a refused newcomer on the
+incumbent's host would otherwise cut its listener off. `connect::dial_loop`
+logs a refusal once per `session.refusal_log_interval_ms` and redials with
+its backoff; taken over, it waits `reconnect.bumped_backoff_ms` and stops
+asking to take over. **Side** sessions (`SessionConfig::role`) skip the slot,
+bind no forwards on either end and still dial through the peer's
+`--allow-dial`. A peer without `admission` in its record gets no admission
+frames: an older newcomer is refused by closing it, an older incumbent is
+ended without a reason (it never pings, so the unheard rule is what keeps
+an idle one from holding the slot forever).
 
 ## Configuration
 
@@ -416,7 +441,8 @@ an echo server, 300 KiB (> the sse receive window) — round-trips byte-intact.
   `/ws` through in production — see `deploy/nginx-culvert.conf`.
 - **Liveness** — mux `Ping` + dead-peer deadline on both sides (armed by the
   handshake's liveness bit), failing every stream when the mux goes down, a handshake
-  deadline, one live server session per peer key, and `410 Gone` for an
+  deadline, one main server session per peer key (see Admission), and
+`410 Gone` for an
   unresumable SSE `sid`. `tests/liveness.rs`
   drives the real stack through the fault proxy (see Test tools).
 
@@ -459,6 +485,13 @@ until it does. Add `--allow-dial` for each endpoint the server's forwards
 target (today `unix:/tmp/muse-echo.sock`, for 8787's
 `unix:/tmp/chost-probe.sock => peer:unix:/tmp/muse-echo.sock`) in the same
 change that replaces the binary.
+
+**One main session.** A server with admission no longer lets a newer
+session displace a live one (dd24759 through 3127b40 did): during a
+cut-over, stop the old client first, or start the new one with
+`--take-over` (only clients with admission have it). An older client
+refused this way just redials with its own backoff; an older incumbent
+holds the slot only while it moves traffic.
 
 **`--config`** exists only from this build on; an older binary exits with
 "unexpected argument '--config'". Add it to a unit in the same change that

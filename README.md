@@ -71,6 +71,28 @@ culvert connect https://YOUR.DOMAIN/culvert \
   --our-key client.key --peer-pub server.pub
 ```
 
+## One main session per key
+
+The server holds one **main** session for its client key, and that session
+owns the forwards on both ends. A second main session while it is live is
+refused: the server logs a warning and tells the newcomer why (where the live
+session connected from, since when, when it was last heard). The newcomer
+binds none of its forwards, keeps redialing with its usual backoff and logs
+the refusal once per `session.refusal_log_interval_ms` (a minute); with
+`[reconnect] enabled = false` it exits non-zero.
+
+`culvert connect --take-over` (or `session.take_over = true`) ends the live
+session instead. Both the server and the bumped client log `taken over by
+<addr>`; the bumped client waits `reconnect.bumped_backoff_ms` (five minutes)
+before redialing, and no longer takes over itself, so two clients never fight.
+
+A lost session never holds the slot: one the server has not heard from for
+the dead-peer timeout, or one whose own client reconnects (a drop the server
+has not noticed yet), is replaced at once. **Side** sessions, which a client
+asks for in its handshake, own no forwards, coexist with the main session and
+with each other, and never bump or get refused. A client from before this
+scheme is refused by closing its connection.
+
 ## Configuration
 
 Both `serve` and `connect` take `--config <path>`: a TOML file of tuning
@@ -103,7 +125,10 @@ keepalive must stay under half the peer's dead-peer timeout; the server's
 SSE session grace must exceed the client's redial backoff cap;
 `reliable.max_unacked_bytes` must hold one of the peer's
 `transport.sse.receive_window_bytes` windows per saturated stream, or
-saturated streams on a slow link hard-close the session;
+saturated streams on a slow link hard-close the session; the server's
+`session.takeover_timeout_ms` must stay under the client's
+`session.handshake_timeout_ms`, which bounds its wait for the server's
+verdict on a session;
 `mux.receive_window_bytes` sets how far ahead the peer may send each
 stream, and so what this side may queue per stream; and
 `mux.unadvertised_window_bytes` is what an older peer, one that advertises
