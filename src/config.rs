@@ -315,6 +315,11 @@ pub struct ForwardConfig {
     /// is bound again, in milliseconds, for up to
     /// `session.takeover_timeout_ms`.
     pub bind_retry_ms: u64,
+    /// Most bytes a forwarded connection may send before the peer's first
+    /// reply and still start over on the next session, should the peer
+    /// refuse it because it is shutting down; one that sent more is closed
+    /// instead. `0` closes every such connection.
+    pub replay_bytes: u32,
     pub probe: ProbeConfig,
 }
 
@@ -461,6 +466,7 @@ impl ForwardConfig {
         dial_timeout_ms: 10_000,
         session_wait_ms: 30_000,
         bind_retry_ms: 50,
+        replay_bytes: 64 * 1024,
         probe: ProbeConfig::DEFAULT,
     };
 }

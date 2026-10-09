@@ -167,9 +167,9 @@ async fn a_server_shutting_down_tells_the_client_why() {
 }
 
 /// An open forwarded connection keeps working through the drain and the
-/// session ends once it closes; a new one is refused from the start.
+/// session ends once it closes; a new local one is refused from the start.
 #[tokio::test]
-async fn open_connections_drain_and_new_ones_are_refused() {
+async fn open_connections_drain_and_new_local_ones_are_refused() {
     timeout(TEST_TIMEOUT, async {
         let fx = Fixture::new("down-drain");
         let echo = fx.path("echo.sock");
@@ -204,6 +204,222 @@ async fn open_connections_drain_and_new_ones_are_refused() {
         assert_eq!(down.cause, Some(Cause::Shutdown), "{down:#?}");
         assert!(closed_at.elapsed() < Duration::from_secs(5));
         timeout(BOUND, task).await.unwrap().unwrap().unwrap();
+    })
+    .await
+    .expect("test timed out");
+}
+
+/// A connection held open does not hold the shutdown past
+/// `session.shutdown_drain_ms`: it is cut and the session ends.
+#[tokio::test]
+async fn the_drain_is_bounded() {
+    timeout(TEST_TIMEOUT, async {
+        let fx = Fixture::new("drain-bound");
+        let echo = fx.path("echo.sock");
+        let _echo = echo_server(&echo);
+        let mut server = fx.server_cfg(vec![], &[&echo]);
+        server.tuning = tuning();
+        let addr = spawn_server(server).await;
+        let local = fx.path("local.sock");
+        let mut client = fx.client_cfg(vec![unix_forward(&local, &echo)], &[]);
+        client.tuning = tuning();
+        client.tuning.session.shutdown_drain_ms = 300;
+        let shutdown = client.shutdown.clone();
+        let task = dial_loop(format!("http://{addr}"), TransportKind::Ws, client);
+        let mut held = connect_unix(&local).await;
+        assert_echo(&mut held, b"before").await;
+        shutdown.begin();
+        timeout(BOUND, task)
+            .await
+            .expect("an open connection held the shutdown past its drain")
+            .unwrap()
+            .unwrap();
+        assert_closed(&mut held, BOUND).await;
+    })
+    .await
+    .expect("test timed out");
+}
+
+/// A peer that stops reading does not hold the shutdown past
+/// `session.shutdown_flush_ms`.
+#[tokio::test]
+async fn the_flush_is_bounded() {
+    timeout(TEST_TIMEOUT, async {
+        let fx = Fixture::new("flush-bound");
+        let patient = MuxConfig {
+            keepalive_interval_ms: 20_000,
+            dead_peer_timeout_ms: 60_000,
+            ..MuxConfig::DEFAULT
+        };
+        let mut server = fx.server_cfg(vec![], &[]);
+        server.tuning = tuning();
+        server.tuning.mux = patient;
+        let addr = spawn_server(server).await;
+        let proxy = FaultProxy::start(addr).await.unwrap();
+        let mut client = fx.client_cfg(vec![], &[]);
+        client.tuning = tuning();
+        client.tuning.mux = patient;
+        client.tuning.session.shutdown_flush_ms = 300;
+        let mut c = client.events.subscribe();
+        let shutdown = client.shutdown.clone();
+        let task = dial_loop(proxy.url(), TransportKind::Ws, client);
+        next(&mut c, Ev::SessionUp).await;
+        proxy.freeze();
+        shutdown.begin();
+        timeout(BOUND, task)
+            .await
+            .expect("a stalled peer held the shutdown past its flush")
+            .unwrap()
+            .unwrap();
+        proxy.thaw();
+    })
+    .await
+    .expect("test timed out");
+}
+
+/// A new connection on a server forward, made while the client is draining
+/// with another of the forward's connections still open.
+struct DrainingPeer {
+    fx: Fixture,
+    echo: std::path::PathBuf,
+    addr: std::net::SocketAddr,
+    server_events: UnboundedReceiver<Event>,
+    fresh: tokio::net::UnixStream,
+    _held: tokio::net::UnixStream,
+    _echo: UnboundedReceiver<()>,
+    client: tokio::task::JoinHandle<anyhow::Result<()>>,
+}
+
+async fn a_connection_toward_a_draining_peer(
+    name: &str,
+    server_tuning: impl FnOnce(&mut Config),
+    client_drain_ms: u64,
+) -> DrainingPeer {
+    let fx = Fixture::new(name);
+    let echo = fx.path("echo.sock");
+    let echo_task = echo_server(&echo);
+    let listen = fx.path("listen.sock");
+    let mut server = fx.server_cfg(vec![unix_forward(&listen, &echo)], &[]);
+    server.tuning = tuning();
+    server_tuning(&mut server.tuning);
+    let mut server_events = server.events.subscribe();
+    let addr = spawn_server(server).await;
+    let local = fx.path("local.sock");
+    let mut client = fx.client_cfg(vec![unix_forward(&local, &echo)], &[&echo]);
+    client.tuning = tuning();
+    client.tuning.session.shutdown_drain_ms = client_drain_ms;
+    let shutdown = client.shutdown.clone();
+    let task = dial_loop(format!("http://{addr}"), TransportKind::Ws, client);
+
+    let mut held = connect_unix(&listen).await;
+    assert_echo(&mut held, b"before").await;
+    next(&mut server_events, Ev::StreamOpen).await;
+    shutdown.begin();
+    timeout(BOUND, async {
+        while local.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the client did not begin its shutdown");
+    let mut fresh = connect_unix(&listen).await;
+    fresh.write_all(b"in the drain").await.unwrap();
+    DrainingPeer {
+        fx,
+        echo,
+        addr,
+        server_events,
+        fresh,
+        _held: held,
+        _echo: echo_task,
+        client: task,
+    }
+}
+
+/// The next `stream_closed` on the listening side.
+async fn listening_side_closed(rx: &mut UnboundedReceiver<Event>) -> Event {
+    timeout(BOUND, async {
+        loop {
+            let e = rx.recv().await.expect("the events sink is gone");
+            if e.event == Ev::StreamClosed && e.listen.is_some() {
+                return e;
+            }
+        }
+    })
+    .await
+    .expect("no stream_closed on the listening side")
+}
+
+/// A stream opened toward a side that is draining is refused at once, with
+/// cause `shutdown` on both ends' terms; one too big to start over is
+/// closed.
+#[tokio::test]
+async fn a_stream_toward_a_draining_side_is_refused_with_the_cause() {
+    timeout(TEST_TIMEOUT, async {
+        let mut peer = a_connection_toward_a_draining_peer(
+            "drain-refuse",
+            |t| t.forward.replay_bytes = 0,
+            20_000,
+        )
+        .await;
+        let closed = listening_side_closed(&mut peer.server_events).await;
+        assert_eq!(closed.cause, Some(Cause::Shutdown), "{closed:#?}");
+        assert_eq!(
+            closed.reason.as_deref(),
+            Some("the client is shutting down"),
+            "{closed:#?}"
+        );
+        assert_closed(&mut peer.fresh, BOUND).await;
+        peer.client.abort();
+    })
+    .await
+    .expect("test timed out");
+}
+
+/// A connection the peer refused because it is shutting down starts over on
+/// the next session, as do connections made after it, rather than failing
+/// for the rest of the drain.
+#[tokio::test]
+async fn a_connection_made_during_the_peers_drain_goes_to_the_next_session() {
+    timeout(TEST_TIMEOUT, async {
+        let mut peer = a_connection_toward_a_draining_peer("drain-next", |_| {}, 1_000).await;
+        let closed = listening_side_closed(&mut peer.server_events).await;
+        assert_eq!(closed.cause, Some(Cause::Shutdown), "{closed:#?}");
+        let listen = peer.fx.path("listen.sock");
+        let mut later = connect_unix(&listen).await;
+        later.write_all(b"after it").await.unwrap();
+
+        let mut next_client = peer.fx.client_cfg(vec![], &[&peer.echo]);
+        next_client.tuning = tuning();
+        let task = dial_loop(
+            format!("http://{}", peer.addr),
+            TransportKind::Ws,
+            next_client,
+        );
+        let mut got = [0u8; 12];
+        timeout(BOUND, peer.fresh.read_exact(&mut got))
+            .await
+            .expect("the refused connection was not relayed by the next session")
+            .unwrap();
+        assert_eq!(&got, b"in the drain");
+        let mut got = [0u8; 8];
+        timeout(BOUND, later.read_exact(&mut got))
+            .await
+            .expect("a later connection was not relayed by the next session")
+            .unwrap();
+        assert_eq!(&got, b"after it");
+        let mut refused_again = 0;
+        while let Ok(e) = peer.server_events.try_recv() {
+            if e.event == Ev::StreamClosed && e.cause == Some(Cause::Shutdown) {
+                refused_again += 1;
+            }
+        }
+        assert_eq!(
+            refused_again, 0,
+            "the draining session took new connections"
+        );
+        peer.client.abort();
+        task.abort();
     })
     .await
     .expect("test timed out");

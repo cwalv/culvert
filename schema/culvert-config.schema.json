@@ -77,6 +77,7 @@
         "dial_timeout_ms": 10000,
         "session_wait_ms": 30000,
         "bind_retry_ms": 50,
+        "replay_bytes": 65536,
         "probe": {
           "enabled": true,
           "idle_ms": 60000,
@@ -456,6 +457,13 @@
           "minimum": 0,
           "description": "Client only: once its session has replaced another (a take-over, on this host perhaps), how often a forward whose address is still in use is bound again, in milliseconds, for up to `session.takeover_timeout_ms`. Default: 50. Each side may set its own value.",
           "default": 50
+        },
+        "replay_bytes": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "description": "Most bytes a forwarded connection may send before the peer's first reply and still start over on the next session, should the peer refuse it because it is shutting down; one that sent more is closed instead. `0` closes every such connection. Default: 65536. Each side may set its own value.",
+          "default": 65536
         },
         "probe": {
           "$ref": "#/$defs/ProbeConfig",

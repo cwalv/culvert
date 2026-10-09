@@ -323,6 +323,11 @@ Baseline at 211caf6 (24-core host, 5 reps), the numbers a change should move:
    session publishing itself through a watch while it runs (held weakly, so
    the listeners never keep a tunnel up). A connection accepted while no
    session is up waits up to `forward.session_wait_ms` for the next one. A
+   session whose peer refuses a stream with cause `shutdown` is draining:
+   it takes no new connections, and the refused one starts over on the next
+   session, what it had sent replayed first, unless the peer had answered
+   it or it sent more than `forward.replay_bytes` (the draining side
+   refuses before dialing anything, so a replay is never seen twice). A
    client whose forward cannot be bound ends `connect` (`forward::BindFailed`,
    naming the path, who owns the file in the way and who the process runs
    as); a server emits `forward_bind_failed`, keeps the session and its other
@@ -614,7 +619,14 @@ forward that cannot be bound makes `connect` exit non-zero instead of
 redialing forever, so a unit with `Restart=` restarts it. SIGTERM (a
 `systemctl stop` or restart) now drains for up to
 `session.shutdown_drain_ms` plus `session.shutdown_flush_ms` (7 s at the
-defaults, under systemd's 90 s stop timeout) and exits 0. A peer with
+defaults, under systemd's 90 s stop timeout) and exits 0. While one side
+drains, the other sends it no new connections: the first it opens there is
+refused with cause `shutdown`, and that and every later one wait for the
+next session. A peer from before this build does neither: it takes the
+refusal as an EOF and opens each new connection on the draining session, so
+while the cell runs b394fb3 every chost restart fails the cell's new
+connections for the whole drain on top of the reconnect gap; set a small
+`session.shutdown_drain_ms` on serve until the cell is upgraded. A peer with
 admission but from before this build cannot decode `Bye{Shutdown}` or the
 refusal's cause: it drops the frame (warned once), records `peer_closed` as
 before, and ignores `Close.error`. Event readers: `forward_bound` /
@@ -622,7 +634,7 @@ before, and ignores `Close.error`. Event readers: `forward_bound` /
 the causes `shutdown` and `dial_timeout` are new. `culvert keygen` refuses
 to overwrite an existing `<out>.key`, and a key file that does not decode to
 32 bytes stops `serve`/`connect` at start. The `forward.dial_timeout_ms`,
-`forward.session_wait_ms`, `forward.bind_retry_ms`,
+`forward.session_wait_ms`, `forward.bind_retry_ms`, `forward.replay_bytes`,
 `session.shutdown_drain_ms` and `session.shutdown_flush_ms` keys are rejected by older builds in a config
 file.
 

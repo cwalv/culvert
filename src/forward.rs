@@ -1,6 +1,7 @@
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::task::{ready, Context as TaskContext, Poll};
 use std::time::Instant;
@@ -287,18 +288,34 @@ impl Default for Listeners {
 enum Live {
     Gap,
     /// Held weakly: the listeners never keep a session's tunnel up.
-    Up(Weak<Mux>, Box<Scope>),
+    Up(Weak<Mux>, Box<Scope>, Draining),
     /// Released: connections still waiting are closed.
     Released,
 }
 
+/// Set once the peer refused a stream because it is shutting down: new
+/// connections then wait for the next session.
+#[derive(Clone, Default)]
+struct Draining(Arc<AtomicBool>);
+
+/// A live session, as a connection uses it.
+struct Route {
+    mux: Arc<Mux>,
+    scope: Scope,
+    draining: Draining,
+}
+
 impl Live {
-    fn session(&self) -> Option<(Arc<Mux>, Scope)> {
+    fn session(&self) -> Option<Route> {
         match self {
-            Live::Up(mux, scope) => mux
-                .upgrade()
-                .filter(|mux| !mux.is_down())
-                .map(|mux| (mux, Scope::clone(scope))),
+            Live::Up(_, _, draining) if draining.0.load(Ordering::Relaxed) => None,
+            Live::Up(mux, scope, draining) => {
+                mux.upgrade().filter(|mux| !mux.is_down()).map(|mux| Route {
+                    mux,
+                    scope: Scope::clone(scope),
+                    draining: draining.clone(),
+                })
+            }
             _ => None,
         }
     }
@@ -398,8 +415,11 @@ impl Listeners {
 
     /// New connections go to `mux` until the returned guard drops.
     pub fn publish(&self, mux: &Arc<Mux>, scope: &Scope) -> Published<'_> {
-        self.live
-            .send_replace(Live::Up(Arc::downgrade(mux), Box::new(scope.clone())));
+        self.live.send_replace(Live::Up(
+            Arc::downgrade(mux),
+            Box::new(scope.clone()),
+            Draining::default(),
+        ));
         Published {
             listeners: self,
             mux: Arc::downgrade(mux),
@@ -431,7 +451,7 @@ pub struct Published<'a> {
 impl Drop for Published<'_> {
     fn drop(&mut self) {
         self.listeners.live.send_if_modified(|live| match live {
-            Live::Up(mux, _) if mux.ptr_eq(&self.mux) => {
+            Live::Up(mux, _, _) if mux.ptr_eq(&self.mux) => {
                 *live = Live::Gap;
                 true
             }
@@ -466,12 +486,12 @@ impl Drop for BoundForward {
     }
 }
 
-/// The live session, waiting up to `wait` for one; `None` if none comes or
-/// the listeners are released.
+/// The live session, waiting until `deadline` for one; `None` if none comes
+/// or the listeners are released.
 async fn live_session(
     mut live: watch::Receiver<Live>,
-    wait: std::time::Duration,
-) -> Option<(Arc<Mux>, Scope)> {
+    deadline: tokio::time::Instant,
+) -> Option<Route> {
     let waiting = async {
         loop {
             let now = live.borrow_and_update().clone();
@@ -483,7 +503,10 @@ async fn live_session(
             }
         }
     };
-    tokio::time::timeout(wait, waiting).await.ok().flatten()
+    tokio::time::timeout_at(deadline, waiting)
+        .await
+        .ok()
+        .flatten()
 }
 
 /// What a forwarded stream's events name: the local listener, if this side
@@ -569,7 +592,7 @@ async fn accept_loop(
 ) {
     let wait = ms(cfg.session_wait_ms);
     loop {
-        let sock = match listener.accept(&cfg).await {
+        let mut sock = match listener.accept(&cfg).await {
             Ok(sock) => sock,
             Err(e) => {
                 tracing::warn!("forward listener accept failed: {e:#}");
@@ -580,27 +603,45 @@ async fn accept_loop(
         let at = at.clone();
         let stat = stat.clone();
         let copy_buffer = cfg.copy_buffer_bytes as usize;
+        let mut replay = Replay::up_to(cfg.replay_bytes as usize);
         tokio::spawn(async move {
-            let Some((mux, scope)) = live_session(live, wait).await else {
-                tracing::debug!(
-                    "forward {}: no session within {wait:?}; closing a connection",
-                    at.dial
-                );
-                return;
+            let deadline = tokio::time::Instant::now() + wait;
+            let mut refused = None;
+            let relayed = loop {
+                let Some(route) = live_session(live.clone(), deadline).await else {
+                    tracing::debug!(
+                        "forward {}: no session within {wait:?}; closing a connection",
+                        at.dial
+                    );
+                    match refused {
+                        Some(relayed) => break relayed,
+                        None => return,
+                    }
+                };
+                let stream = route.mux.open(at.dial.clone()).await;
+                let down = route.mux.watch();
+                drop(route.mux);
+                if refused.is_none() {
+                    stat.on_open();
+                }
+                let events = StreamEvents::open(&route.scope, &at, stream.id());
+                let relayed = relay(&mut sock, &mut replay, stream, down, copy_buffer).await;
+                events.closed(&relayed);
+                if !matches!(relayed.failed, Some((Cause::Shutdown, _))) {
+                    break relayed;
+                }
+                route.draining.0.store(true, Ordering::Relaxed);
+                if !replay.restart() {
+                    break relayed;
+                }
+                refused = Some(relayed);
             };
-            let stream = mux.open(at.dial.clone()).await;
-            let down = mux.watch();
-            drop(mux);
-            stat.on_open();
-            let events = StreamEvents::open(&scope, &at, stream.id());
-            let relayed = relay(sock, stream, down, copy_buffer).await;
             stat.on_close(relayed.to_peer, relayed.from_peer);
             if let Some((cause, _)) = &relayed.failed {
                 if cause.is_dial() {
                     stat.on_dial_failure(cause.as_str());
                 }
             }
-            events.closed(&relayed);
         });
     }
 }
@@ -684,7 +725,15 @@ pub async fn run_accept_side(
                     return;
                 }
             };
-            let relayed = relay(sock, stream, down, cfg.copy_buffer_bytes as usize).await;
+            let mut sock = sock;
+            let relayed = relay(
+                &mut sock,
+                &mut Replay::up_to(0),
+                stream,
+                down,
+                cfg.copy_buffer_bytes as usize,
+            )
+            .await;
             events.closed(&relayed);
         });
     }
@@ -698,17 +747,46 @@ struct Relayed {
     failed: Option<(Cause, String)>,
 }
 
-/// Copies both ways until both directions finish or the mux goes down; either
-/// way the local socket is dropped on return. Holds no [`Mux`], so dropping
-/// the session takes its relays down.
+/// What a local connection sent before the peer's first byte, kept so the
+/// connection can start over on another session; given up once the peer
+/// answers or more than its bound arrives.
+struct Replay {
+    kept: Option<Vec<u8>>,
+    limit: usize,
+    /// How much of `kept` this attempt has sent.
+    sent: usize,
+}
+
+impl Replay {
+    fn up_to(limit: usize) -> Replay {
+        Replay {
+            kept: (limit > 0).then(Vec::new),
+            limit,
+            sent: 0,
+        }
+    }
+
+    /// Start over: what was kept is sent again first. `false` if nothing was
+    /// kept to send.
+    fn restart(&mut self) -> bool {
+        self.sent = 0;
+        self.kept.is_some()
+    }
+}
+
+/// Copies both ways until both directions finish or the mux goes down,
+/// starting with what `replay` holds. Holds no [`Mux`], so dropping the
+/// session takes its relays down.
 async fn relay(
-    mut sock: Box<dyn Socket>,
+    sock: &mut Box<dyn Socket>,
+    replay: &mut Replay,
     mut stream: Stream,
     down: DownWatch,
     buffer: usize,
 ) -> Relayed {
     let mut local = Counted {
-        inner: &mut sock,
+        inner: sock,
+        replay,
         read: 0,
         written: 0,
     };
@@ -734,9 +812,10 @@ async fn relay(
 }
 
 /// A local socket that counts what passes through it, so a relay that fails
-/// still reports what it moved.
+/// still reports what it moved, and keeps what it read for a [`Replay`].
 struct Counted<'a> {
     inner: &'a mut Box<dyn Socket>,
+    replay: &'a mut Replay,
     read: u64,
     written: u64,
 }
@@ -747,9 +826,29 @@ impl AsyncRead for Counted<'_> {
         cx: &mut TaskContext<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
+        let this = &mut *self;
+        let replay = &mut *this.replay;
+        if let Some(kept) = &replay.kept {
+            if replay.sent < kept.len() {
+                let n = buf.remaining().min(kept.len() - replay.sent);
+                buf.put_slice(&kept[replay.sent..replay.sent + n]);
+                replay.sent += n;
+                this.read += n as u64;
+                return Poll::Ready(Ok(()));
+            }
+        }
         let before = buf.filled().len();
-        ready!(Pin::new(&mut **self.inner).poll_read(cx, buf))?;
-        self.read += (buf.filled().len() - before) as u64;
+        ready!(Pin::new(&mut **this.inner).poll_read(cx, buf))?;
+        let fresh = &buf.filled()[before..];
+        this.read += fresh.len() as u64;
+        if let Some(kept) = &mut replay.kept {
+            if kept.len() + fresh.len() > replay.limit {
+                replay.kept = None;
+            } else {
+                kept.extend_from_slice(fresh);
+                replay.sent = kept.len();
+            }
+        }
         Poll::Ready(Ok(()))
     }
 }
@@ -762,6 +861,9 @@ impl AsyncWrite for Counted<'_> {
     ) -> Poll<std::io::Result<usize>> {
         let n = ready!(Pin::new(&mut **self.inner).poll_write(cx, buf))?;
         self.written += n as u64;
+        if n > 0 {
+            self.replay.kept = None;
+        }
         Poll::Ready(Ok(n))
     }
 
@@ -817,11 +919,11 @@ async fn idle_probe(
         if !stat.is_idle(idle) {
             continue;
         }
-        let Some((mux, _)) = live.borrow().session() else {
+        let Some(route) = live.borrow().session() else {
             continue;
         };
-        let mut s = mux.open(format!("probe:{dial_spec}")).await;
-        drop(mux);
+        let mut s = route.mux.open(format!("probe:{dial_spec}")).await;
+        drop(route);
         let mut buf = Vec::new();
         let result = match tokio::time::timeout(timeout, s.read_to_end(&mut buf)).await {
             Ok(Ok(_)) => {
