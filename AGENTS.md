@@ -361,7 +361,7 @@ add a key.
   peer's `mux.dead_peer_timeout_ms` (and vice versa), and the server's
   `reliable.session_grace_ms` must exceed the client's
   `reliable.redial_backoff_max_ms`, and `reliable.max_unacked_bytes` should
-  hold several of the peer's receive windows. The schema states each such constraint
+  hold several of the peer's `transport.sse.receive_window_bytes` windows. The schema states each such constraint
   (`x-culvert-peer-coupled`); every other key says each side may set its own.
 - **Schema.** `schema/culvert-config.schema.json` is generated from the Rust
   types by `schemars`: each key's doc comment, its default and its peer

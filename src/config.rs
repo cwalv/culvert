@@ -112,7 +112,7 @@ pub struct SseConfig {
     /// place of `mux.receive_window_bytes`, in bytes. A larger one lets
     /// parallel downloads overrun the server's `/push` queue while the
     /// client is busy posting, and each refused `/push` resets the link.
-    #[schemars(extend("x-culvert-peer-coupled" = "the peer's sends are bounded by it: the peer's reliable.max_unacked_bytes must hold at least one window per saturated stream"))]
+    #[schemars(extend("x-culvert-peer-coupled" = "the peer's reliable.max_unacked_bytes must hold at least one window per saturated stream (67108864 on a peer with defaults), or saturated streams on a slow link hard-close the session"))]
     pub receive_window_bytes: u32,
 }
 
@@ -131,10 +131,10 @@ impl SseConfig {
 pub struct ReliableConfig {
     /// Cap on each side's sent-but-unacked resend buffer, in bytes. Reaching
     /// it hard-closes the session. Every open stream can legitimately keep a
-    /// full window of the peer's `mux.receive_window_bytes` unacked on a
-    /// slow link, so it must hold at least one window and should hold
-    /// several.
-    #[schemars(extend("x-culvert-peer-coupled" = "must hold at least one of the peer's mux.receive_window_bytes windows per saturated stream (2097152 on a peer with defaults), or saturated streams on a slow link hard-close the session"))]
+    /// full window of the peer's `transport.sse.receive_window_bytes`
+    /// unacked on a slow link, so it must hold at least one window and
+    /// should hold several.
+    #[schemars(extend("x-culvert-peer-coupled" = "must hold at least one of the peer's transport.sse.receive_window_bytes windows per saturated stream (262144 on a peer with defaults), or saturated streams on a slow link hard-close the session"))]
     pub max_unacked_bytes: u64,
     /// How long a standalone ack may wait so a burst coalesces into one ack,
     /// in milliseconds.
@@ -190,7 +190,7 @@ pub struct MuxConfig {
     /// bytes: the peer sends a stream at most this much ahead of what this
     /// side has consumed, and a stream sent more is failed. Bounds what one
     /// stream buffers here and what one stream moves per round trip.
-    #[schemars(extend("x-culvert-peer-coupled" = "the peer's sends are bounded by it: on sse the peer's reliable.max_unacked_bytes must hold at least one window per saturated stream (67108864 on a peer with defaults)"))]
+    #[schemars(extend("x-culvert-peer-coupled" = "the peer sends each stream up to this far ahead and may queue that much per stream in memory"))]
     pub receive_window_bytes: u32,
     /// Credit is returned to the peer once this many bytes of a stream are
     /// consumed, or as soon as more than half the window is outstanding,
@@ -497,23 +497,23 @@ impl Config {
         }
 
         let peer = MuxConfig::DEFAULT;
-        let window = window_on_the_wire(peer.receive_window_bytes, mux);
+        let window = window_on_the_wire(SseConfig::DEFAULT.receive_window_bytes, mux);
         if rel.max_unacked_bytes < window.saturating_mul(SATURATED_STREAMS) {
             warnings.push(format!(
                 "reliable.max_unacked_bytes ({}) is below {SATURATED_STREAMS} full windows of a peer with \
-                 default mux.receive_window_bytes ({window} bytes each, encrypted in mux.max_chunk_bytes frames); \
-                 that many saturated streams on a slow link hard-close the session",
+                 default transport.sse.receive_window_bytes ({window} bytes each, encrypted in \
+                 mux.max_chunk_bytes frames); that many saturated streams on a slow link hard-close the session",
                 rel.max_unacked_bytes
             ));
         }
         let peer_unacked = ReliableConfig::DEFAULT.max_unacked_bytes;
-        let ours = window_on_the_wire(mux.receive_window_bytes, &peer);
+        let ours = window_on_the_wire(tr.sse.receive_window_bytes, &peer);
         if peer_unacked < ours.saturating_mul(SATURATED_STREAMS) {
             warnings.push(format!(
-                "mux.receive_window_bytes ({}) is over a quarter of reliable.max_unacked_bytes on a peer \
-                 with defaults ({peer_unacked}); {SATURATED_STREAMS} saturated streams on a slow sse link \
-                 hard-close its session",
-                mux.receive_window_bytes
+                "transport.sse.receive_window_bytes ({}) is over a quarter of reliable.max_unacked_bytes \
+                 on a peer with defaults ({peer_unacked}); {SATURATED_STREAMS} saturated streams on a slow \
+                 link hard-close its session",
+                tr.sse.receive_window_bytes
             ));
         }
         if mux.keepalive_interval_ms.saturating_mul(2) >= peer.dead_peer_timeout_ms {
@@ -812,26 +812,29 @@ mod tests {
             assert!(msg.contains(key), "{key}: {msg}");
         }
 
-        cfg.reliable.max_unacked_bytes = 4 * 1024 * 1024;
+        cfg.reliable.max_unacked_bytes = 512 * 1024;
         let warnings = cfg.validate().unwrap();
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(
             warnings[0].contains("reliable.max_unacked_bytes")
-                && warnings[0].contains("mux.receive_window_bytes"),
+                && warnings[0].contains("transport.sse.receive_window_bytes"),
             "{warnings:?}"
         );
     }
 
     #[test]
-    fn a_window_a_default_peer_cannot_buffer_warns() {
+    fn an_sse_window_a_default_peer_cannot_buffer_warns() {
         let mut cfg = Config::default();
-        cfg.mux.receive_window_bytes = 32 * 1024 * 1024;
+        cfg.transport.sse.receive_window_bytes = 32 * 1024 * 1024;
         let warnings = cfg.validate().unwrap();
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(
-            warnings[0].contains("mux.receive_window_bytes"),
+            warnings[0].contains("transport.sse.receive_window_bytes"),
             "{warnings:?}"
         );
+        let mut cfg = Config::default();
+        cfg.mux.receive_window_bytes = 32 * 1024 * 1024;
+        assert!(cfg.validate().unwrap().is_empty());
     }
 
     #[test]
