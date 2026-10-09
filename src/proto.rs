@@ -6,12 +6,10 @@ use serde::{Deserialize, Serialize};
 
 pub type StreamId = u32;
 
-/// Max bytes per `Data` chunk. Kept well under the Noise per-message cap
-/// (65535 bytes) so a single chunk always fits in one encrypted frame.
-pub const MAX_CHUNK: usize = 16 * 1024;
-
-/// Initial per-stream flow-control credit (bytes) granted to the peer.
-pub const INITIAL_CREDIT: u32 = 256 * 1024;
+/// Worst-case bytes a `Data` frame's encoding adds to its payload: the
+/// variant tag plus the stream id and length varints (a length that fits one
+/// Noise message takes at most 3).
+pub const DATA_FRAME_OVERHEAD: usize = 1 + 5 + 3;
 
 /// One multiplexed control/data message. Many streams share one secure channel.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,6 +94,16 @@ mod tests {
     #[test]
     fn roundtrips_ping() {
         roundtrip(Frame::Ping);
+    }
+
+    #[test]
+    fn data_frame_overhead_is_an_upper_bound() {
+        let payload = crate::secure::MAX_PLAINTEXT - DATA_FRAME_OVERHEAD;
+        let frame = Frame::Data {
+            id: StreamId::MAX,
+            bytes: vec![0; payload],
+        };
+        assert!(frame.encode().len() <= crate::secure::MAX_PLAINTEXT);
     }
 
     #[test]

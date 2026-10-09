@@ -5,10 +5,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use culvert::config::{Config, MuxConfig};
 use culvert::forward::{self, DialPolicy, Endpoint, Forward};
 use culvert::keys;
-use culvert::mux::{Keepalive, Mux};
-use culvert::proto::INITIAL_CREDIT;
+use culvert::mux::Mux;
 use culvert::secure::SecureChannel;
 use culvert::transport::http::{transport_router, HttpClientTransport, ServerTransport};
 
@@ -60,7 +60,7 @@ async fn run_test(allow_echo: bool) {
     let policy = Arc::new(DialPolicy::parse(&allowed).unwrap());
     let server_priv = server_kp.private.clone();
     let client_pub = client_kp.public.clone();
-    let router = transport_router(move |t: ServerTransport| {
+    let router = transport_router(&Config::DEFAULT, move |t: ServerTransport| {
         let server_priv = server_priv.clone();
         let client_pub = client_pub.clone();
         let policy = policy.clone();
@@ -73,8 +73,8 @@ async fn run_test(allow_echo: bool) {
             )
             .await
             .expect("server noise handshake");
-            let mux = Arc::new(Mux::start(chan, false, Keepalive::default()));
-            let _ = forward::run_accept_side(mux, policy).await;
+            let mux = Arc::new(Mux::start(chan, false, MuxConfig::DEFAULT));
+            let _ = forward::run_accept_side(mux, policy, &Config::DEFAULT).await;
         }
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -84,7 +84,9 @@ async fn run_test(allow_echo: bool) {
     // Client: connect over HTTP, Noise initiator, Mux, and a Forward that
     // exposes a local Unix socket dialing the server's echo socket.
     let base = format!("http://{addr}");
-    let transport = HttpClientTransport::connect(&base).await.unwrap();
+    let transport = HttpClientTransport::connect(&base, &Config::DEFAULT)
+        .await
+        .unwrap();
     let chan = SecureChannel::initiator(
         Box::new(transport),
         &client_kp.private,
@@ -93,13 +95,13 @@ async fn run_test(allow_echo: bool) {
     )
     .await
     .expect("client noise handshake");
-    let mux = Arc::new(Mux::start(chan, true, Keepalive::default()));
+    let mux = Arc::new(Mux::start(chan, true, MuxConfig::DEFAULT));
 
     let forwards = vec![Forward {
         listen: Endpoint::Unix(client_path.to_str().unwrap().to_string()),
         dial_on_peer: Endpoint::Unix(echo_path.to_str().unwrap().to_string()),
     }];
-    tokio::spawn(forward::run_listen_side(mux, forwards));
+    tokio::spawn(forward::run_listen_side(mux, forwards, &Config::DEFAULT));
 
     // Wait for the client-side listener socket to actually exist before dialing it.
     for _ in 0..200 {
@@ -136,7 +138,7 @@ async fn run_test(allow_echo: bool) {
     }
 
     // More than one credit window, so this exercises replenishment end to end.
-    let payload: Vec<u8> = (0..(INITIAL_CREDIT as usize * 2 + 1000))
+    let payload: Vec<u8> = (0..(MuxConfig::DEFAULT.initial_credit_bytes as usize * 2 + 1000))
         .map(|i| (i % 251) as u8)
         .collect();
 

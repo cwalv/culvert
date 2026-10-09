@@ -21,8 +21,8 @@
 //! `Pong` from any server, so the down direction carries traffic even from a
 //! server that sends no mux `Ping`.
 //!
-//! On either side the socket lives at most [`CLOSE_GRACE`] past the transport
-//! handle: long enough to flush what was queued and send a Close, never long
+//! On either side the socket lives at most `transport.ws.close_grace_ms` past
+//! the transport handle: long enough to flush what was queued and send a Close, never long
 //! enough for a silent or frozen peer to hold it open.
 //!
 //! **Server** (`ws_router`): an axum `GET /ws` route; each accepted connection
@@ -53,27 +53,19 @@ use tokio_tungstenite::{client_async, WebSocketStream};
 use url::Url;
 
 use super::{ChannelSink, ChannelSource, Owner, Transport, TransportSink, TransportSource};
-
-/// WS ping period: under the ~10s egress-proxy silence cutoff.
-const PING_INTERVAL: Duration = Duration::from_secs(4);
-
-/// Channel capacity between the pump tasks and the `Transport` handle,
-/// matching the other transports.
-const CHAN_CAP: usize = 64;
-
-/// How long a socket outlives its transport handle to flush and close.
-const CLOSE_GRACE: Duration = Duration::from_secs(2);
+use crate::config::{ms, Config, WsConfig};
 
 /// Runs a socket's writer and reader until both finish, or until
-/// [`CLOSE_GRACE`] after `released` fires, then drops the socket.
+/// `close_grace` after `released` fires, then drops the socket.
 async fn run_socket(
     writing: impl Future<Output = ()>,
     reading: impl Future<Output = ()>,
     released: oneshot::Receiver<()>,
+    close_grace: Duration,
 ) {
     let cutoff = async {
         let _ = released.await;
-        tokio::time::sleep(CLOSE_GRACE).await;
+        tokio::time::sleep(close_grace).await;
     };
     tokio::select! {
         _ = async { tokio::join!(writing, reading) } => {}
@@ -129,31 +121,34 @@ impl WsClientTransport {
     /// `https_proxy`/`http_proxy` via an HTTP `CONNECT` tunnel and the cell CA
     /// bundle (`SSL_CERT_FILE`/`CURL_CA_BUNDLE`/`REQUESTS_CA_BUNDLE`) for the
     /// TLS leg.
-    pub async fn connect(base_url: &str) -> Result<Self> {
+    pub async fn connect(base_url: &str, cfg: &Config) -> Result<Self> {
+        let cfg = &cfg.transport.ws;
         let ws_url = ws_url(base_url)?;
-        let stream = dial_stream(&ws_url).await?;
+        let stream = dial_stream(&ws_url, cfg).await?;
         let (ws, _response) = client_async(ws_url.as_str(), stream)
             .await
             .context("websocket handshake")?;
-        Ok(Self::from_stream(ws))
+        Ok(Self::from_stream(ws, cfg))
     }
 
-    fn from_stream<S>(ws: WebSocketStream<S>) -> Self
+    fn from_stream<S>(ws: WebSocketStream<S>, cfg: &WsConfig) -> Self
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let (write, read) = ws.split();
-        let (outbound_tx, outbound_rx) = mpsc::channel::<Vec<u8>>(CHAN_CAP);
-        let (deliver_tx, deliver_rx) = mpsc::channel::<Vec<u8>>(CHAN_CAP);
+        let cap = cfg.channel_capacity as usize;
+        let (outbound_tx, outbound_rx) = mpsc::channel::<Vec<u8>>(cap);
+        let (deliver_tx, deliver_rx) = mpsc::channel::<Vec<u8>>(cap);
         let (owner, released) = oneshot::channel::<()>();
         let reading = read_frames(read, deliver_tx, |msg| match msg {
             Message::Binary(bytes) => Some(bytes.to_vec()),
             _ => None,
         });
         tokio::spawn(run_socket(
-            client_writer(write, outbound_rx),
+            client_writer(write, outbound_rx, ms(cfg.ping_interval_ms)),
             reading,
             released,
+            ms(cfg.close_grace_ms),
         ));
         WsClientTransport {
             outbound_tx,
@@ -195,10 +190,11 @@ impl Transport for WsClientTransport {
 async fn client_writer<S>(
     mut write: SplitSink<WebSocketStream<S>, Message>,
     mut outbound_rx: mpsc::Receiver<Vec<u8>>,
+    ping_interval: Duration,
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let mut ping = tokio::time::interval(PING_INTERVAL);
+    let mut ping = tokio::time::interval(ping_interval);
     ping.tick().await; // first tick fires immediately; skip it
     loop {
         tokio::select! {
@@ -243,7 +239,7 @@ fn ws_url(base_url: &str) -> Result<Url> {
 /// Establish the raw stream `ws_url` will run its handshake over: a plain TCP
 /// socket for `ws://`, or a TLS stream (direct or through an HTTP `CONNECT`
 /// proxy) for `wss://`.
-async fn dial_stream(ws_url: &Url) -> Result<Box<dyn AsyncStream>> {
+async fn dial_stream(ws_url: &Url, cfg: &WsConfig) -> Result<Box<dyn AsyncStream>> {
     let tls = ws_url.scheme() == "wss";
     let host = ws_url
         .host_str()
@@ -260,7 +256,10 @@ async fn dial_stream(ws_url: &Url) -> Result<Box<dyn AsyncStream>> {
         .filter(|s| !s.is_empty());
 
     let tcp = match proxy {
-        Some(proxy_url) => connect_via_proxy(&proxy_url, &host, port).await?,
+        Some(proxy_url) => {
+            let max_header = cfg.proxy_connect_max_header_bytes as usize;
+            connect_via_proxy(&proxy_url, &host, port, max_header).await?
+        }
         None => TcpStream::connect((host.as_str(), port))
             .await
             .with_context(|| format!("TCP connect {host}:{port}"))?,
@@ -285,7 +284,12 @@ async fn dial_stream(ws_url: &Url) -> Result<Box<dyn AsyncStream>> {
 /// returning the raw (still unencrypted) stream on success. The caller layers
 /// TLS to the real target over this stream, so the proxy — which MITM-
 /// terminates TLS on the outer leg — never sees inside it.
-async fn connect_via_proxy(proxy_url: &str, host: &str, port: u16) -> Result<TcpStream> {
+async fn connect_via_proxy(
+    proxy_url: &str,
+    host: &str,
+    port: u16,
+    max_header: usize,
+) -> Result<TcpStream> {
     let proxy = Url::parse(proxy_url).with_context(|| format!("parse proxy url: {proxy_url}"))?;
     let proxy_host = proxy
         .host_str()
@@ -316,7 +320,7 @@ async fn connect_via_proxy(proxy_url: &str, host: &str, port: u16) -> Result<Tcp
         if buf.windows(4).any(|w| w == b"\r\n\r\n") {
             break;
         }
-        if buf.len() > 8192 {
+        if buf.len() > max_header {
             bail!("CONNECT response headers too large");
         }
     }
@@ -362,17 +366,20 @@ fn tls_connector() -> Result<TlsConnector> {
 /// `transport_router`'s `/poll`+`/push`, one WebSocket connection is one
 /// session for its whole lifetime — there is no reconnect/resume layer here,
 /// a dropped socket just ends the session.
-pub fn ws_router<F, Fut>(handler: F) -> Router
+pub fn ws_router<F, Fut>(cfg: &Config, handler: F) -> Router
 where
     F: Fn(WsServerTransport) -> Fut + Clone + Send + Sync + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
+    let cfg = Arc::new(cfg.transport.ws.clone());
     Router::new().route(
         "/ws",
         get(move |upgrade: WebSocketUpgrade| {
             let handler = handler.clone();
+            let cfg = cfg.clone();
             async move {
-                upgrade.on_upgrade(move |socket| handler(WsServerTransport::from_socket(socket)))
+                upgrade
+                    .on_upgrade(move |socket| handler(WsServerTransport::from_socket(socket, &cfg)))
             }
         }),
     )
@@ -386,10 +393,11 @@ pub struct WsServerTransport {
 }
 
 impl WsServerTransport {
-    fn from_socket(socket: WebSocket) -> Self {
+    fn from_socket(socket: WebSocket, cfg: &WsConfig) -> Self {
         let (write, read) = socket.split();
-        let (outbound_tx, outbound_rx) = mpsc::channel::<Vec<u8>>(CHAN_CAP);
-        let (deliver_tx, deliver_rx) = mpsc::channel::<Vec<u8>>(CHAN_CAP);
+        let cap = cfg.channel_capacity as usize;
+        let (outbound_tx, outbound_rx) = mpsc::channel::<Vec<u8>>(cap);
+        let (deliver_tx, deliver_rx) = mpsc::channel::<Vec<u8>>(cap);
         let (owner, released) = oneshot::channel::<()>();
         let reading = read_frames(read, deliver_tx, |msg| match msg {
             AxumMessage::Binary(bytes) => Some(bytes.to_vec()),
@@ -399,6 +407,7 @@ impl WsServerTransport {
             server_writer(write, outbound_rx),
             reading,
             released,
+            ms(cfg.close_grace_ms),
         ));
         WsServerTransport {
             outbound_tx,
@@ -464,7 +473,7 @@ mod tests {
         let server_priv = server_kp.private.clone();
         let client_pub = client_kp.public.clone();
 
-        let router = ws_router(move |t| {
+        let router = ws_router(&Config::DEFAULT, move |t| {
             let server_priv = server_priv.clone();
             let client_pub = client_pub.clone();
             async move {
@@ -485,7 +494,9 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
 
         let base = format!("http://{addr}");
-        let client_t = WsClientTransport::connect(&base).await.unwrap();
+        let client_t = WsClientTransport::connect(&base, &Config::DEFAULT)
+            .await
+            .unwrap();
         let mut chan = SecureChannel::initiator(
             Box::new(client_t),
             &client_kp.private,
@@ -519,6 +530,10 @@ mod tests {
         }
     }
 
+    fn close_grace() -> Duration {
+        ms(WsConfig::DEFAULT.close_grace_ms)
+    }
+
     #[tokio::test]
     async fn client_socket_closes_after_release_even_if_the_server_never_answers() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -527,22 +542,25 @@ mod tests {
             let (tcp, _) = listener.accept().await.unwrap();
             tokio_tungstenite::accept_async(tcp).await.unwrap()
         });
-        let client = WsClientTransport::connect(&format!("http://{addr}"))
+        let client = WsClientTransport::connect(&format!("http://{addr}"), &Config::DEFAULT)
             .await
             .unwrap();
         let frozen = server.await.unwrap();
         drop(client);
-        expect_tcp_closed(frozen.get_ref(), CLOSE_GRACE + Duration::from_secs(3)).await;
+        expect_tcp_closed(frozen.get_ref(), close_grace() + Duration::from_secs(3)).await;
     }
 
     #[tokio::test]
     async fn server_socket_closes_after_release_even_if_the_client_never_answers() {
-        let router = ws_router(|t: WsServerTransport| async move { drop(t) });
+        let router = ws_router(
+            &Config::DEFAULT,
+            |t: WsServerTransport| async move { drop(t) },
+        );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         let tcp = TcpStream::connect(addr).await.unwrap();
         let (frozen, _) = client_async(format!("ws://{addr}/ws"), tcp).await.unwrap();
-        expect_tcp_closed(frozen.get_ref(), CLOSE_GRACE + Duration::from_secs(3)).await;
+        expect_tcp_closed(frozen.get_ref(), close_grace() + Duration::from_secs(3)).await;
     }
 }

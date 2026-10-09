@@ -20,12 +20,12 @@
 //! exactly-once and in order.
 //!
 //! Acks piggyback on every outbound `Data` and are otherwise flushed as a
-//! standalone `Ack` on a short timer ([`ACK_FLUSH`]) so a pure receiver still
+//! standalone `Ack` on a short timer (`reliable.ack_flush_ms`) so a pure receiver still
 //! releases the sender's buffer promptly without an ack storm.
 //!
 //! ## Bounds
 //!
-//! The unacked buffer is capped at [`MAX_UNACKED_BYTES`]. Because the mux above
+//! The unacked buffer is capped at `reliable.max_unacked_bytes`. Because the mux above
 //! applies its own credit backpressure, the buffer only approaches this cap when
 //! the peer has genuinely stopped acking (a dead link that has not yet expired);
 //! at that point we **hard-close the session** rather than grow without bound.
@@ -45,29 +45,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use super::{AbortOnDrop, ChannelSink, ChannelSource, Transport, TransportSink, TransportSource};
-
-/// Cap on each side's unacked resend buffer. Sized well above the maximum
-/// in-flight the mux can produce under its own credit windows; reaching it means
-/// the peer has stopped acking (a dead link), so we hard-close rather than grow.
-pub const MAX_UNACKED_BYTES: usize = 64 * 1024 * 1024;
-
-/// How long a standalone ack may be deferred so bursts coalesce into one ack.
-const ACK_FLUSH: Duration = Duration::from_millis(5);
-
-/// Capacity of the in-process channels bridging the pump and the layers above.
-const CHAN_CAP: usize = 64;
-
-/// Client reconnect backoff: capped exponential.
-const BACKOFF_INITIAL: Duration = Duration::from_millis(100);
-const BACKOFF_MAX: Duration = Duration::from_secs(5);
-
-/// How long a finished server session may keep flushing its last messages
-/// down a slow SSE stream.
-const FINAL_FLUSH: Duration = Duration::from_secs(5);
-
-/// Default server-side grace period: how long a session (its `SecureChannel` +
-/// `Mux` + resend buffer) outlives its last live `/poll` before being torn down.
-pub const DEFAULT_SESSION_GRACE: Duration = Duration::from_secs(30);
+use crate::config::{ms, ReliableConfig};
 
 // ---------------------------------------------------------------------------
 // Wire segment
@@ -99,7 +77,7 @@ impl Segment {
 // Endpoint: the pure seq/ack/resend/dedup state machine (no I/O)
 // ---------------------------------------------------------------------------
 
-/// Returned when the unacked buffer would exceed [`MAX_UNACKED_BYTES`].
+/// Returned when the unacked buffer would exceed its cap.
 #[derive(Debug)]
 pub struct Overflow;
 
@@ -110,24 +88,20 @@ pub struct Endpoint {
     /// Sent-but-unacked messages, ascending by seq.
     unacked: VecDeque<(u64, Vec<u8>)>,
     unacked_bytes: usize,
+    max_unacked_bytes: usize,
     /// Next inbound seq we will deliver upward (starts at 1).
     rx_expected: u64,
     /// We have received data whose ack we have not yet put on the wire.
     ack_owed: bool,
 }
 
-impl Default for Endpoint {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl Endpoint {
-    pub fn new() -> Self {
+    pub fn new(max_unacked_bytes: usize) -> Self {
         Endpoint {
             tx_seq: 0,
             unacked: VecDeque::new(),
             unacked_bytes: 0,
+            max_unacked_bytes,
             rx_expected: 1,
             ack_owed: false,
         }
@@ -141,7 +115,7 @@ impl Endpoint {
     /// Assign the next seq, buffer the payload for possible replay, and return
     /// the `Data` segment to put on the wire. Piggybacks our current ack.
     pub fn queue_outbound(&mut self, payload: Vec<u8>) -> Result<Segment, Overflow> {
-        if self.unacked_bytes.saturating_add(payload.len()) > MAX_UNACKED_BYTES {
+        if self.unacked_bytes.saturating_add(payload.len()) > self.max_unacked_bytes {
             return Err(Overflow);
         }
         self.tx_seq += 1;
@@ -304,10 +278,18 @@ impl ClientTransport {
     pub fn spawn(
         dialer: Arc<dyn Dialer>,
         first: (Box<dyn LinkSink>, Box<dyn LinkSource>),
+        cfg: &ReliableConfig,
     ) -> ClientTransport {
-        let (outbound_tx, outbound_rx) = mpsc::channel::<Vec<u8>>(CHAN_CAP);
-        let (deliver_tx, deliver_rx) = mpsc::channel::<Vec<u8>>(CHAN_CAP);
-        let pump = tokio::spawn(client_pump(dialer, first, outbound_rx, deliver_tx));
+        let cap = cfg.channel_capacity as usize;
+        let (outbound_tx, outbound_rx) = mpsc::channel::<Vec<u8>>(cap);
+        let (deliver_tx, deliver_rx) = mpsc::channel::<Vec<u8>>(cap);
+        let pump = tokio::spawn(client_pump(
+            dialer,
+            first,
+            outbound_rx,
+            deliver_tx,
+            cfg.clone(),
+        ));
         ClientTransport {
             outbound_tx,
             deliver_rx,
@@ -333,10 +315,10 @@ async fn in_flight<T>(fut: &mut Option<Pin<Box<dyn Future<Output = T> + Send>>>)
     }
 }
 
-/// When a standalone ack becomes due: `ACK_FLUSH` after it was first owed.
-fn ack_due(endpoint: &Endpoint, due: &mut Option<Instant>) -> Option<Instant> {
+/// When a standalone ack becomes due: `flush` after it was first owed.
+fn ack_due(endpoint: &Endpoint, due: &mut Option<Instant>, flush: Duration) -> Option<Instant> {
     if endpoint.ack_owed() {
-        Some(*due.get_or_insert_with(|| Instant::now() + ACK_FLUSH))
+        Some(*due.get_or_insert_with(|| Instant::now() + flush))
     } else {
         *due = None;
         None
@@ -357,22 +339,25 @@ async fn client_pump(
     first: (Box<dyn LinkSink>, Box<dyn LinkSource>),
     mut outbound_rx: mpsc::Receiver<Vec<u8>>,
     deliver_tx: mpsc::Sender<Vec<u8>>,
+    cfg: ReliableConfig,
 ) {
-    let mut endpoint = Endpoint::new();
+    let mut endpoint = Endpoint::new(cfg.max_unacked_bytes as usize);
+    let ack_flush = ms(cfg.ack_flush_ms);
+    let backoff_max = ms(cfg.redial_backoff_max_ms);
     let mut conn = Some(first);
 
     loop {
         let (sink, mut source) = match conn.take() {
             Some(c) => c,
             None => {
-                let mut backoff = BACKOFF_INITIAL;
+                let mut backoff = ms(cfg.redial_backoff_initial_ms);
                 loop {
                     match dialer.dial(endpoint.highest_delivered()).await {
                         Ok(c) => break c,
                         Err(e) if e.is::<SessionGone>() => return,
                         Err(_) => {
                             tokio::time::sleep(backoff).await;
-                            backoff = (backoff * 2).min(BACKOFF_MAX);
+                            backoff = (backoff * 2).min(backoff_max);
                         }
                     }
                 }
@@ -391,7 +376,7 @@ async fn client_pump(
                     None => idle = Some(sink),
                 }
             }
-            let ack_at = ack_due(&endpoint, &mut ack_at).filter(|_| idle.is_some());
+            let ack_at = ack_due(&endpoint, &mut ack_at, ack_flush).filter(|_| idle.is_some());
 
             tokio::select! {
                 (sink, sent) = in_flight(&mut posting) => {
@@ -488,7 +473,7 @@ type Handler = dyn Fn(ServerTransport) -> Pin<Box<dyn Future<Output = ()> + Send
 /// Registry of live server sessions, keyed by `sid`. A session outlives any one
 /// `/poll` request and is re-attachable by `sid`.
 pub struct SessionRegistry {
-    grace: Duration,
+    cfg: ReliableConfig,
     handler: Arc<Handler>,
     sessions: Arc<StdMutex<HashMap<String, SessionHandle>>>,
 }
@@ -516,13 +501,13 @@ impl Drop for DetachGuard {
 }
 
 impl SessionRegistry {
-    pub fn new<F, Fut>(grace: Duration, handler: F) -> Arc<SessionRegistry>
+    pub fn new<F, Fut>(cfg: ReliableConfig, handler: F) -> Arc<SessionRegistry>
     where
         F: Fn(ServerTransport) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
         Arc::new(SessionRegistry {
-            grace,
+            cfg,
             handler: Arc::new(move |t| {
                 Box::pin(handler(t)) as Pin<Box<dyn Future<Output = ()> + Send>>
             }),
@@ -550,7 +535,7 @@ impl SessionRegistry {
         }
         let handle = sessions.get(sid).unwrap();
         let generation = handle.next_generation.fetch_add(1, Ordering::Relaxed);
-        let (sink_tx, sink_rx) = mpsc::channel::<Vec<u8>>(CHAN_CAP);
+        let (sink_tx, sink_rx) = mpsc::channel::<Vec<u8>>(self.cfg.channel_capacity as usize);
         let _ = handle.poll_tx.try_send(PollEvent::Attach {
             sink: sink_tx,
             ack,
@@ -586,10 +571,11 @@ impl SessionRegistry {
     }
 
     fn spawn_session(self: &Arc<Self>, sid: String) -> SessionHandle {
-        let (poll_tx, poll_rx) = mpsc::channel::<PollEvent>(CHAN_CAP);
-        let (segin_tx, segin_rx) = mpsc::channel::<Vec<u8>>(CHAN_CAP);
-        let (outbound_tx, outbound_rx) = mpsc::channel::<Vec<u8>>(CHAN_CAP);
-        let (deliver_tx, deliver_rx) = mpsc::channel::<Vec<u8>>(CHAN_CAP);
+        let cap = self.cfg.channel_capacity as usize;
+        let (poll_tx, poll_rx) = mpsc::channel::<PollEvent>(cap);
+        let (segin_tx, segin_rx) = mpsc::channel::<Vec<u8>>(cap);
+        let (outbound_tx, outbound_rx) = mpsc::channel::<Vec<u8>>(cap);
+        let (deliver_tx, deliver_rx) = mpsc::channel::<Vec<u8>>(cap);
 
         let transport = ServerTransport {
             outbound_tx,
@@ -599,9 +585,8 @@ impl SessionRegistry {
         let handler = tokio::spawn(handler);
 
         let sessions = self.sessions.clone();
-        let grace = self.grace;
         let pump = tokio::spawn(server_pump(
-            grace,
+            self.cfg.clone(),
             poll_rx,
             segin_rx,
             outbound_rx,
@@ -632,7 +617,7 @@ pub enum PushResult {
 /// segments, attaches or teardown.
 #[allow(clippy::too_many_arguments)]
 async fn server_pump(
-    grace: Duration,
+    cfg: ReliableConfig,
     mut poll_rx: mpsc::Receiver<PollEvent>,
     mut segin_rx: mpsc::Receiver<Vec<u8>>,
     mut outbound_rx: mpsc::Receiver<Vec<u8>>,
@@ -640,7 +625,10 @@ async fn server_pump(
     sessions: Arc<StdMutex<HashMap<String, SessionHandle>>>,
     sid: String,
 ) {
-    let mut endpoint = Endpoint::new();
+    let grace = ms(cfg.session_grace_ms);
+    let ack_flush = ms(cfg.ack_flush_ms);
+    let backlog_cap = cfg.channel_capacity as usize;
+    let mut endpoint = Endpoint::new(cfg.max_unacked_bytes as usize);
     let mut sink: Option<mpsc::Sender<Vec<u8>>> = None;
     let mut backlog: VecDeque<Segment> = VecDeque::new();
     let mut current_generation: u64 = 0;
@@ -657,8 +645,9 @@ async fn server_pump(
         if drained && (!attached || backlog.is_empty()) {
             break;
         }
-        let ack_at = ack_due(&endpoint, &mut ack_at).filter(|_| attached && backlog.is_empty());
-        let take_outbound = !drained && (handler_done || !attached || backlog.len() < CHAN_CAP);
+        let ack_at =
+            ack_due(&endpoint, &mut ack_at, ack_flush).filter(|_| attached && backlog.is_empty());
+        let take_outbound = !drained && (handler_done || !attached || backlog.len() < backlog_cap);
 
         tokio::select! {
             biased;
@@ -703,7 +692,7 @@ async fn server_pump(
             outbound = outbound_rx.recv(), if take_outbound => match outbound {
                 None => {
                     drained = true;
-                    expiry = Some(Instant::now() + FINAL_FLUSH);
+                    expiry = Some(Instant::now() + ms(cfg.final_flush_ms));
                 }
                 Some(payload) => match endpoint.queue_outbound(payload) {
                     // Detached, the segment waits in the resend buffer for the next attach.
@@ -770,7 +759,7 @@ mod tests {
 
     #[test]
     fn dedup_drops_replayed_seqs() {
-        let mut ep = Endpoint::new();
+        let mut ep = Endpoint::new(1024);
         assert_eq!(ep.on_data(1, 0, b"a".to_vec()), Some(b"a".to_vec()));
         assert_eq!(ep.on_data(2, 0, b"b".to_vec()), Some(b"b".to_vec()));
         // Replay of 1 and 2 must not be delivered again.
@@ -783,7 +772,7 @@ mod tests {
 
     #[test]
     fn gap_is_dropped_until_replayed_in_order() {
-        let mut ep = Endpoint::new();
+        let mut ep = Endpoint::new(1024);
         assert_eq!(ep.on_data(1, 0, b"a".to_vec()), Some(b"a".to_vec()));
         // A future seq (gap) is not delivered out of order.
         assert_eq!(ep.on_data(3, 0, b"c".to_vec()), None);
@@ -794,7 +783,7 @@ mod tests {
 
     #[test]
     fn ack_prunes_unacked_and_replay_carries_the_rest() {
-        let mut ep = Endpoint::new();
+        let mut ep = Endpoint::new(1024);
         let _ = ep.queue_outbound(b"one".to_vec()).unwrap(); // seq 1
         let _ = ep.queue_outbound(b"two".to_vec()).unwrap(); // seq 2
         let _ = ep.queue_outbound(b"three".to_vec()).unwrap(); // seq 3
@@ -812,8 +801,8 @@ mod tests {
 
     #[test]
     fn overflow_is_reported() {
-        let mut ep = Endpoint::new();
-        let big = vec![0u8; MAX_UNACKED_BYTES];
+        let mut ep = Endpoint::new(1024);
+        let big = vec![0u8; 1024];
         assert!(ep.queue_outbound(big).is_ok());
         assert!(ep.queue_outbound(vec![0u8; 1]).is_err());
     }

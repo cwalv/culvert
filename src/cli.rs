@@ -21,6 +21,17 @@ pub enum Command {
     Connect(ConnectArgs),
     /// Generate a Noise static keypair (writes <out>.key and <out>.pub).
     Keygen(KeygenArgs),
+    /// Inspect the tuning config file format.
+    #[command(subcommand)]
+    Config(ConfigCommand),
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ConfigCommand {
+    /// Print the JSON Schema of the `--config` TOML file.
+    Schema,
+    /// Print the default config as TOML, loadable with `--config`.
+    Defaults,
 }
 
 #[derive(Args, Debug)]
@@ -45,6 +56,9 @@ pub struct ServeArgs {
     /// every peer-requested dial is refused.
     #[arg(long = "allow-dial")]
     pub allow_dial: Vec<String>,
+    /// Tuning config (TOML); keys it omits keep their defaults.
+    #[arg(long)]
+    pub config: Option<PathBuf>,
 }
 
 #[derive(Args, Debug)]
@@ -70,6 +84,9 @@ pub struct ConnectArgs {
     /// fails, etc).
     #[arg(long, value_enum, default_value_t = TransportKind::Auto)]
     pub transport: TransportKind,
+    /// Tuning config (TOML); keys it omits keep their defaults.
+    #[arg(long)]
+    pub config: Option<PathBuf>,
 }
 
 #[derive(Args, Debug)]

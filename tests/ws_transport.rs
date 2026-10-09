@@ -14,9 +14,9 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::oneshot;
 
+use culvert::config::{Config, MuxConfig};
 use culvert::keys;
-use culvert::mux::{Keepalive, Mux, Stream};
-use culvert::proto::INITIAL_CREDIT;
+use culvert::mux::{Mux, Stream};
 use culvert::secure::SecureChannel;
 use culvert::transport::http::{transport_router, HttpClientTransport, ServerTransport};
 use culvert::transport::ws::{ws_router, WsClientTransport, WsServerTransport};
@@ -51,10 +51,10 @@ async fn bulk_bidirectional_transfer_over_ws() {
         let server_kp = keys::generate().unwrap();
         let client_kp = keys::generate().unwrap();
 
-        let s2c: Vec<u8> = (0..(INITIAL_CREDIT as usize * 3 + 456))
+        let s2c: Vec<u8> = (0..(MuxConfig::DEFAULT.initial_credit_bytes as usize * 3 + 456))
             .map(|i| ((i * 7) % 251) as u8)
             .collect();
-        let c2s: Vec<u8> = (0..(INITIAL_CREDIT as usize * 3 + 123))
+        let c2s: Vec<u8> = (0..(MuxConfig::DEFAULT.initial_credit_bytes as usize * 3 + 123))
             .map(|i| (i % 251) as u8)
             .collect();
         let s2c_len = s2c.len();
@@ -66,7 +66,7 @@ async fn bulk_bidirectional_transfer_over_ws() {
         let result_tx = Arc::new(std::sync::Mutex::new(Some(result_tx)));
         let server_priv = server_kp.private.clone();
         let client_pub = client_kp.public.clone();
-        let router = ws_router(move |t: WsServerTransport| {
+        let router = ws_router(&Config::DEFAULT, move |t: WsServerTransport| {
             let server_priv = server_priv.clone();
             let client_pub = client_pub.clone();
             let s2c = s2c.clone();
@@ -80,7 +80,7 @@ async fn bulk_bidirectional_transfer_over_ws() {
                 )
                 .await
                 .expect("server noise handshake");
-                let mux = Arc::new(Mux::start(chan, false, Keepalive::default()));
+                let mux = Arc::new(Mux::start(chan, false, MuxConfig::DEFAULT));
                 let (_dial, server_stream) = mux.accept().await.expect("accept stream");
                 let got_c2s = duplex(server_stream, s2c, c2s_len).await;
                 let _ = result_tx.lock().unwrap().take().unwrap().send(got_c2s);
@@ -92,7 +92,9 @@ async fn bulk_bidirectional_transfer_over_ws() {
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
 
         let base = format!("http://{addr}");
-        let transport = WsClientTransport::connect(&base).await.expect("ws connect");
+        let transport = WsClientTransport::connect(&base, &Config::DEFAULT)
+            .await
+            .expect("ws connect");
         let chan = SecureChannel::initiator(
             Box::new(transport),
             &client_kp.private,
@@ -101,7 +103,7 @@ async fn bulk_bidirectional_transfer_over_ws() {
         )
         .await
         .expect("client noise handshake");
-        let mux = Arc::new(Mux::start(chan, true, Keepalive::default()));
+        let mux = Arc::new(Mux::start(chan, true, MuxConfig::DEFAULT));
 
         let client_stream = mux.open("duplex").await;
         let got_s2c = duplex(client_stream, c2s, s2c_len).await;
@@ -133,7 +135,7 @@ async fn auto_transport_falls_back_to_sse_when_ws_unreachable() {
         // A server exposing ONLY /poll+/push (no /ws route at all).
         let server_priv = server_kp.private.clone();
         let client_pub = client_kp.public.clone();
-        let router = transport_router(move |t: ServerTransport| {
+        let router = transport_router(&Config::DEFAULT, move |t: ServerTransport| {
             let server_priv = server_priv.clone();
             let client_pub = client_pub.clone();
             async move {
@@ -154,14 +156,15 @@ async fn auto_transport_falls_back_to_sse_when_ws_unreachable() {
         let base = format!("http://{addr}");
 
         // The same negotiation `connect::run` performs for `--transport auto`.
-        let transport: Box<dyn Transport> = match WsClientTransport::connect(&base).await {
-            Ok(t) => Box::new(t),
-            Err(_) => Box::new(
-                HttpClientTransport::connect(&base)
-                    .await
-                    .expect("sse fallback connect"),
-            ),
-        };
+        let transport: Box<dyn Transport> =
+            match WsClientTransport::connect(&base, &Config::DEFAULT).await {
+                Ok(t) => Box::new(t),
+                Err(_) => Box::new(
+                    HttpClientTransport::connect(&base, &Config::DEFAULT)
+                        .await
+                        .expect("sse fallback connect"),
+                ),
+            };
 
         let mut chan =
             SecureChannel::initiator(transport, &client_kp.private, &server_kp.public, &[])

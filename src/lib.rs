@@ -4,6 +4,7 @@
 #![allow(dead_code)]
 
 pub mod cli;
+pub mod config;
 pub mod connect;
 pub mod forward;
 pub mod keys;

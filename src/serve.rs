@@ -1,7 +1,6 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::{Context, Result};
 use axum::routing::get;
@@ -9,6 +8,7 @@ use axum::Router;
 use tokio::sync::{oneshot, Mutex as AsyncMutex};
 
 use crate::cli::ServeArgs;
+use crate::config::{ms, Config};
 use crate::forward::{DialPolicy, Forward};
 use crate::keys;
 use crate::session::{self, Role, SessionConfig};
@@ -16,12 +16,9 @@ use crate::transport::http::{transport_router, ServerTransport};
 use crate::transport::ws::{ws_router, WsServerTransport};
 use crate::transport::Transport;
 
-/// How long a new session waits for the one it replaces to release its
-/// listeners before binding its own anyway.
-const TAKEOVER_TIMEOUT: Duration = Duration::from_secs(5);
-
 pub async fn run(args: ServeArgs) -> Result<()> {
-    // Validate keys and forwards up front so misconfiguration fails fast.
+    // Validate config, keys and forwards up front so misconfiguration fails fast.
+    let tuning = Config::load(args.config.as_deref())?;
     let our_key = keys::load_secret(&args.our_key)?;
     let peer_pub = keys::load_public(&args.peer_pub)?;
     let forwards: Vec<Forward> = args
@@ -32,7 +29,7 @@ pub async fn run(args: ServeArgs) -> Result<()> {
     let policy = Arc::new(DialPolicy::parse(&args.allow_dial)?);
 
     let base = normalize_base(&args.base_path);
-    let cfg = SessionConfig::new(our_key, peer_pub, forwards.clone(), policy.clone());
+    let cfg = SessionConfig::new(our_key, peer_pub, forwards.clone(), policy.clone(), tuning);
     let app = router(&base, cfg);
 
     let listener = tokio::net::TcpListener::bind(&args.listen)
@@ -74,6 +71,7 @@ type SessionHandler =
 
 /// The server's routes (`/poll`, `/push`, `/ws`, `/healthz`) under `base`.
 pub fn router(base: &str, cfg: SessionConfig) -> Router {
+    let tuning = cfg.tuning.clone();
     let cfg = Arc::new(cfg);
     let current = Arc::new(Current::default());
     let handler: Arc<SessionHandler> = Arc::new(move |t: Box<dyn Transport>| {
@@ -91,8 +89,8 @@ pub fn router(base: &str, cfg: SessionConfig) -> Router {
         move |t: WsServerTransport| (handler)(Box::new(t))
     };
 
-    let routes = transport_router(poll_handler)
-        .merge(ws_router(ws_handler))
+    let routes = transport_router(&tuning, poll_handler)
+        .merge(ws_router(&tuning, ws_handler))
         .route("/healthz", get(healthz));
     if base.is_empty() {
         routes
@@ -134,11 +132,9 @@ async fn handle_session(t: Box<dyn Transport>, cfg: &SessionConfig, current: &Cu
             if prev.stop.send(()).is_ok() {
                 tracing::info!("peer reconnected: ending its previous session");
             }
-            if tokio::time::timeout(TAKEOVER_TIMEOUT, prev.released)
-                .await
-                .is_err()
-            {
-                tracing::warn!("previous session did not release within {TAKEOVER_TIMEOUT:?}");
+            let takeover = ms(cfg.tuning.session.takeover_timeout_ms);
+            if tokio::time::timeout(takeover, prev.released).await.is_err() {
+                tracing::warn!("previous session did not release within {takeover:?}");
             }
         }
     }

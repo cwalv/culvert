@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 
 use crate::cli::{ConnectArgs, TransportKind};
+use crate::config::{ms, Config};
 use crate::forward::{DialPolicy, Forward};
 use crate::keys;
 use crate::session::{self, Role, SessionConfig};
@@ -11,16 +12,8 @@ use crate::transport::http::HttpClientTransport;
 use crate::transport::ws::WsClientTransport;
 use crate::transport::Transport;
 
-/// Reconnection is on by default (`connect` is a daemon: a server-leg restart
-/// must be a blip, not a permanent strand); `CULVERT_RECONNECT=0` makes the
-/// process single-shot instead.
-fn reconnect_enabled() -> bool {
-    std::env::var("CULVERT_RECONNECT")
-        .map(|v| v != "0")
-        .unwrap_or(true)
-}
-
 pub async fn run(args: ConnectArgs) -> Result<()> {
+    let tuning = Config::load(args.config.as_deref())?;
     let our_key = keys::load_secret(&args.our_key)?;
     let peer_pub = keys::load_public(&args.peer_pub)?;
     let forwards: Vec<Forward> = args
@@ -30,14 +23,16 @@ pub async fn run(args: ConnectArgs) -> Result<()> {
         .collect::<Result<_>>()?;
     let policy = Arc::new(DialPolicy::parse(&args.allow_dial)?);
     crate::serve::log_dial_policy(&policy);
-    let cfg = SessionConfig::new(our_key, peer_pub, forwards, policy);
+    let reconnect = tuning.reconnect.clone();
+    let cfg = SessionConfig::new(our_key, peer_pub, forwards, policy, tuning);
 
-    if !reconnect_enabled() {
+    if !reconnect.enabled {
         return run_session(&args, &cfg).await;
     }
 
-    let min_backoff = Duration::from_millis(500);
-    let max_backoff = Duration::from_secs(30);
+    let min_backoff = ms(reconnect.backoff_initial_ms);
+    let max_backoff = ms(reconnect.backoff_max_ms);
+    let reset_after = ms(reconnect.backoff_reset_after_ms);
     let mut backoff = min_backoff;
     loop {
         let started = Instant::now();
@@ -47,7 +42,7 @@ pub async fn run(args: ConnectArgs) -> Result<()> {
         }
         // A session that lived a while earns a fresh backoff; a flapping or
         // unreachable server keeps doubling toward the cap.
-        if started.elapsed() >= Duration::from_secs(10) {
+        if started.elapsed() >= reset_after {
             backoff = min_backoff;
         }
         tracing::info!("culvert connect: reconnecting in {backoff:?}");
@@ -60,13 +55,19 @@ pub async fn run(args: ConnectArgs) -> Result<()> {
 /// dies. Returns when the mux goes down (server gone or silent) or a side
 /// errors. Each transport attempt is bounded by the handshake deadline.
 async fn run_session(args: &ConnectArgs, cfg: &SessionConfig) -> Result<()> {
-    let limit = cfg.handshake_timeout;
-    let ws = || bounded(limit, "ws transport", WsClientTransport::connect(&args.url));
+    let limit = ms(cfg.tuning.session.handshake_timeout_ms);
+    let ws = || {
+        bounded(
+            limit,
+            "ws transport",
+            WsClientTransport::connect(&args.url, &cfg.tuning),
+        )
+    };
     let sse = || {
         bounded(
             limit,
             "sse transport",
-            HttpClientTransport::connect(&args.url),
+            HttpClientTransport::connect(&args.url, &cfg.tuning),
         )
     };
     let (transport, selected): (Box<dyn Transport>, &str) = match args.transport {

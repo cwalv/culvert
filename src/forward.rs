@@ -1,12 +1,12 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 
+use crate::config::{ms, Config, ProbeConfig, TelemetryConfig};
 use crate::metrics;
 use crate::mux::{Mux, Stream};
 
@@ -176,14 +176,14 @@ pub async fn dial(ep: &Endpoint) -> Result<Box<dyn Socket>> {
 /// The listeners and probes live inside this future rather than in spawned
 /// tasks, so dropping it closes the listeners synchronously and the next
 /// session can bind the same endpoints immediately.
-pub async fn run_listen_side(mux: Arc<Mux>, forwards: Vec<Forward>) -> Result<()> {
+pub async fn run_listen_side(mux: Arc<Mux>, forwards: Vec<Forward>, cfg: &Config) -> Result<()> {
     // Callers select! this against the accept side, where the first future to
     // finish ends the session — so with nothing to listen on, pend forever
     // rather than return.
     if forwards.is_empty() {
         std::future::pending::<()>().await;
     }
-    spawn_telemetry_logger();
+    spawn_telemetry_logger(&cfg.telemetry);
     let mut loops: Vec<Pin<Box<dyn Future<Output = ()> + Send>>> = Vec::new();
     for fwd in forwards {
         let listener = bind_listener(&fwd.listen).await?;
@@ -191,8 +191,14 @@ pub async fn run_listen_side(mux: Arc<Mux>, forwards: Vec<Forward>) -> Result<()
         let stat = metrics::registry().forward(&dial_spec);
         // Idle-gated active dial-check: real traffic (on_open/on_close)
         // suppresses it, so it adds traffic only in quiet times.
-        if probe_enabled() {
-            loops.push(Box::pin(idle_probe(mux.clone(), dial_spec.clone(), stat)));
+        if cfg.forward.probe.enabled {
+            let probe = idle_probe(
+                mux.clone(),
+                dial_spec.clone(),
+                stat,
+                cfg.forward.probe.clone(),
+            );
+            loops.push(Box::pin(probe));
         }
         let accept = accept_loop(listener, mux.clone(), dial_spec, stat);
         loops.push(Box::pin(accept));
@@ -243,8 +249,8 @@ async fn accept_loop(
 /// to map what this host can reach. `err:notallowed` is deliberately distinct
 /// from `err:denied`, which is the OS refusing the dial (EACCES) on an allowed
 /// endpoint — the two mean opposite fixes.
-pub async fn run_accept_side(mux: Arc<Mux>, policy: Arc<DialPolicy>) -> Result<()> {
-    spawn_telemetry_logger();
+pub async fn run_accept_side(mux: Arc<Mux>, policy: Arc<DialPolicy>, cfg: &Config) -> Result<()> {
+    spawn_telemetry_logger(&cfg.telemetry);
     while let Some((dial_spec, mut stream)) = mux.accept().await {
         let policy = policy.clone();
         let down = mux.closed();
@@ -276,7 +282,9 @@ pub async fn run_accept_side(mux: Arc<Mux>, policy: Arc<DialPolicy>) -> Result<(
                 // One shared stat, not one per requested spec: a peer choosing
                 // arbitrary specs must not grow the registry.
                 tracing::warn!("refused dial of non-allowed endpoint '{dial_spec}'");
-                metrics::registry().forward("notallowed").on_dial_failure("notallowed");
+                metrics::registry()
+                    .forward("notallowed")
+                    .on_dial_failure("notallowed");
                 return;
             }
             let stat = metrics::registry().forward(&dial_spec);
@@ -310,20 +318,6 @@ async fn relay(
     }
 }
 
-fn env_secs(key: &str, default: u64) -> u64 {
-    std::env::var(key)
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(default)
-}
-
-/// Idle dial-check probing is on by default; `CULVERT_PROBE=0` disables it.
-fn probe_enabled() -> bool {
-    std::env::var("CULVERT_PROBE")
-        .map(|v| v != "0")
-        .unwrap_or(true)
-}
-
 /// Map a dial error to a compact class for telemetry.
 fn classify_dial_error(e: &anyhow::Error) -> String {
     if let Some(io) = e.root_cause().downcast_ref::<std::io::Error>() {
@@ -342,15 +336,19 @@ fn classify_dial_error(e: &anyhow::Error) -> String {
     "other".to_string()
 }
 
-/// Per-forward idle-gated dial-check. Every `CULVERT_PROBE_INTERVAL_SECS`, if the
-/// forward has had no live connection for `CULVERT_PROBE_IDLE_SECS`, open a
-/// `probe:<spec>` stream; the peer dials the target and returns a status payload.
-/// Records the result and warns on failure. Adds no traffic while the forward is
-/// in use.
-async fn idle_probe(mux: Arc<Mux>, dial_spec: String, stat: &'static metrics::ForwardStat) {
-    let idle = Duration::from_secs(env_secs("CULVERT_PROBE_IDLE_SECS", 60));
-    let interval = Duration::from_secs(env_secs("CULVERT_PROBE_INTERVAL_SECS", 20).max(1));
-    let timeout = Duration::from_secs(env_secs("CULVERT_PROBE_TIMEOUT_SECS", 10).max(1));
+/// Per-forward idle-gated dial-check. Every `interval_ms`, if the forward has
+/// had no live connection for `idle_ms`, open a `probe:<spec>` stream; the peer
+/// dials the target and returns a status payload. Records the result and warns
+/// on failure. Adds no traffic while the forward is in use.
+async fn idle_probe(
+    mux: Arc<Mux>,
+    dial_spec: String,
+    stat: &'static metrics::ForwardStat,
+    cfg: ProbeConfig,
+) {
+    let idle = ms(cfg.idle_ms);
+    let interval = ms(cfg.interval_ms);
+    let timeout = ms(cfg.timeout_ms);
     {
         loop {
             tokio::time::sleep(interval).await;
@@ -383,19 +381,17 @@ async fn idle_probe(mux: Arc<Mux>, dial_spec: String, stat: &'static metrics::Fo
     }
 }
 
-/// Start the periodic per-forward telemetry logger once per process.
-fn spawn_telemetry_logger() {
+/// Start the periodic per-forward telemetry logger once per process; the
+/// first session's config sets its period, as the registry it logs is
+/// process-wide.
+fn spawn_telemetry_logger(cfg: &TelemetryConfig) {
     use std::sync::OnceLock;
     static STARTED: OnceLock<()> = OnceLock::new();
-    if STARTED.set(()).is_err() {
-        return; // already started
-    }
-    let secs = env_secs("CULVERT_TELEMETRY_SECS", 60);
-    if secs == 0 {
+    if !cfg.enabled || STARTED.set(()).is_err() {
         return;
     }
+    let period = ms(cfg.interval_ms);
     tokio::spawn(async move {
-        let period = Duration::from_secs(secs);
         loop {
             tokio::time::sleep(period).await;
             for (spec, summary) in metrics::registry().all() {

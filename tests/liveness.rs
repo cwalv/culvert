@@ -18,9 +18,10 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{timeout, Instant};
 
+use culvert::config::{ms, Config, MuxConfig};
 use culvert::forward::{DialPolicy, Endpoint, Forward};
 use culvert::keys;
-use culvert::mux::{self, Keepalive};
+use culvert::mux;
 use culvert::proto::{Frame, StreamId};
 use culvert::secure::SecureChannel;
 use culvert::serve;
@@ -31,9 +32,10 @@ use culvert::transport::ws::{ws_router, WsClientTransport, WsServerTransport};
 use culvert::transport::Transport;
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(30);
-const FAST: Keepalive = Keepalive {
-    interval: Duration::from_millis(200),
-    timeout: Duration::from_secs(1),
+const FAST: MuxConfig = MuxConfig {
+    keepalive_interval_ms: 200,
+    dead_peer_timeout_ms: 1_000,
+    ..MuxConfig::DEFAULT
 };
 const BOUND: Duration = Duration::from_secs(5);
 
@@ -69,6 +71,7 @@ impl Fixture {
             self.client.public.clone(),
             forwards,
             policy(allow),
+            Config::default(),
         )
     }
 
@@ -78,6 +81,7 @@ impl Fixture {
             self.server.public.clone(),
             forwards,
             policy(allow),
+            Config::default(),
         )
     }
 }
@@ -126,12 +130,16 @@ enum Kind {
 fn spawn_client(url: String, kind: Kind, cfg: SessionConfig) -> JoinHandle<anyhow::Result<()>> {
     tokio::spawn(async move {
         let t: Box<dyn Transport> = match kind {
-            Kind::Ws => Box::new(WsClientTransport::connect(&url).await?),
-            Kind::Sse => Box::new(HttpClientTransport::connect(&url).await?),
+            Kind::Ws => Box::new(WsClientTransport::connect(&url, &Config::DEFAULT).await?),
+            Kind::Sse => Box::new(HttpClientTransport::connect(&url, &Config::DEFAULT).await?),
             Kind::SlowSse(delay) => {
                 let inner = HttpDialer::new(&url)?;
                 Box::new(
-                    HttpClientTransport::over_dialer(Arc::new(SlowPost { inner, delay })).await?,
+                    HttpClientTransport::over_dialer(
+                        Arc::new(SlowPost { inner, delay }),
+                        &Config::DEFAULT,
+                    )
+                    .await?,
                 )
             }
         };
@@ -441,11 +449,11 @@ async fn blackholed_link_is_detected_on_both_sides() {
         let mut echo_ended = echo_server(&echo);
 
         let mut server_cfg = fx.server_cfg(vec![], &[&echo]);
-        server_cfg.keepalive = FAST;
+        server_cfg.tuning.mux = FAST;
         let server = spawn_server(server_cfg).await;
         let relay = Relay::start(server).await;
         let mut client_cfg = fx.client_cfg(vec![unix_forward(&local, &echo)], &[]);
-        client_cfg.keepalive = FAST;
+        client_cfg.tuning.mux = FAST;
         let client = spawn_client(relay.url(), Kind::Ws, client_cfg);
 
         let mut sock = connect_unix(&local).await;
@@ -476,10 +484,10 @@ async fn sse_session_survives_a_sustained_upload_over_slow_posts() {
         let _echo_ended = echo_server(&echo);
 
         let mut server_cfg = fx.server_cfg(vec![], &[&echo]);
-        server_cfg.keepalive = FAST;
+        server_cfg.tuning.mux = FAST;
         let server = spawn_server(server_cfg).await;
         let mut client_cfg = fx.client_cfg(vec![unix_forward(&local, &echo)], &[]);
-        client_cfg.keepalive = FAST;
+        client_cfg.tuning.mux = FAST;
         let client = spawn_client(
             format!("http://{server}"),
             Kind::SlowSse(Duration::from_millis(15)),
@@ -488,7 +496,7 @@ async fn sse_session_survives_a_sustained_upload_over_slow_posts() {
 
         let mut sock = connect_unix(&local).await;
         assert_echo(&mut sock, b"warm up").await;
-        tokio::time::sleep(FAST.interval * 3).await;
+        tokio::time::sleep(ms(FAST.keepalive_interval_ms) * 3).await;
 
         const WRITES: usize = 300;
         const SIZE: usize = 200;
@@ -525,10 +533,10 @@ async fn frozen_client_is_detected_by_server() {
         let fx = Fixture::new("frozen-client");
         let server_side = fx.path("server-side.sock");
         let mut cfg = fx.server_cfg(vec![unix_forward(&server_side, &fx.path("absent"))], &[]);
-        cfg.keepalive = FAST;
+        cfg.tuning.mux = FAST;
         let server = spawn_server(cfg).await;
 
-        let t = WsClientTransport::connect(&format!("http://{server}"))
+        let t = WsClientTransport::connect(&format!("http://{server}"), &Config::DEFAULT)
             .await
             .unwrap();
         let chan = SecureChannel::initiator(
@@ -557,7 +565,7 @@ async fn frozen_server_is_detected_by_client() {
         let local = fx.path("local.sock");
         let server_priv = fx.server.private.clone();
         let client_pub = fx.client.public.clone();
-        let router = ws_router(move |t: WsServerTransport| {
+        let router = ws_router(&Config::DEFAULT, move |t: WsServerTransport| {
             let server_priv = server_priv.clone();
             let client_pub = client_pub.clone();
             async move {
@@ -574,7 +582,7 @@ async fn frozen_server_is_detected_by_client() {
         tokio::spawn(async move { axum::serve(listener, router).await });
 
         let mut cfg = fx.client_cfg(vec![unix_forward(&local, &fx.path("absent"))], &[]);
-        cfg.keepalive = FAST;
+        cfg.tuning.mux = FAST;
         let client = spawn_client(format!("http://{addr}"), Kind::Ws, cfg);
 
         let mut sock = connect_unix(&local).await;
@@ -616,10 +624,10 @@ async fn client_without_hello_is_not_timed_out() {
         let echo = fx.path("echo.sock");
         let _echo_ended = echo_server(&echo);
         let mut cfg = fx.server_cfg(vec![], &[&echo]);
-        cfg.keepalive = FAST;
+        cfg.tuning.mux = FAST;
         let server = spawn_server(cfg).await;
 
-        let t = WsClientTransport::connect(&format!("http://{server}"))
+        let t = WsClientTransport::connect(&format!("http://{server}"), &Config::DEFAULT)
             .await
             .unwrap();
         let chan =
@@ -663,7 +671,7 @@ async fn client_without_hello_is_not_timed_out() {
         };
 
         echo_once(b"before idling").await;
-        tokio::time::sleep(FAST.timeout * 4).await;
+        tokio::time::sleep(ms(FAST.dead_peer_timeout_ms) * 4).await;
         echo_once(b"after idling").await;
     })
     .await
@@ -679,7 +687,7 @@ async fn client_keeps_a_server_without_hello() {
         let local = fx.path("local.sock");
         let server_priv = fx.server.private.clone();
         let client_pub = fx.client.public.clone();
-        let router = ws_router(move |t: WsServerTransport| {
+        let router = ws_router(&Config::DEFAULT, move |t: WsServerTransport| {
             let server_priv = server_priv.clone();
             let client_pub = client_pub.clone();
             async move {
@@ -694,12 +702,12 @@ async fn client_keeps_a_server_without_hello() {
         tokio::spawn(async move { axum::serve(listener, router).await });
 
         let mut cfg = fx.client_cfg(vec![unix_forward(&local, &fx.path("remote"))], &[]);
-        cfg.keepalive = FAST;
+        cfg.tuning.mux = FAST;
         let client = spawn_client(format!("http://{addr}"), Kind::Ws, cfg);
 
         let mut sock = connect_unix(&local).await;
         assert_echo(&mut sock, b"before idling").await;
-        tokio::time::sleep(FAST.timeout * 4).await;
+        tokio::time::sleep(ms(FAST.dead_peer_timeout_ms) * 4).await;
         assert_echo(&mut sock, b"after idling").await;
         assert!(
             !client.is_finished(),
@@ -766,7 +774,7 @@ async fn unauthenticated_connections_do_not_take_over() {
         let server_side = fx.path("server-side.sock");
         let _echo_ended = echo_server(&echo);
         let mut cfg = fx.server_cfg(vec![unix_forward(&server_side, &echo)], &[]);
-        cfg.handshake_timeout = Duration::from_secs(1);
+        cfg.tuning.session.handshake_timeout_ms = 1_000;
         let server = spawn_server(cfg).await;
         let url = format!("http://{server}");
 
@@ -783,7 +791,9 @@ async fn unauthenticated_connections_do_not_take_over() {
         assert!(mute_poll.status().is_success());
         let mut mute_poll = mute_poll.bytes_stream();
         let impostor = keys::generate().unwrap();
-        let t = WsClientTransport::connect(&url).await.unwrap();
+        let t = WsClientTransport::connect(&url, &Config::DEFAULT)
+            .await
+            .unwrap();
         let mut wrong_key = SecureChannel::initiator(
             Box::new(t),
             &impostor.private,
@@ -870,7 +880,7 @@ async fn server_drops_a_peer_that_never_completes_the_handshake() {
     timeout(TEST_TIMEOUT, async {
         let fx = Fixture::new("mute-client");
         let mut cfg = fx.server_cfg(vec![], &[]);
-        cfg.handshake_timeout = Duration::from_secs(1);
+        cfg.tuning.session.handshake_timeout_ms = 1_000;
         let server = spawn_server(cfg).await;
 
         let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{server}/ws"))
@@ -907,7 +917,7 @@ async fn server_drops_a_peer_that_never_completes_the_handshake() {
 async fn client_gives_up_on_a_server_that_never_answers_the_handshake() {
     timeout(TEST_TIMEOUT, async {
         let fx = Fixture::new("mute-server");
-        let router = ws_router(|t: WsServerTransport| async move {
+        let router = ws_router(&Config::DEFAULT, |t: WsServerTransport| async move {
             let _held = t;
             std::future::pending::<()>().await;
         });
@@ -916,8 +926,8 @@ async fn client_gives_up_on_a_server_that_never_answers_the_handshake() {
         tokio::spawn(async move { axum::serve(listener, router).await });
 
         let mut cfg = fx.client_cfg(vec![], &[]);
-        cfg.handshake_timeout = Duration::from_secs(1);
-        let t = WsClientTransport::connect(&format!("http://{addr}"))
+        cfg.tuning.session.handshake_timeout_ms = 1_000;
+        let t = WsClientTransport::connect(&format!("http://{addr}"), &Config::DEFAULT)
             .await
             .unwrap();
         let res = timeout(

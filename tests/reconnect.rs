@@ -15,9 +15,9 @@ use std::time::Duration;
 use anyhow::{bail, Result};
 use async_trait::async_trait;
 
+use culvert::config::{Config, MuxConfig, ReliableConfig};
 use culvert::keys;
-use culvert::mux::{Keepalive, Mux};
-use culvert::proto::INITIAL_CREDIT;
+use culvert::mux::Mux;
 use culvert::secure::SecureChannel;
 use culvert::transport::http::{transport_router, HttpClientTransport, HttpDialer};
 use culvert::transport::reliable::{
@@ -135,7 +135,7 @@ impl LinkSource for MemSource {
 
 async fn client_over(dialer: MemDialer) -> ClientTransport {
     let first = dialer.dial(0).await.expect("initial dial");
-    ClientTransport::spawn(Arc::new(dialer), first)
+    ClientTransport::spawn(Arc::new(dialer), first, &ReliableConfig::DEFAULT)
 }
 
 // ---------------------------------------------------------------------------
@@ -152,7 +152,7 @@ async fn secure_stream_survives_reconnect() {
 
     // Server session: Noise responder that echoes each message with a counter
     // prefix so duplicates or reordering would be detectable.
-    let registry = SessionRegistry::new(Duration::from_secs(30), move |t: ServerTransport| {
+    let registry = SessionRegistry::new(ReliableConfig::DEFAULT, move |t: ServerTransport| {
         let server_priv = server_priv.clone();
         let client_pub = client_pub.clone();
         async move {
@@ -218,14 +218,14 @@ async fn mux_byte_stream_survives_reconnect() {
     let client_pub = client_kp.public.clone();
 
     // Server: Noise responder + mux; echo every accepted stream.
-    let registry = SessionRegistry::new(Duration::from_secs(30), move |t: ServerTransport| {
+    let registry = SessionRegistry::new(ReliableConfig::DEFAULT, move |t: ServerTransport| {
         let server_priv = server_priv.clone();
         let client_pub = client_pub.clone();
         async move {
             let chan = SecureChannel::responder(Box::new(t), &server_priv, &client_pub, culvert::mux::HELLO)
                 .await
                 .expect("responder handshake");
-            let mux = Arc::new(Mux::start(chan, false, Keepalive::default()));
+            let mux = Arc::new(Mux::start(chan, false, MuxConfig::DEFAULT));
             while let Some((_dial, stream)) = mux.accept().await {
                 tokio::spawn(async move {
                     let (mut r, mut w) = tokio::io::split(stream);
@@ -241,9 +241,9 @@ async fn mux_byte_stream_survives_reconnect() {
     let chan = SecureChannel::initiator(Box::new(client_t), &client_kp.private, &server_kp.public, culvert::mux::HELLO)
         .await
         .expect("initiator handshake");
-    let mux = Arc::new(Mux::start(chan, true, Keepalive::default()));
+    let mux = Arc::new(Mux::start(chan, true, MuxConfig::DEFAULT));
 
-    let payload: Vec<u8> = (0..(INITIAL_CREDIT as usize * 3 + 777))
+    let payload: Vec<u8> = (0..(MuxConfig::DEFAULT.initial_credit_bytes as usize * 3 + 777))
         .map(|i| (i % 251) as u8)
         .collect();
     let payload_for_writer = payload.clone();
@@ -363,7 +363,7 @@ async fn http_path_survives_reconnect() {
     let server_priv = server_kp.private.clone();
     let client_pub = client_kp.public.clone();
 
-    let router = transport_router(move |t: ServerTransport| {
+    let router = transport_router(&Config::DEFAULT, move |t: ServerTransport| {
         let server_priv = server_priv.clone();
         let client_pub = client_pub.clone();
         async move {
@@ -389,7 +389,7 @@ async fn http_path_survives_reconnect() {
         current: Arc::new(Mutex::new(None)),
     });
     let severer = dialer.clone();
-    let client_t = HttpClientTransport::over_dialer(dialer).await.unwrap();
+    let client_t = HttpClientTransport::over_dialer(dialer, &Config::DEFAULT).await.unwrap();
     let mut chan =
         SecureChannel::initiator(Box::new(client_t), &client_kp.private, &server_kp.public, &[])
             .await
@@ -423,7 +423,11 @@ async fn http_poll_reconnect_resumes_session() {
 #[tokio::test]
 async fn idle_session_expires_after_grace() {
     let grace = Duration::from_millis(300);
-    let registry = SessionRegistry::new(grace, move |mut t: ServerTransport| async move {
+    let cfg = ReliableConfig {
+        session_grace_ms: 300,
+        ..ReliableConfig::DEFAULT
+    };
+    let registry = SessionRegistry::new(cfg, move |mut t: ServerTransport| async move {
         // Keep the session alive until the pump signals EOF (expiry teardown).
         while let Ok(Some(_)) = t.recv().await {}
     });
@@ -454,7 +458,7 @@ async fn idle_session_expires_after_grace() {
 async fn stalled_sse_stream_does_not_wedge_the_server_session() {
     tokio::time::timeout(TEST_TIMEOUT, async {
         let (got_tx, mut got_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let registry = SessionRegistry::new(Duration::from_secs(30), move |t: ServerTransport| {
+        let registry = SessionRegistry::new(ReliableConfig::DEFAULT, move |t: ServerTransport| {
             let got_tx = got_tx.clone();
             async move {
                 let (mut sink, mut source) = Box::new(t).split();

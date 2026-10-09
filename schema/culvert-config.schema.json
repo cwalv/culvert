@@ -1,0 +1,366 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "culvert config",
+  "description": "culvert tuning. Every key is optional; an omitted key keeps its default.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "transport": {
+      "$ref": "#/$defs/TransportConfig",
+      "default": {
+        "ws": {
+          "ping_interval_ms": 4000,
+          "close_grace_ms": 2000,
+          "channel_capacity": 64,
+          "proxy_connect_max_header_bytes": 8192
+        },
+        "sse": {
+          "keepalive_interval_ms": 8000
+        }
+      }
+    },
+    "reliable": {
+      "$ref": "#/$defs/ReliableConfig",
+      "default": {
+        "max_unacked_bytes": 67108864,
+        "ack_flush_ms": 5,
+        "channel_capacity": 64,
+        "redial_backoff_initial_ms": 100,
+        "redial_backoff_max_ms": 5000,
+        "final_flush_ms": 5000,
+        "session_grace_ms": 30000
+      }
+    },
+    "mux": {
+      "$ref": "#/$defs/MuxConfig",
+      "default": {
+        "keepalive_interval_ms": 4000,
+        "dead_peer_timeout_ms": 12000,
+        "max_chunk_bytes": 16384,
+        "initial_credit_bytes": 262144
+      }
+    },
+    "session": {
+      "$ref": "#/$defs/SessionConfig",
+      "default": {
+        "handshake_timeout_ms": 10000,
+        "takeover_timeout_ms": 5000
+      }
+    },
+    "reconnect": {
+      "$ref": "#/$defs/ReconnectConfig",
+      "default": {
+        "enabled": true,
+        "backoff_initial_ms": 500,
+        "backoff_max_ms": 30000,
+        "backoff_reset_after_ms": 10000
+      }
+    },
+    "forward": {
+      "$ref": "#/$defs/ForwardConfig",
+      "default": {
+        "probe": {
+          "enabled": true,
+          "idle_ms": 60000,
+          "interval_ms": 20000,
+          "timeout_ms": 10000
+        }
+      }
+    },
+    "telemetry": {
+      "$ref": "#/$defs/TelemetryConfig",
+      "default": {
+        "enabled": true,
+        "interval_ms": 60000
+      }
+    }
+  },
+  "$defs": {
+    "TransportConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "ws": {
+          "$ref": "#/$defs/WsConfig",
+          "default": {
+            "ping_interval_ms": 4000,
+            "close_grace_ms": 2000,
+            "channel_capacity": 64,
+            "proxy_connect_max_header_bytes": 8192
+          }
+        },
+        "sse": {
+          "$ref": "#/$defs/SseConfig",
+          "default": {
+            "keepalive_interval_ms": 8000
+          }
+        }
+      },
+      "description": "The two link transports between client and server."
+    },
+    "WsConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "ping_interval_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Client only: period of the WebSocket `Ping` the client sends, in milliseconds. Keeps the down direction busy under the egress proxy's ~10 s silence cutoff even when the server sends no mux ping. Default: 4000. Each side may set its own value.",
+          "default": 4000
+        },
+        "close_grace_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "How long a socket outlives its transport handle to flush queued messages and send a Close, in milliseconds. Default: 2000. Each side may set its own value.",
+          "default": 2000
+        },
+        "channel_capacity": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "description": "Capacity of the in-process message queues between the socket pumps and the session, in messages. Default: 64. Each side may set its own value.",
+          "default": 64
+        },
+        "proxy_connect_max_header_bytes": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "description": "Client only: the most bytes of HTTP `CONNECT` response headers accepted from the egress proxy before the tunnel attempt fails. Default: 8192. Each side may set its own value.",
+          "default": 8192
+        }
+      },
+      "description": "The WebSocket transport (`/ws`)."
+    },
+    "SseConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "keepalive_interval_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Server only: period of the `: ka` keepalive comment on an otherwise idle `/poll` stream, in milliseconds. Must stay under the egress proxy's ~10 s silence cutoff. Default: 8000. Each side may set its own value.",
+          "default": 8000
+        }
+      },
+      "description": "The SSE-down / POST-up transport (`/poll` + `/push`)."
+    },
+    "ReliableConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "max_unacked_bytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Cap on each side's sent-but-unacked resend buffer, in bytes. Reaching it means the peer stopped acking, and the session hard-closes. Default: 67108864. Each side may set its own value.",
+          "default": 67108864
+        },
+        "ack_flush_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "How long a standalone ack may wait so a burst coalesces into one ack, in milliseconds. Default: 5. Each side may set its own value.",
+          "default": 5
+        },
+        "channel_capacity": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "description": "Capacity of the in-process queues between the link pumps and the session, in messages. Default: 64. Each side may set its own value.",
+          "default": 64
+        },
+        "redial_backoff_initial_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Client only: first delay before re-dialing a dropped `/poll`, in milliseconds; doubles per failed attempt. Default: 100. Each side may set its own value.",
+          "default": 100
+        },
+        "redial_backoff_max_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Client only: cap on the `/poll` re-dial delay, in milliseconds. Default: 5000. Each side may set its own value.",
+          "default": 5000
+        },
+        "final_flush_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Server only: how long a finished session may keep flushing its last messages down the `/poll` stream, in milliseconds. Default: 5000. Each side may set its own value.",
+          "default": 5000
+        },
+        "session_grace_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Server only: how long a session outlives its last `/poll` without a resume before it is torn down, in milliseconds. Default: 30000. Each side may set its own value.",
+          "default": 30000
+        }
+      },
+      "description": "The reliable-delivery layer under the SSE transport: sequence numbers, acks, the resend buffer and resume."
+    },
+    "MuxConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "keepalive_interval_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Period of the mux `Ping` each side sends, in milliseconds. Must stay under the egress proxy's ~10 s silence cutoff. Default: 4000. Each side may set its own value.",
+          "default": 4000
+        },
+        "dead_peer_timeout_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "How long a peer that announced pings in its handshake may stay silent before the tunnel is declared dead, in milliseconds. Must exceed twice `mux.keepalive_interval_ms` (and the peer's interval). Default: 12000. Each side may set its own value.",
+          "default": 12000
+        },
+        "max_chunk_bytes": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "description": "Largest payload of one `Data` frame, in bytes. Default: 16384. Both peers must use the same value.",
+          "default": 16384,
+          "x-culvert-peers-must-agree": true
+        },
+        "initial_credit_bytes": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "description": "Send window each stream direction starts with, in bytes; the receiver replenishes it with `Credit` as it drains. Default: 262144. Both peers must use the same value.",
+          "default": 262144,
+          "x-culvert-peers-must-agree": true
+        }
+      },
+      "description": "The stream multiplexer: liveness and per-stream flow control."
+    },
+    "SessionConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "handshake_timeout_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Deadline for the Noise handshake, in milliseconds. The client also bounds each transport dial by it. Default: 10000. Each side may set its own value.",
+          "default": 10000
+        },
+        "takeover_timeout_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Server only: how long a new session waits for the one it supersedes to release its listeners before binding its own, in milliseconds. Default: 5000. Each side may set its own value.",
+          "default": 5000
+        }
+      },
+      "description": "One authenticated session."
+    },
+    "ReconnectConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Dial a new session whenever one ends; `false` makes `connect` exit after its first session. Default: true. Each side may set its own value.",
+          "default": true
+        },
+        "backoff_initial_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "First delay before redialing, in milliseconds; doubles per failure. Default: 500. Each side may set its own value.",
+          "default": 500
+        },
+        "backoff_max_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Cap on the redial delay, in milliseconds. Default: 30000. Each side may set its own value.",
+          "default": 30000
+        },
+        "backoff_reset_after_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "A session that lived at least this long resets the delay to `reconnect.backoff_initial_ms`, in milliseconds. Default: 10000. Each side may set its own value.",
+          "default": 10000
+        }
+      },
+      "description": "Client only: the `connect` loop that dials a fresh session when one ends."
+    },
+    "ForwardConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "probe": {
+          "$ref": "#/$defs/ProbeConfig",
+          "default": {
+            "enabled": true,
+            "idle_ms": 60000,
+            "interval_ms": 20000,
+            "timeout_ms": 10000
+          }
+        }
+      },
+      "description": "The socket forwarder."
+    },
+    "ProbeConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Run the probe for each `--forward`. Default: true. Each side may set its own value.",
+          "default": true
+        },
+        "idle_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "A forward counts as idle once it has had no open connection and no activity for this long, in milliseconds. Default: 60000. Each side may set its own value.",
+          "default": 60000
+        },
+        "interval_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "How often each forward checks whether to probe, in milliseconds. Default: 20000. Each side may set its own value.",
+          "default": 20000
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "How long a probe waits for the peer's answer, in milliseconds. Default: 10000. Each side may set its own value.",
+          "default": 10000
+        }
+      },
+      "description": "Idle-gated dial-check: a forward with no live connection for a while asks the peer to dial its target and report reachability."
+    },
+    "TelemetryConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Log per-forward counters periodically. Default: true. Each side may set its own value.",
+          "default": true
+        },
+        "interval_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Period of the telemetry log line, in milliseconds. Default: 60000. Each side may set its own value.",
+          "default": 60000
+        }
+      },
+      "description": "The periodic per-forward telemetry log line."
+    }
+  }
+}

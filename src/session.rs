@@ -3,16 +3,14 @@
 
 use std::future::Future;
 use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 
+use crate::config::{ms, Config};
 use crate::forward::{self, DialPolicy, Forward};
-use crate::mux::{self, Keepalive, Mux};
+use crate::mux::{self, Mux};
 use crate::secure::SecureChannel;
 use crate::transport::Transport;
-
-pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
 pub struct SessionConfig {
@@ -20,8 +18,7 @@ pub struct SessionConfig {
     pub peer_pub: Vec<u8>,
     pub forwards: Vec<Forward>,
     pub policy: Arc<DialPolicy>,
-    pub keepalive: Keepalive,
-    pub handshake_timeout: Duration,
+    pub tuning: Config,
 }
 
 impl SessionConfig {
@@ -30,14 +27,14 @@ impl SessionConfig {
         peer_pub: Vec<u8>,
         forwards: Vec<Forward>,
         policy: Arc<DialPolicy>,
+        tuning: Config,
     ) -> Self {
         SessionConfig {
             our_key,
             peer_pub,
             forwards,
             policy,
-            keepalive: Keepalive::default(),
-            handshake_timeout: HANDSHAKE_TIMEOUT,
+            tuning,
         }
     }
 }
@@ -49,7 +46,7 @@ pub enum Role {
 }
 
 /// Authenticate the peer over `t` and start the mux. A peer that does not
-/// finish the handshake within `handshake_timeout` is dropped.
+/// finish the handshake within `session.handshake_timeout_ms` is dropped.
 pub async fn establish(t: Box<dyn Transport>, cfg: &SessionConfig, role: Role) -> Result<Arc<Mux>> {
     let handshake = async {
         match role {
@@ -61,19 +58,15 @@ pub async fn establish(t: Box<dyn Transport>, cfg: &SessionConfig, role: Role) -
             }
         }
     };
-    let chan = tokio::time::timeout(cfg.handshake_timeout, handshake)
+    let limit = ms(cfg.tuning.session.handshake_timeout_ms);
+    let chan = tokio::time::timeout(limit, handshake)
         .await
-        .map_err(|_| {
-            anyhow!(
-                "noise handshake timed out after {:?}",
-                cfg.handshake_timeout
-            )
-        })?
+        .map_err(|_| anyhow!("noise handshake timed out after {limit:?}"))?
         .context("noise handshake")?;
     Ok(Arc::new(Mux::start(
         chan,
         role == Role::Initiator,
-        cfg.keepalive,
+        cfg.tuning.mux,
     )))
 }
 
@@ -82,8 +75,8 @@ pub async fn establish(t: Box<dyn Transport>, cfg: &SessionConfig, role: Role) -
 /// mux is down, so every relay still using it fails.
 pub async fn run(mux: Arc<Mux>, cfg: &SessionConfig, stop: impl Future<Output = ()>) -> Result<()> {
     let res = tokio::select! {
-        r = forward::run_listen_side(mux.clone(), cfg.forwards.clone()) => r.context("forward listen side"),
-        r = forward::run_accept_side(mux.clone(), cfg.policy.clone()) => r.context("forward accept side"),
+        r = forward::run_listen_side(mux.clone(), cfg.forwards.clone(), &cfg.tuning) => r.context("forward listen side"),
+        r = forward::run_accept_side(mux.clone(), cfg.policy.clone(), &cfg.tuning) => r.context("forward accept side"),
         () = stop => Ok(()),
     };
     mux.close();

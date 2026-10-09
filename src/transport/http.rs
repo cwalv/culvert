@@ -10,12 +10,12 @@
 //!
 //! Wire framing: one reliability [`Segment`](super::reliable::Segment) per SSE
 //! `data:` event (base64) going down, one raw POST body going up. Keepalive `:`
-//! comments flow every 8s (under the ~10s egress-proxy silence cutoff).
+//! comments flow every `transport.sse.keepalive_interval_ms` (under the ~10s
+//! egress-proxy silence cutoff).
 
 use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -31,14 +31,12 @@ use futures::stream::{Stream, StreamExt};
 
 use super::reliable::{
     ClientTransport, Dialer, LinkSink, LinkSource, PushResult, SessionGone, SessionRegistry,
-    DEFAULT_SESSION_GRACE,
 };
 use super::{Transport, TransportSink, TransportSource};
+use crate::config::{ms, Config};
 
 /// The handler-facing per-session transport (survives `/poll` reconnects).
 pub use super::reliable::ServerTransport;
-
-const KEEPALIVE_SECS: u64 = 8;
 
 // ---------------------------------------------------------------------------
 // Client
@@ -69,16 +67,16 @@ impl HttpClientTransport {
         builder.build().context("build reqwest client")
     }
 
-    pub async fn connect(base_url: &str) -> Result<Self> {
-        Self::over_dialer(Arc::new(HttpDialer::new(base_url)?)).await
+    pub async fn connect(base_url: &str, cfg: &Config) -> Result<Self> {
+        Self::over_dialer(Arc::new(HttpDialer::new(base_url)?), cfg).await
     }
 
     /// Build a client over an arbitrary [`Dialer`] (the HTTP one, or a test
     /// wrapper around it). Opens the first connection before returning so the
     /// session is registered server-side and the handshake can proceed.
-    pub async fn over_dialer(dialer: Arc<dyn Dialer>) -> Result<Self> {
+    pub async fn over_dialer(dialer: Arc<dyn Dialer>, cfg: &Config) -> Result<Self> {
         let first = dialer.dial(0).await.context("open initial /poll")?;
-        let inner = ClientTransport::spawn(dialer, first);
+        let inner = ClientTransport::spawn(dialer, first, &cfg.reliable);
         Ok(HttpClientTransport { inner })
     }
 }
@@ -209,29 +207,26 @@ fn parse_sse_data(block: &[u8]) -> Option<Vec<u8>> {
 // Server
 // ---------------------------------------------------------------------------
 
-/// Build a router exposing `/poll` + `/push` with the default session grace;
-/// each new `sid` spawns `handler` with a [`ServerTransport`] that survives
-/// `/poll` reconnects.
-pub fn transport_router<F, Fut>(handler: F) -> Router
+/// Build a router exposing `/poll` + `/push`; each new `sid` spawns `handler`
+/// with a [`ServerTransport`] that survives `/poll` reconnects.
+pub fn transport_router<F, Fut>(cfg: &Config, handler: F) -> Router
 where
     F: Fn(ServerTransport) -> Fut + Send + Sync + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
-    transport_router_with_grace(DEFAULT_SESSION_GRACE, handler)
-}
-
-/// As [`transport_router`], with an explicit idle-session grace period (used by
-/// tests that need a short expiry).
-pub fn transport_router_with_grace<F, Fut>(grace: Duration, handler: F) -> Router
-where
-    F: Fn(ServerTransport) -> Fut + Send + Sync + 'static,
-    Fut: std::future::Future<Output = ()> + Send + 'static,
-{
-    let registry = SessionRegistry::new(grace, handler);
+    let state = PollState {
+        registry: SessionRegistry::new(cfg.reliable.clone(), handler),
+        keepalive_interval_ms: cfg.transport.sse.keepalive_interval_ms,
+    };
     Router::new()
         .route("/poll", get(poll))
         .route("/push", post(push))
-        .with_state(registry)
+        .with_state(Arc::new(state))
+}
+
+struct PollState {
+    registry: Arc<SessionRegistry>,
+    keepalive_interval_ms: u64,
 }
 
 #[derive(serde::Deserialize)]
@@ -247,10 +242,13 @@ struct SidQuery {
 }
 
 async fn poll(
-    State(registry): State<Arc<SessionRegistry>>,
+    State(state): State<Arc<PollState>>,
     Query(q): Query<PollQuery>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, StatusCode> {
-    let attachment = registry.attach(&q.sid, q.ack).ok_or(StatusCode::GONE)?;
+    let attachment = state
+        .registry
+        .attach(&q.sid, q.ack)
+        .ok_or(StatusCode::GONE)?;
     let guard = attachment.guard; // dropped when the SSE stream is dropped
     let stream = tokio_stream::wrappers::ReceiverStream::new(attachment.sink_rx).map(move |seg| {
         // Hold the detach guard alive for the life of the stream.
@@ -259,17 +257,17 @@ async fn poll(
     });
     Ok(Sse::new(stream).keep_alive(
         KeepAlive::new()
-            .interval(Duration::from_secs(KEEPALIVE_SECS))
+            .interval(ms(state.keepalive_interval_ms))
             .text("ka"),
     ))
 }
 
 async fn push(
-    State(registry): State<Arc<SessionRegistry>>,
+    State(state): State<Arc<PollState>>,
     Query(q): Query<SidQuery>,
     body: Bytes,
 ) -> StatusCode {
-    match registry.push(&q.sid, body.to_vec()) {
+    match state.registry.push(&q.sid, body.to_vec()) {
         PushResult::Ok => StatusCode::OK,
         // Full: the client should retry this idempotent (seq-tagged) POST.
         PushResult::Full => StatusCode::SERVICE_UNAVAILABLE,
@@ -292,7 +290,7 @@ mod tests {
         let client_pub = client_kp.public.clone();
 
         // Server: run the Noise responder, then echo one message with a prefix.
-        let router = transport_router(move |t| {
+        let router = transport_router(&Config::DEFAULT, move |t| {
             let server_priv = server_priv.clone();
             let client_pub = client_pub.clone();
             async move {
@@ -313,7 +311,9 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
 
         let base = format!("http://{addr}");
-        let client_t = HttpClientTransport::connect(&base).await.unwrap();
+        let client_t = HttpClientTransport::connect(&base, &Config::DEFAULT)
+            .await
+            .unwrap();
         let mut chan = SecureChannel::initiator(
             Box::new(client_t),
             &client_kp.private,

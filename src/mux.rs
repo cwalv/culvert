@@ -7,7 +7,7 @@
 //! This avoids collisions without a negotiation round-trip.
 //!
 //! **Flow control:** each stream direction starts with an implicit
-//! [`INITIAL_CREDIT`]-byte send window that both peers assume is granted at
+//! [`MuxConfig::initial_credit_bytes`] send window that both peers assume is granted at
 //! `Open` time (no handshake needed). A sender consumes credit before putting
 //! bytes on the wire (blocking once exhausted) and the receiver replenishes
 //! the sender's window by emitting `Credit` frames as it drains bytes to the
@@ -33,36 +33,17 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{mpsc, watch, Mutex as AsyncMutex, Semaphore};
 use tokio::task::JoinHandle;
 
-use crate::proto::{Frame, StreamId, INITIAL_CREDIT, MAX_CHUNK};
+use crate::config::{ms, MuxConfig};
+use crate::proto::{Frame, StreamId};
 use crate::secure::{SecureChannel, SecureReader, SecureWriter};
 
 /// The handshake payload a mux side sends: it pings every
-/// [`Keepalive::interval`] and so may be held to [`Keepalive::timeout`].
-/// Builds that predate it send an empty payload and ignore this one.
+/// [`MuxConfig::keepalive_interval_ms`] and so may be held to
+/// [`MuxConfig::dead_peer_timeout_ms`]. Builds that predate it send an empty
+/// payload and ignore this one.
 pub const HELLO: &[u8] = &[CAP_LIVENESS];
 
 const CAP_LIVENESS: u8 = 1;
-
-/// Mux-level liveness, independent of the transport underneath. Each side
-/// sends `Ping` every `interval`; a peer whose handshake carried [`HELLO`] is
-/// declared dead after `timeout` with no inbound frame at all, counted from
-/// the handshake. A peer without it never pings and is never timed out.
-#[derive(Debug, Clone, Copy)]
-pub struct Keepalive {
-    pub interval: Duration,
-    pub timeout: Duration,
-}
-
-impl Default for Keepalive {
-    /// `interval` stays under the egress proxy's ~10 s silence cutoff;
-    /// `timeout` tolerates two lost pings.
-    fn default() -> Self {
-        Keepalive {
-            interval: Duration::from_secs(4),
-            timeout: Duration::from_secs(12),
-        }
-    }
-}
 
 type Inbound = io::Result<Vec<u8>>;
 
@@ -94,22 +75,20 @@ impl StreamHandle {
 struct Table {
     streams: HashMap<StreamId, StreamHandle>,
     down: watch::Sender<bool>,
+    initial_credit: usize,
 }
-
-impl Default for Table {
-    fn default() -> Self {
-        Table {
-            streams: HashMap::new(),
-            down: watch::Sender::new(false),
-        }
-    }
-}
-
-type SharedTable = Arc<StdMutex<Table>>;
 
 impl Table {
+    fn shared(initial_credit: u32) -> SharedTable {
+        Arc::new(StdMutex::new(Table {
+            streams: HashMap::new(),
+            down: watch::Sender::new(false),
+            initial_credit: initial_credit as usize,
+        }))
+    }
+
     fn register(&mut self, id: StreamId) -> (Arc<Semaphore>, mpsc::UnboundedReceiver<Inbound>) {
-        let send_credit = Arc::new(Semaphore::new(INITIAL_CREDIT as usize));
+        let send_credit = Arc::new(Semaphore::new(self.initial_credit));
         let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
         let mut handle = StreamHandle {
             inbound_tx: Some(inbound_tx),
@@ -130,6 +109,8 @@ impl Table {
     }
 }
 
+type SharedTable = Arc<StdMutex<Table>>;
+
 /// A logical multiplexed byte stream. Implements [`AsyncRead`] + [`AsyncWrite`]
 /// so it can be used directly with `tokio::io::copy_bidirectional`.
 pub struct Stream {
@@ -140,12 +121,18 @@ pub struct Stream {
     read_buf: Vec<u8>,
     write_fut: Option<Pin<Box<dyn Future<Output = io::Result<usize>> + Send>>>,
     table: SharedTable,
+    max_chunk: usize,
     /// Whether `Close` (our half-close) has been sent; it is sent exactly once.
     write_close_sent: bool,
 }
 
 impl Stream {
-    fn new(id: StreamId, write_tx: mpsc::UnboundedSender<Frame>, table: SharedTable) -> Self {
+    fn new(
+        id: StreamId,
+        write_tx: mpsc::UnboundedSender<Frame>,
+        table: SharedTable,
+        max_chunk: usize,
+    ) -> Self {
         let (send_credit, inbound_rx) = table.lock().unwrap().register(id);
         Stream {
             id,
@@ -155,6 +142,7 @@ impl Stream {
             read_buf: Vec::new(),
             write_fut: None,
             table,
+            max_chunk,
             write_close_sent: false,
         }
     }
@@ -226,7 +214,7 @@ impl AsyncWrite for Stream {
             if buf.is_empty() {
                 return Poll::Ready(Ok(0));
             }
-            let n = buf.len().min(MAX_CHUNK);
+            let n = buf.len().min(self.max_chunk);
             let chunk = buf[..n].to_vec();
             let id = self.id;
             let credit = self.send_credit.clone();
@@ -260,7 +248,7 @@ impl AsyncWrite for Stream {
 /// Owns a `SecureChannel` and multiplexes many `Stream`s over it.
 ///
 /// The mux goes down when the transport ends, a frame fails to decrypt, the
-/// peer falls silent past [`Keepalive::timeout`], or [`Mux::close`] is called.
+/// peer falls silent past [`MuxConfig::dead_peer_timeout_ms`], or [`Mux::close`] is called.
 /// Going down fails every stream (open or opened later) and ends `accept`.
 pub struct Mux {
     write_tx: mpsc::UnboundedSender<Frame>,
@@ -268,6 +256,7 @@ pub struct Mux {
     table: SharedTable,
     accept_rx: AsyncMutex<mpsc::UnboundedReceiver<(String, Stream)>>,
     driver: JoinHandle<()>,
+    max_chunk: usize,
 }
 
 impl Drop for Mux {
@@ -279,23 +268,25 @@ impl Drop for Mux {
 impl Mux {
     /// Spawns the driver over `secure` and returns a handle to open and accept
     /// streams. `is_initiator` picks this side's id parity.
-    pub fn start(secure: SecureChannel, is_initiator: bool, keepalive: Keepalive) -> Mux {
+    pub fn start(secure: SecureChannel, is_initiator: bool, cfg: MuxConfig) -> Mux {
         let peer_pings = secure
             .peer_hello()
             .first()
             .is_some_and(|caps| caps & CAP_LIVENESS != 0);
-        let deadline = peer_pings.then_some(keepalive.timeout);
+        let deadline = peer_pings.then_some(ms(cfg.dead_peer_timeout_ms));
+        let max_chunk = cfg.max_chunk_bytes as usize;
         let (write_tx, write_rx) = mpsc::unbounded_channel();
         let (accept_tx, accept_rx) = mpsc::unbounded_channel();
-        let table = SharedTable::default();
+        let table = Table::shared(cfg.initial_credit_bytes);
         let driver = tokio::spawn(drive(
             secure,
             write_rx,
             write_tx.clone(),
             table.clone(),
             accept_tx,
-            keepalive.interval,
+            ms(cfg.keepalive_interval_ms),
             deadline,
+            max_chunk,
         ));
         Mux {
             write_tx,
@@ -303,6 +294,7 @@ impl Mux {
             table,
             accept_rx: AsyncMutex::new(accept_rx),
             driver,
+            max_chunk,
         }
     }
 
@@ -311,7 +303,12 @@ impl Mux {
     /// is born failed.
     pub async fn open(&self, dial: impl Into<String>) -> Stream {
         let id = self.next_id.fetch_add(2, Ordering::Relaxed);
-        let stream = Stream::new(id, self.write_tx.clone(), self.table.clone());
+        let stream = Stream::new(
+            id,
+            self.write_tx.clone(),
+            self.table.clone(),
+            self.max_chunk,
+        );
         let _ = self.write_tx.send(Frame::Open {
             id,
             dial: dial.into(),
@@ -348,6 +345,7 @@ impl Mux {
 
 /// Runs the writer, reader and pinger concurrently in one task; whichever
 /// ends first takes the mux down.
+#[allow(clippy::too_many_arguments)]
 async fn drive(
     secure: SecureChannel,
     write_rx: mpsc::UnboundedReceiver<Frame>,
@@ -356,11 +354,12 @@ async fn drive(
     accept_tx: mpsc::UnboundedSender<(String, Stream)>,
     ping_interval: Duration,
     deadline: Option<Duration>,
+    max_chunk: usize,
 ) {
     let (writer, reader) = secure.into_split();
     let why = tokio::select! {
         why = write_loop(writer, write_rx) => why,
-        why = read_loop(reader, &table, &accept_tx, &write_tx, deadline) => why,
+        why = read_loop(reader, &table, &accept_tx, &write_tx, deadline, max_chunk) => why,
         why = ping_loop(&write_tx, ping_interval) => why,
     };
     tracing::info!("mux down: {why}");
@@ -402,6 +401,7 @@ async fn read_loop(
     accept_tx: &mpsc::UnboundedSender<(String, Stream)>,
     write_tx: &mpsc::UnboundedSender<Frame>,
     deadline: Option<Duration>,
+    max_chunk: usize,
 ) -> String {
     loop {
         let next = match deadline {
@@ -424,7 +424,7 @@ async fn read_loop(
                 if *table.lock().unwrap().down.borrow() {
                     return "closed".into();
                 }
-                let stream = Stream::new(id, write_tx.clone(), table.clone());
+                let stream = Stream::new(id, write_tx.clone(), table.clone(), max_chunk);
                 if accept_tx.send((dial, stream)).is_err() {
                     return "mux dropped".into();
                 }
@@ -504,8 +504,8 @@ mod tests {
         let server_chan = s.expect("server handshake");
 
         (
-            Mux::start(client_chan, true, Keepalive::default()),
-            Mux::start(server_chan, false, Keepalive::default()),
+            Mux::start(client_chan, true, MuxConfig::DEFAULT),
+            Mux::start(server_chan, false, MuxConfig::DEFAULT),
         )
     }
 
@@ -523,7 +523,7 @@ mod tests {
 
         // 3x the initial window, so the writer must block at least twice on
         // credit replenishment for the whole payload to get through.
-        let payload: Vec<u8> = (0..(INITIAL_CREDIT as usize * 3))
+        let payload: Vec<u8> = (0..(MuxConfig::DEFAULT.initial_credit_bytes as usize * 3))
             .map(|i| (i % 251) as u8)
             .collect();
         let payload_for_writer = payload.clone();
@@ -621,10 +621,10 @@ mod tests {
                 .unwrap()
                 .unwrap();
 
-        let c2s: Vec<u8> = (0..(INITIAL_CREDIT as usize * 3 + 123))
+        let c2s: Vec<u8> = (0..(MuxConfig::DEFAULT.initial_credit_bytes as usize * 3 + 123))
             .map(|i| (i % 251) as u8)
             .collect();
-        let s2c: Vec<u8> = (0..(INITIAL_CREDIT as usize * 3 + 456))
+        let s2c: Vec<u8> = (0..(MuxConfig::DEFAULT.initial_credit_bytes as usize * 3 + 456))
             .map(|i| ((i * 7) % 251) as u8)
             .collect();
 
@@ -722,13 +722,13 @@ mod tests {
             SecureChannel::responder(Box::new(b), &server.private, &client.public, HELLO);
         let (c, s) = tokio::join!(client_fut, server_fut);
         (
-            Mux::start(c.expect("client handshake"), true, Keepalive::default()),
-            Mux::start(s.expect("server handshake"), false, Keepalive::default()),
+            Mux::start(c.expect("client handshake"), true, MuxConfig::DEFAULT),
+            Mux::start(s.expect("server handshake"), false, MuxConfig::DEFAULT),
         )
     }
 
     /// Regression for the real-path head-of-line deadlock: a full-duplex echo
-    /// pushing more than `INITIAL_CREDIT` each way over a *latency-injected*
+    /// pushing more than the initial credit each way over a *latency-injected*
     /// transport must still complete. Under the old coupled send+recv loop this
     /// wedged just past the credit window (reproduced live at ~286 KB on a
     /// 300 KB transfer); the decoupled writer/reader keeps processing inbound
@@ -747,12 +747,12 @@ mod tests {
                 .unwrap()
                 .unwrap();
 
-        // Both payloads cross INITIAL_CREDIT, so both directions must have their
+        // Both payloads cross the initial credit, so both directions must have their
         // window replenished mid-transfer (the step that deadlocked).
-        let c2s: Vec<u8> = (0..(INITIAL_CREDIT as usize + 40_000))
+        let c2s: Vec<u8> = (0..(MuxConfig::DEFAULT.initial_credit_bytes as usize + 40_000))
             .map(|i| (i % 251) as u8)
             .collect();
-        let s2c: Vec<u8> = (0..(INITIAL_CREDIT as usize + 50_000))
+        let s2c: Vec<u8> = (0..(MuxConfig::DEFAULT.initial_credit_bytes as usize + 50_000))
             .map(|i| ((i * 3) % 251) as u8)
             .collect();
         let c2s_expected = c2s.clone();
@@ -776,15 +776,16 @@ mod tests {
         assert_eq!(got_on_server, c2s_expected, "client->server stream intact");
     }
 
-    const FAST: Keepalive = Keepalive {
-        interval: Duration::from_millis(100),
-        timeout: Duration::from_millis(500),
+    const FAST: MuxConfig = MuxConfig {
+        keepalive_interval_ms: 100,
+        dead_peer_timeout_ms: 500,
+        ..MuxConfig::DEFAULT
     };
 
     /// A client mux over `keepalive`, plus the server's raw secure channel so
     /// a test can play a peer that misbehaves at the frame level. The peer's
     /// handshake carries `peer_hello`.
-    async fn mux_and_raw_peer(keepalive: Keepalive, peer_hello: &[u8]) -> (Mux, SecureChannel) {
+    async fn mux_and_raw_peer(cfg: MuxConfig, peer_hello: &[u8]) -> (Mux, SecureChannel) {
         let server = crate::keys::generate().unwrap();
         let client = crate::keys::generate().unwrap();
         let (a, b) = crate::transport::mem::duplex();
@@ -792,7 +793,7 @@ mod tests {
             SecureChannel::initiator(Box::new(a), &client.private, &server.public, HELLO),
             SecureChannel::responder(Box::new(b), &server.private, &client.public, peer_hello),
         );
-        (Mux::start(c.unwrap(), true, keepalive), s.unwrap())
+        (Mux::start(c.unwrap(), true, cfg), s.unwrap())
     }
 
     async fn expect_failed(stream: &mut Stream) {
@@ -874,7 +875,7 @@ mod tests {
         stream.read_exact(&mut got).await.unwrap();
         assert_eq!(&got, b"before");
 
-        tokio::time::sleep(FAST.timeout * 4).await;
+        tokio::time::sleep(ms(FAST.dead_peer_timeout_ms) * 4).await;
         assert!(!mux.is_down(), "a peer without HELLO must not be timed out");
         stream.write_all(b"after!").await.unwrap();
         tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut got))

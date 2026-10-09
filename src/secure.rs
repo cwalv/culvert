@@ -19,9 +19,12 @@ use crate::transport::{Transport, TransportSink, TransportSource};
 
 pub const NOISE_PARAMS: &str = "Noise_XK_25519_ChaChaPoly_BLAKE2s";
 
-/// Max plaintext per Noise message is 65535 minus the 16-byte AEAD tag.
+/// Fixed by the Noise spec, not tunable.
 const NOISE_MSG_MAX: usize = 65535;
 const TAG_LEN: usize = 16;
+
+/// Largest plaintext one Noise transport message carries.
+pub const MAX_PLAINTEXT: usize = NOISE_MSG_MAX - TAG_LEN;
 
 pub struct SecureChannel {
     transport: Box<dyn Transport>,
@@ -121,11 +124,11 @@ impl SecureChannel {
     }
 
     pub async fn send(&mut self, plaintext: &[u8]) -> Result<()> {
-        if plaintext.len() > NOISE_MSG_MAX - TAG_LEN {
+        if plaintext.len() > MAX_PLAINTEXT {
             bail!(
                 "message too large for one noise frame: {} bytes (max {})",
                 plaintext.len(),
-                NOISE_MSG_MAX - TAG_LEN
+                MAX_PLAINTEXT
             );
         }
         let mut buf = vec![0u8; plaintext.len() + TAG_LEN];
@@ -175,11 +178,11 @@ pub struct SecureReader {
 
 impl SecureWriter {
     pub async fn send(&mut self, plaintext: &[u8]) -> Result<()> {
-        if plaintext.len() > NOISE_MSG_MAX - TAG_LEN {
+        if plaintext.len() > MAX_PLAINTEXT {
             bail!(
                 "message too large for one noise frame: {} bytes (max {})",
                 plaintext.len(),
-                NOISE_MSG_MAX - TAG_LEN
+                MAX_PLAINTEXT
             );
         }
         // Lock only for the encrypt; release before the transport I/O await.
