@@ -974,6 +974,22 @@ mod tests {
     }
 
     #[test]
+    fn an_otlp_export_is_checked_only_when_configured() {
+        let cfg =
+            Config::parse("[events.otlp]\nendpoint = \"http://127.0.0.1:4318/v1/logs\"\n").unwrap();
+        assert!(cfg.validate().unwrap().is_empty());
+        for (toml, key) in [
+            ("endpoint = \"127.0.0.1:4318\"", "events.otlp.endpoint"),
+            ("batch_max_events = 2000", "events.otlp.batch_max_events"),
+            ("queue_max_events = 0", "events.otlp.queue_max_events"),
+        ] {
+            let cfg = Config::parse(&format!("[events.otlp]\n{toml}\n")).unwrap();
+            let msg = format!("{:#}", cfg.validate().unwrap_err());
+            assert!(msg.contains(key), "{msg}");
+        }
+    }
+
+    #[test]
     fn defaults_output_round_trips() {
         let text = Config::defaults_toml();
         assert!(text.starts_with("#:schema "));

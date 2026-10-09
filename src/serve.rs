@@ -39,9 +39,11 @@ pub async fn run(args: ServeArgs) -> Result<()> {
 
     let base = normalize_base(&args.base_path);
     let telemetry = tuning.telemetry.clone();
+    let otlp = tuning.events.otlp.clone();
     let link = tuning.transport.clone();
     let cfg = SessionConfig::new(our_key, peer_pub, forwards.clone(), policy.clone(), tuning);
     let metrics = cfg.metrics.clone();
+    let events = cfg.events.clone();
     let app = router(&base, cfg);
 
     let listener = TcpListener::bind(&args.listen)
@@ -67,6 +69,7 @@ pub async fn run(args: ServeArgs) -> Result<()> {
     tokio::select! {
         r = listen(listener, app, &link) => r.context("axum serve"),
         never = metrics.log_periodically(&telemetry) => match never {},
+        never = events.export(&otlp) => match never {},
     }
 }
 

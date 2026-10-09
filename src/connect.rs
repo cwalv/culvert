@@ -18,9 +18,11 @@ pub async fn run(args: ConnectArgs) -> Result<()> {
     let cfg = session_config(&args)?;
     crate::serve::log_dial_policy(&cfg.policy);
     let telemetry = cfg.tuning.telemetry.clone();
+    let otlp = cfg.tuning.events.otlp.clone();
     tokio::select! {
         r = dial_loop(&args.url, args.transport, &cfg) => r,
         never = cfg.metrics.log_periodically(&telemetry) => match never {},
+        never = cfg.events.export(&otlp) => match never {},
     }
 }
 
