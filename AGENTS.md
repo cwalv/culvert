@@ -608,10 +608,17 @@ JSON lines unless that is wanted.
 
 **Listeners, shutdown and keys.** From the process-level listeners on:
 a forward's listener is bound by the first admitted main session and stays
-bound until the process stops, so on chost a local client that connects to a
-serve-declared forward while the cell is away waits up to
+bound until the process stops, on both sides, so a local client that
+connects to a forward while the tunnel is down waits up to
 `forward.session_wait_ms` (30 s) and then gets EOF, where it used to get
-`ECONNREFUSED`. A serve-declared forward that cannot be bound (a stale
+`ECONNREFUSED`: on chost for the serve-declared forwards, and once the cell
+is upgraded for its own (`tcp:127.0.0.1:3000`, `tcp:127.0.0.1:4318`,
+`unix:/tmp/to-chost-sink.sock`). Neither a socket file existing (as for
+`/tmp/chost-probe.sock`, which project-aop's `docs/culvert/architecture.md`
+still gives as the sign the cell tunnel is up) nor a connect succeeding says
+the tunnel is up any more: a health check has to make a request and get a
+reply, and one bounded by less than `forward.session_wait_ms` reads an
+outage as a timeout or an empty reply, not a refusal. A serve-declared forward that cannot be bound (a stale
 socket another user owns in sticky `/tmp`, say) is logged and emitted as
 `forward_bind_failed` with the path and its owner, and no longer ends the
 session; remove what is in the way and the next session binds it. A client

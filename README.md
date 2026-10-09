@@ -106,7 +106,10 @@ refused: each of its redials takes the main client's unix sockets.
 Each side binds its forward listeners when its first main session is
 admitted and keeps them until it stops. Between sessions a new local
 connection is held for up to `forward.session_wait_ms` (30 s) and relayed
-once the next session is up, then closed if none comes. A forward that
+once the next session is up, then closed if none comes; so a forward's
+socket being there, or taking a connection, does not mean the tunnel is
+up. While the peer drains for a shutdown, new connections wait for its next
+session too. A forward that
 cannot be bound stops `connect` at once, and costs `serve` only that
 forward (the session and the other forwards run, and the next session tries
 it again); either way the error names the path, who owns the file in the
