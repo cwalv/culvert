@@ -60,7 +60,8 @@ deployed services on chost, and nothing here may dial them.
 1. **Server HTTP surface** — run
    `culvert serve --listen 127.0.0.1:18787 --base-path / --our-key /tmp/server.key --peer-pub /tmp/client.pub`,
    then in another shell:
-   - `curl -s localhost:18787/healthz` → `culvert ok`.
+   - `curl -s localhost:18787/healthz` → `culvert ok`; `curl -s
+     localhost:18787/version` → `{"version":…,"build":…,"protocol":…}`.
    - `curl -sN --max-time 10 localhost:18787/poll` → a hello event immediately, then
      a `: ka` keepalive at ~8s. If it hangs silently, buffering is broken.
 2. **Local loopback end-to-end** (no cell, no nginx) — server as above but add a
@@ -188,7 +189,9 @@ Baseline at 211caf6 (24-core host, 5 reps), the numbers a change should move:
    through the egress proxy via HTTP `CONNECT` when `https_proxy` is set — and
    falls back to the `http` SSE/POST transport if the WS upgrade or `CONNECT`
    fails (a proxy that refuses to `CONNECT` a WebSocket, or one that doesn't
-   support it at all). `--transport ws`/`--transport sse` force one or the
+   support it at all) or misses `transport.setup_timeout_ms` (10 s; TCP,
+   `CONNECT`, TLS and upgrade together, and on sse each `/poll` dial
+   including resume redials, so a black-holed route never hangs setup). `--transport ws`/`--transport sse` force one or the
    other. This exists because SSE-down/POST-up is a poor fit for genuinely
    interactive, low-latency traffic tunneled through it (e.g. a NIP-42 WS
    handshake pays a full request/response round trip per direction-switch);
@@ -245,11 +248,12 @@ Baseline at 211caf6 (24-core host, 5 reps), the numbers a change should move:
    forwarder can `tokio::io::copy_bidirectional`.
 
    **Liveness** (`config::MuxConfig`): each side sends `Ping` every 4 s and says
-   so in its Noise handshake payload (`mux::HELLO`: msg2 from the responder,
-   msg3 from the initiator). A mux whose peer sent `HELLO` declares it dead
-   after 12 s with no inbound frame, counting from the handshake. Older builds
-   send an empty payload and ignore ours, so they are never timed out and
-   never time us out. The mux **goes down** when the transport ends, a frame
+   so in its Noise handshake payload (the liveness bit of `hello::Hello`). A
+   mux whose peer set it declares the peer dead after 12 s with no inbound
+   frame, counting from the handshake. Builds before liveness send an empty
+   payload and ignore ours, so they are never timed out and never time us
+   out. A frame that does not decode is dropped (a later build of the same
+   protocol may send one) and warned about once. The mux **goes down** when the transport ends, a frame
    fails to decrypt, the peer falls silent, or `Mux::close` is called, and
    going down fails every stream, open or opened later: reads error once
    drained, writes error, `accept` returns `None`, and `Mux::closed()`
@@ -262,10 +266,36 @@ Baseline at 211caf6 (24-core host, 5 reps), the numbers a change should move:
    The listeners and idle probes live inside the listen-side future, so dropping
    it closes them synchronously.
 
+**Handshake payload** (`src/hello.rs`): each side's Noise handshake payload
+(msg2 from the responder, msg3 from the initiator, read only from an
+authenticated peer) is a capability byte (bit 0: liveness) followed by a
+JSON record `{protocol, build, transport}`. Readers ignore fields they do
+not know, so a later change adds a field (with a default) without a
+protocol bump; anything an older reader would misread is a `hello::PROTOCOL` bump.
+A peer of another protocol is refused on both sides (`protocol mismatch:
+the peer speaks protocol N (build X), this side speaks protocol M (build
+Y)`); the initiator, which learns it first, still delivers msg3 and waits
+for the responder to hang up, so the responder can log it too. A peer with
+no record is taken as protocol 1: an empty payload is 13a38ed/b394fb3, the
+capability byte alone dd24759; both are accepted and logged once, and
+older builds read at most byte 0 of ours. A different build of the same
+protocol is warned about once per change. `build` is the git commit (or
+`CULVERT_BUILD` at build time, via `build.rs`); `GET <base>/version` and
+`culvert --version` report the same.
+
+**Pre-authentication limits.** Before the Noise responder has pinned the
+peer's key, a client can make the server hold at most one message of
+`transport.max_message_bytes` (128 KiB; a WebSocket message or frame, on
+both ends, or a `/push` body, else 413) and
+`transport.sse.max_unauthenticated_sessions` (32) `/poll` sessions; one
+more gets `503` until one authenticates (`Transport::authenticated`) or
+hits the handshake deadline. A ws connection holds no session until it
+upgrades and is bounded by the handshake deadline alone.
+
 **Session** (`src/session.rs`) ties layers 2-4 together identically on both
 ends: `establish` runs the Noise handshake under a 10 s deadline
-(`session.handshake_timeout_ms`; the client bounds each transport dial the same way) and
-starts the mux; `run` forwards both ways until the mux goes down or a stop
+(`session.handshake_timeout_ms`), checks the peer's protocol and starts the
+mux; `run` forwards both ways until the mux goes down or a stop
 signal fires, then closes the mux so stray relays fail too. The server keeps
 **one live session**: every authenticated session is the one pinned peer, so a
 new one stops its predecessor and waits for it to release its listeners before
@@ -302,7 +332,7 @@ add a key.
   peer-coupled value a peer on the defaults cannot meet.
 - **Peer coupling.** No key has to be equal on both ends, but some are
   constrained by the peer's values, and nothing on the wire carries or checks
-  them yet: this side's `mux.keepalive_interval_ms` must stay under half the
+  them yet (the handshake carries the protocol and build only): this side's `mux.keepalive_interval_ms` must stay under half the
   peer's `mux.dead_peer_timeout_ms` (and vice versa), and the server's
   `reliable.session_grace_ms` must exceed the client's
   `reliable.redial_backoff_max_ms`. The schema states each such constraint
@@ -322,7 +352,7 @@ add a key.
 ## Milestone status
 
 All milestones through 0.3.0 and the liveness work landed. `cargo build` +
-`cargo test` (99 tests) + `cargo clippy --all-targets` are clean, and a live
+`cargo test` (123 tests) + `cargo clippy --all-targets` are clean, and a live
 loopback — real `serve` + `connect` over localhost, forwarding a Unix socket to
 an echo server, 300 KiB (> the initial credit) — round-trips byte-intact.
 
@@ -345,7 +375,7 @@ an echo server, 300 KiB (> the initial credit) — round-trips byte-intact.
   headers (`Upgrade`/`Connection: upgrade`) on the culvert location to carry
   `/ws` through in production — see `deploy/nginx-culvert.conf`.
 - **Liveness** — mux `Ping` + dead-peer deadline on both sides (armed by the
-  handshake `HELLO`), failing every stream when the mux goes down, a handshake
+  handshake's liveness bit), failing every stream when the mux goes down, a handshake
   deadline, one live server session per peer key, and `410 Gone` for an
   unresumable SSE `sid`. `tests/liveness.rs`
   drives the real stack through the fault proxy (see Test tools).
@@ -355,7 +385,7 @@ Known gaps before production-hardening (none block a first real run):
   control** (a peer ignoring credit could grow the unbounded inbound buffer —
   acceptable since both ends are our own mutually-authenticated code).
 - **Dead-peer detection needs both ends current**: pre-liveness builds (up to
-  13a38ed, including the cell's b394fb3 client) send no `HELLO` and no mux
+  13a38ed, including the cell's b394fb3 client) send no liveness bit and no mux
   `Ping`, so neither side arms a deadline against them. Mixed versions keep
   working, just without detection.
 - **Pre-liveness SSE clients cannot recover from a server restart**: they retry
@@ -375,8 +405,12 @@ cert, CNAME → `home.cwa.lv`) to it, with `proxy_buffering off` + HTTP/1.1 (see
 
 **Rollout.** The wire interoperates either way round: a new server with an
 older client, or a new client with an older server (checked live against
-13a38ed and b394fb3 over both transports); the older side just gets no
-dead-peer detection. The cell's command line does not carry over: the dial
+13a38ed and b394fb3 over both transports, and the versioned handshake
+against 13a38ed and dd24759 over both); the older side just gets no
+dead-peer detection, and the newer one logs that its peer predates
+versioning. From the versioned handshake on, a protocol mismatch is refused
+with a log line naming both protocols and builds on each side, and
+`/version` tells which build a server runs. The cell's command line does not carry over: the dial
 allowlist is deny-by-default and b394fb3 predates it, so the cell unit passes
 no `--allow-dial`, and any newer client refuses every dial the server asks for
 until it does. Add `--allow-dial` for each endpoint the server's forwards

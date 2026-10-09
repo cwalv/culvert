@@ -35,11 +35,17 @@ other procs ──▶ /tmp/x.sock      [culvert serve]      this box, behind ngi
    POST-up** (`sse`, fallback for a proxy that won't `CONNECT` a WebSocket
    through). Both honor `https_proxy`/`http_proxy` and the cell CA bundle; `ws`
    tunnels through the proxy via HTTP `CONNECT`. `auto` tries `ws` first and
-   falls back to `sse` on failure; `culvert serve` runs both simultaneously.
+   falls back to `sse` on failure or after `transport.setup_timeout_ms`;
+   `culvert serve` runs both simultaneously, capping what an unauthenticated
+   client can make it hold (one message, and `/poll` sessions awaiting a
+   handshake).
    *[M2, 0.3.0]*
 2. **Secure channel** — `Noise_XK_25519_ChaChaPoly_BLAKE2s`: each side pins the
    other's static public key (mutual auth) with ephemeral forward secrecy. The
-   proxies see only ciphertext. *[M1 ✓]*
+   proxies see only ciphertext. The handshake payloads carry each side's
+   protocol version and build: a protocol mismatch is refused on both sides,
+   a build mismatch warned; `GET <base>/version` and `culvert --version` say
+   the same. *[M1 ✓]*
 3. **Mux** — per-stream `Open / Data / Credit / Close` with credit-based
    backpressure, plus a `Ping` both ways every 4s: a peer that announced it in
    the handshake and then falls silent for 12s is declared dead, and every
@@ -157,7 +163,7 @@ Integration tests drive a client-side Unix socket through the real transport
 (exercising credit replenishment on a payload several times
 the initial credit window), a full-duplex bulk transfer over a real WebSocket crossing
 the credit window in both directions at once, and `auto` transport fallback
-to SSE/POST when the WS route is unreachable. `cargo test` (92 tests) covers
+to SSE/POST when the WS route is unreachable. `cargo test` (123 tests) covers
 the crypto spine, both transports, reconnect/resume for the HTTP transport,
 the mux (including concurrent streams and backpressure), the forward-spec
 parser, and these end-to-end paths.
