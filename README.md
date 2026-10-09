@@ -99,9 +99,16 @@ and inconsistent values (a dead-peer timeout not above twice the keepalive
 interval, say) are rejected at startup with the key path. The schema (also
 committed as `schema/culvert-config.schema.json`) describes every key, its
 unit and default, and which values are constrained by the peer's: the mux
-keepalive must stay under half the peer's dead-peer timeout, and the server's
-SSE session grace must exceed the client's redial backoff cap, so change
-those on both ends together. An older binary refuses `--config`; add the flag
+keepalive must stay under half the peer's dead-peer timeout; the server's
+SSE session grace must exceed the client's redial backoff cap;
+`reliable.max_unacked_bytes` must hold one of the peer's
+`transport.sse.receive_window_bytes` windows per saturated stream, or
+saturated streams on a slow link hard-close the session;
+`mux.receive_window_bytes` sets how far ahead the peer may send each
+stream, and so what this side may queue per stream; and
+`mux.unadvertised_window_bytes` is what an older peer, one that advertises
+no window, may have to queue per stream. Change those on both ends
+together. An older binary refuses `--config`; add the flag
 only with a binary that has it.
 
 ## Development
