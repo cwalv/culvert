@@ -609,9 +609,28 @@ impl Mux {
     /// Resolves once the mux is down. Independent of any stream, so a relay
     /// can drop its local socket even while it is only waiting to read it.
     pub fn closed(&self) -> impl Future<Output = ()> + Send + 'static {
-        let mut down = self.table.lock().unwrap().down.subscribe();
+        self.watch().closed()
+    }
+
+    /// Whether the mux is down, for a holder that must not keep it up: the
+    /// last [`Mux`] dropped takes it down.
+    pub fn watch(&self) -> DownWatch {
+        DownWatch(self.table.lock().unwrap().down.subscribe())
+    }
+}
+
+/// See [`Mux::watch`].
+#[derive(Clone)]
+pub struct DownWatch(watch::Receiver<bool>);
+
+impl DownWatch {
+    pub fn is_down(&self) -> bool {
+        *self.0.borrow()
+    }
+
+    pub fn closed(mut self) -> impl Future<Output = ()> + Send + 'static {
         async move {
-            let _ = down.wait_for(|down| *down).await;
+            let _ = self.0.wait_for(|down| *down).await;
         }
     }
 }

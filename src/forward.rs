@@ -11,7 +11,7 @@ use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use crate::config::{ms, Config, ForwardConfig, ProbeConfig};
 use crate::events::{Cause, Kind, Scope};
 use crate::metrics::{ForwardStat, Metrics};
-use crate::mux::{Mux, Stream};
+use crate::mux::{DownWatch, Mux, Stream};
 
 /// A forwardable endpoint: a Unix-domain socket path or a TCP host:port.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -345,10 +345,10 @@ async fn accept_loop(
         stat.on_open();
         let events = StreamEvents::open(&scope, &at, stream.id());
         let copy_buffer = cfg.copy_buffer_bytes as usize;
-        let mux = mux.clone();
+        let down = mux.watch();
         let stat = stat.clone();
         tokio::spawn(async move {
-            let relayed = relay(sock, stream, &mux, copy_buffer).await;
+            let relayed = relay(sock, stream, down, copy_buffer).await;
             stat.on_close(relayed.to_peer, relayed.from_peer);
             events.closed(&relayed);
         });
@@ -379,7 +379,7 @@ pub async fn run_accept_side(
         let policy = policy.clone();
         let metrics = metrics.clone();
         let cfg = cfg.clone();
-        let mux = mux.clone();
+        let down = mux.watch();
         let scope = scope.clone();
         tokio::spawn(async move {
             if let Some(real) = dial_spec.strip_prefix("probe:") {
@@ -430,7 +430,7 @@ pub async fn run_accept_side(
                     return;
                 }
             };
-            let relayed = relay(sock, stream, &mux, cfg.copy_buffer_bytes as usize).await;
+            let relayed = relay(sock, stream, down, cfg.copy_buffer_bytes as usize).await;
             events.closed(&relayed);
         });
     }
@@ -445,8 +445,14 @@ struct Relayed {
 }
 
 /// Copies both ways until both directions finish or the mux goes down; either
-/// way the local socket is dropped on return.
-async fn relay(mut sock: Box<dyn Socket>, mut stream: Stream, mux: &Mux, buffer: usize) -> Relayed {
+/// way the local socket is dropped on return. Holds no [`Mux`], so dropping
+/// the session takes its relays down.
+async fn relay(
+    mut sock: Box<dyn Socket>,
+    mut stream: Stream,
+    down: DownWatch,
+    buffer: usize,
+) -> Relayed {
     let mut local = Counted {
         inner: &mut sock,
         read: 0,
@@ -455,13 +461,13 @@ async fn relay(mut sock: Box<dyn Socket>, mut stream: Stream, mux: &Mux, buffer:
     let failed = tokio::select! {
         copied = tokio::io::copy_bidirectional_with_sizes(&mut local, &mut stream, buffer, buffer) => match copied {
             Ok(_) => None,
-            Err(_) if mux.is_down() => Some((Cause::TunnelDown, "tunnel down".to_string())),
+            Err(_) if down.is_down() => Some((Cause::TunnelDown, "tunnel down".to_string())),
             Err(e) => {
                 tracing::debug!("forward relay ended: {e}");
                 Some((Cause::IoError, e.to_string()))
             }
         },
-        () = mux.closed() => Some((Cause::TunnelDown, "tunnel down".to_string())),
+        () = down.clone().closed() => Some((Cause::TunnelDown, "tunnel down".to_string())),
     };
     Relayed {
         to_peer: local.read,
