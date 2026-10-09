@@ -19,38 +19,84 @@ fn culvert() -> Command {
     cmd
 }
 
-/// Even under a umask that grants everyone everything, the private key is
-/// owner-only, and a second keygen to the same name does not touch it.
-#[tokio::test]
-async fn keygen_writes_an_owner_only_key_and_never_overwrites_one() {
-    let fx = Fixture::new("keygen");
-    let out = fx.path("k");
-    let keygen = format!(
-        "umask 000 && exec {} keygen -o {}",
+/// `culvert keygen -o <out>` under `umask`.
+async fn keygen(out: &std::path::Path, umask: &str) -> std::process::Output {
+    let script = format!(
+        "umask {umask} && exec {} keygen -o {}",
         env!("CARGO_BIN_EXE_culvert"),
         out.display()
     );
-    let status = Command::new("sh")
-        .args(["-c", &keygen])
-        .stdout(Stdio::null())
-        .status()
-        .await
-        .unwrap();
-    assert!(status.success());
-    let key = fx.path("k.key");
-    let mode = std::fs::metadata(&key).unwrap().permissions().mode();
-    assert_eq!(mode & 0o777, 0o600, "{mode:o}");
-    let first = std::fs::read(&key).unwrap();
-
-    let again = Command::new("sh")
-        .args(["-c", &keygen])
+    Command::new("sh")
+        .args(["-c", &script])
         .output()
         .await
-        .unwrap();
-    assert!(!again.status.success());
-    let err = String::from_utf8_lossy(&again.stderr);
-    assert!(err.contains("exists"), "{err}");
-    assert_eq!(std::fs::read(&key).unwrap(), first);
+        .unwrap()
+}
+
+fn mode(path: &std::path::Path) -> u32 {
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+/// Names in `dir` other than `keep`.
+fn others(dir: &std::path::Path, keep: &[&str]) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| !keep.contains(&name.as_str()))
+        .collect()
+}
+
+/// Even under a umask that grants everyone everything, the private key is
+/// owner-only; a second keygen replaces a pair, a world-readable key
+/// included, with a matching owner-only one. The final mode shows only
+/// that the key was created owner-only, not that it never had another mode:
+/// `create_private` pins that.
+#[tokio::test]
+async fn keygen_writes_an_owner_only_key_and_replaces_a_pair() {
+    let fx = Fixture::new("keygen");
+    let out = fx.path("k");
+    let key = fx.path("k.key");
+    let public = fx.path("k.pub");
+    assert!(keygen(&out, "000").await.status.success());
+    assert_eq!(mode(&key), 0o600);
+
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let first = std::fs::read(&key).unwrap();
+    let again = keygen(&out, "000").await;
+    assert!(again.status.success(), "{again:?}");
+    assert_eq!(mode(&key), 0o600);
+    let private = culvert::keys::load_secret(&key).unwrap();
+    assert_ne!(std::fs::read(&key).unwrap(), first);
+    assert_eq!(
+        culvert::keys::load_public(&public).unwrap(),
+        culvert::keys::public_of(&private)
+    );
+    assert_eq!(others(&fx.dir, &["k.key", "k.pub"]), Vec::<String>::new());
+}
+
+/// A `.pub` that cannot be replaced leaves the old pair as it was and
+/// nothing beside it, and does not stand in the way once it is fixed.
+#[tokio::test]
+async fn a_keygen_that_fails_leaves_the_old_pair() {
+    let fx = Fixture::new("keygen-fail");
+    let out = fx.path("k");
+    let key = fx.path("k.key");
+    let public = fx.path("k.pub");
+    std::fs::write(&key, b"old").unwrap();
+    std::fs::create_dir(&public).unwrap();
+    std::fs::write(public.join("in the way"), b"").unwrap();
+    let failed = keygen(&out, "022").await;
+    assert!(!failed.status.success());
+    assert_eq!(std::fs::read(&key).unwrap(), b"old");
+    assert_eq!(others(&fx.dir, &["k.key", "k.pub"]), Vec::<String>::new());
+
+    std::fs::remove_dir_all(&public).unwrap();
+    assert!(keygen(&out, "022").await.status.success());
+    let private = culvert::keys::load_secret(&key).unwrap();
+    assert_eq!(
+        culvert::keys::load_public(&public).unwrap(),
+        culvert::keys::public_of(&private)
+    );
 }
 
 #[tokio::test]

@@ -1,7 +1,7 @@
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -23,34 +23,87 @@ pub fn generate() -> Result<Keypair> {
         .context("generate keypair")
 }
 
+/// Writes `<out>.key` and `<out>.pub`, replacing any pair already there. Both
+/// are written in full beside their paths first, so a failure leaves the old
+/// pair, or at worst no `.pub`, never a mismatched one; the private key is
+/// never readable by anyone else.
 pub fn keygen(args: KeygenArgs) -> Result<()> {
     let kp = generate()?;
-    let key_path = format!("{}.key", args.out);
-    let pub_path = format!("{}.pub", args.out);
+    let key_path = PathBuf::from(format!("{}.key", args.out));
+    let pub_path = PathBuf::from(format!("{}.pub", args.out));
+    let key = Staged::write(&key_path, STANDARD.encode(&kp.private).as_bytes(), true)?;
+    let public = Staged::write(&pub_path, STANDARD.encode(&kp.public).as_bytes(), false)?;
+    public.commit()?;
+    if let Err(e) = key.commit() {
+        let _ = fs::remove_file(&pub_path);
+        return Err(e.context(format!("{} removed", pub_path.display())));
+    }
 
-    let mut key = create_private(Path::new(&key_path))?;
-    key.write_all(STANDARD.encode(&kp.private).as_bytes())
-        .with_context(|| format!("write {key_path}"))?;
-    fs::write(&pub_path, STANDARD.encode(&kp.public))
-        .with_context(|| format!("write {pub_path}"))?;
-
-    println!("wrote {key_path} (private, 0600) and {pub_path} (public)");
+    println!(
+        "wrote {} (private, 0600) and {} (public)",
+        key_path.display(),
+        pub_path.display()
+    );
     println!("public key: {}", STANDARD.encode(&kp.public));
     Ok(())
+}
+
+/// A file written in full beside `path`, to be renamed over it; removed if
+/// dropped first. A `private` one is [`create_private`].
+struct Staged {
+    staged: PathBuf,
+    path: PathBuf,
+}
+
+impl Staged {
+    fn write(path: &Path, contents: &[u8], private: bool) -> Result<Staged> {
+        let mut staged = path.as_os_str().to_owned();
+        staged.push(format!(".{}.tmp", std::process::id()));
+        let staged = Staged {
+            staged: PathBuf::from(staged),
+            path: path.to_path_buf(),
+        };
+        let mut file = match private {
+            true => create_private(&staged.staged)?,
+            false => create_new(&staged.staged, 0o666)?,
+        };
+        file.write_all(contents)
+            .with_context(|| format!("write {}", staged.staged.display()))?;
+        Ok(staged)
+    }
+
+    fn commit(self) -> Result<()> {
+        fs::rename(&self.staged, &self.path).with_context(|| {
+            format!(
+                "rename {} to {}",
+                self.staged.display(),
+                self.path.display()
+            )
+        })?;
+        std::mem::forget(self);
+        Ok(())
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.staged);
+    }
 }
 
 /// A new file at `path` that only its owner can read or write from the
 /// moment it exists; an existing file is never reused.
 pub fn create_private(path: &Path) -> Result<fs::File> {
+    create_new(path, 0o600)
+}
+
+fn create_new(path: &Path, mode: u32) -> Result<fs::File> {
     fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .mode(0o600)
+        .mode(mode)
         .open(path)
-        .with_context(|| match path.exists() {
-            true => format!("{} exists; remove it to generate a new key", path.display()),
-            false => format!("create {}", path.display()),
-        })
+        .with_context(|| format!("create {}", path.display()))
 }
 
 /// Load a base64-encoded key (private or public) from a file.
@@ -134,6 +187,7 @@ mod tests {
         assert_eq!(mode & 0o777, 0o600, "{mode:o}");
         let again = create_private(&path).unwrap_err();
         assert!(format!("{again:#}").contains("exists"), "{again:#}");
+        assert_eq!(fs::read(&path).unwrap(), b"");
         fs::remove_dir_all(&dir).unwrap();
     }
 

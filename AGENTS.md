@@ -631,8 +631,9 @@ admission but from before this build cannot decode `Bye{Shutdown}` or the
 refusal's cause: it drops the frame (warned once), records `peer_closed` as
 before, and ignores `Close.error`. Event readers: `forward_bound` /
 `forward_unbound` carry `session: null` now, and `forward_bind_failed` and
-the causes `shutdown` and `dial_timeout` are new. `culvert keygen` refuses
-to overwrite an existing `<out>.key`, and a key file that does not decode to
+the causes `shutdown` and `dial_timeout` are new. `culvert keygen` still
+replaces an existing pair, now by renaming files written in full and created
+owner-only over it, and a key file that does not decode to
 32 bytes stops `serve`/`connect` at start. The `forward.dial_timeout_ms`,
 `forward.session_wait_ms`, `forward.bind_retry_ms`, `forward.replay_bytes`,
 `session.shutdown_drain_ms` and `session.shutdown_flush_ms` keys are rejected by older builds in a config
