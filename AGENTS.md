@@ -88,10 +88,10 @@ Kill any manually-started `serve`/`connect` when done — never leave one runnin
 1. **Transport** (`src/transport/`) — moves opaque, message-oriented frames
    across the proxy. Trait: `async send(Vec<u8>)`, `async recv() -> Option<Vec<u8>>`.
    Impls: `mem::duplex()` (in-memory pair, for tests), `http`
-   (`HttpClientTransport::connect(base_url)` + server `transport_router(handler)`;
+   (`HttpClientTransport::connect(base_url, cfg)` + server `transport_router(cfg, handler)`;
    SSE down as base64 `data:` events with 8s keepalive, raw POST up, keyed by
-   `?sid=`), and `ws` (`WsClientTransport::connect(base_url)` + server
-   `ws_router(handler)`; a real full-duplex WebSocket at `<base>/ws`, one
+   `?sid=`), and `ws` (`WsClientTransport::connect(base_url, cfg)` + server
+   `ws_router(cfg, handler)`; a real full-duplex WebSocket at `<base>/ws`, one
    binary frame per transport message each way). Both client transports honor
    `https_proxy`/`http_proxy` and load the cell CA bundle
    (`SSL_CERT_FILE`/`CURL_CA_BUNDLE`/`REQUESTS_CA_BUNDLE`).
@@ -114,17 +114,17 @@ Kill any manually-started `serve`/`connect` when done — never leave one runnin
    a WebSocket is already an ordered, reliable, full-duplex stream for its
    lifetime, so a dropped WS ends the session outright (`connect`'s reconnect
    loop then dials a fresh session and renegotiates). A ws socket outlives its
-   transport handle by at most `CLOSE_GRACE` (2 s) to flush and send a Close,
+   transport handle by at most `transport.ws.close_grace_ms` (2 s) to flush and send a Close,
    so a dead session never holds a connection open against a silent peer.
 
    A **reliable-delivery layer** (`src/transport/reliable.rs`) sits *below* Noise
    and *above* the raw HTTP link: it makes delivery lossless, in-order, gap-free,
    and deduplicated across reconnects, so `SecureChannel`/`Mux` never observe a
    drop. Every message carries a monotonic per-direction `seq`; each side keeps
-   an unacked resend buffer (capped at `MAX_UNACKED_BYTES` = 64 MiB — overflow
+   an unacked resend buffer (capped at `reliable.max_unacked_bytes` = 64 MiB — overflow
    means the peer stopped acking, so the session **hard-closes**). The receiver
    acks the highest contiguous `seq` delivered upward (piggybacked on `Data`,
-   else flushed as a standalone `Ack` on a 5 ms timer); the sender prunes on ack
+   else flushed as a standalone `Ack` on a 5 ms timer, `reliable.ack_flush_ms`); the sender prunes on ack
    and **replays** unacked messages on reconnect; the receiver dedups by `seq`.
    The client (`HttpDialer`) re-`GET`s `/poll?sid&ack=<last_delivered>` with
    capped-exponential backoff (100 ms → 5 s) keeping the same `sid`, and keeps
@@ -135,7 +135,7 @@ Kill any manually-started `serve`/`connect` when done — never leave one runnin
    SSE sink by `sid`, handing segments to it only as it has room (a stalled
    down stream never blocks inbound segments or teardown), and expiring an
    idle session only after a grace period
-   (`DEFAULT_SESSION_GRACE` = 30 s) with no reconnect (the mux deadline below
+   (`reliable.session_grace_ms` = 30 s) with no reconnect (the mux deadline below
    usually ends a vanished client's session first). A resume (`ack > 0`) of a
    `sid` the server does not hold — it restarted, or the session expired — gets
    `410 Gone`: nothing can be replayed into a fresh session, so the client pump
@@ -148,13 +148,14 @@ Kill any manually-started `serve`/`connect` when done — never leave one runnin
 3. **Mux** (`src/proto.rs` frames; `src/mux.rs`) — many logical streams over one
    secure channel. Frames: `Open{id,dial}`, `Data{id,bytes}`, `Credit{id,bytes}`,
    `Close{id,error}`, `Ping`; `postcard`-encoded, one frame per Noise message.
-   `MAX_CHUNK=16KiB` per Data payload; `INITIAL_CREDIT=256KiB` send window.
+   `mux.max_chunk_bytes` = 16 KiB per Data payload; `mux.initial_credit_bytes`
+   = 256 KiB send window. Both peers must use the same values.
    **Credit-based backpressure is required**: a sender may only send up to its
    remaining credit; the receiver replenishes with `Credit` as it drains bytes to
    its local socket. Stream handles are `AsyncRead + AsyncWrite` so the
    forwarder can `tokio::io::copy_bidirectional`.
 
-   **Liveness** (`mux::Keepalive`): each side sends `Ping` every 4 s and says
+   **Liveness** (`config::MuxConfig`): each side sends `Ping` every 4 s and says
    so in its Noise handshake payload (`mux::HELLO`: msg2 from the responder,
    msg3 from the initiator). A mux whose peer sent `HELLO` declares it dead
    after 12 s with no inbound frame, counting from the handshake. Older builds
@@ -174,19 +175,54 @@ Kill any manually-started `serve`/`connect` when done — never leave one runnin
 
 **Session** (`src/session.rs`) ties layers 2-4 together identically on both
 ends: `establish` runs the Noise handshake under a 10 s deadline
-(`HANDSHAKE_TIMEOUT`; the client bounds each transport dial the same way) and
+(`session.handshake_timeout_ms`; the client bounds each transport dial the same way) and
 starts the mux; `run` forwards both ways until the mux goes down or a stop
 signal fires, then closes the mux so stray relays fail too. The server keeps
 **one live session**: every authenticated session is the one pinned peer, so a
 new one stops its predecessor and waits for it to release its listeners before
 binding its own (see `serve.rs`).
 
+## Configuration
+
+Every networking constant (intervals, timeouts, backoffs, buffer and window
+sizes, channel capacities) lives in one typed struct, `config::Config`
+(`src/config.rs`), and is passed down explicitly: `SessionConfig.tuning` on
+the session path, `&Config` to the transport constructors and routers,
+`MuxConfig` to `Mux::start`, `ReliableConfig` to the reliable layer. There is
+no global config, so a test can run several differently configured instances
+in one process. Do not add a literal for a networking value anywhere else:
+add a key.
+
+- **File.** `culvert serve` and `culvert connect` take `--config <path>`, a
+  TOML file that overrides any subset of keys; with no file the compiled-in
+  defaults apply, and they equal the shipped behaviour. Sections follow the
+  layers: `[transport.ws]`, `[transport.sse]`, `[reliable]`, `[mux]`,
+  `[session]`, `[reconnect]`, `[forward.probe]`, `[telemetry]`. Values are
+  plain numbers whose unit is in the key name (`keepalive_interval_ms`,
+  `max_chunk_bytes`); there is no duration or size syntax. Forward specs,
+  `--allow-dial`, keys, `--listen` and `--transport` stay CLI flags.
+- **Checks.** Unknown keys and wrongly typed values are rejected with the
+  dotted key path (`serde(deny_unknown_fields)` +
+  `serde_path_to_error`). `Config::validate` holds the semantic checks, each
+  error naming every key involved (e.g. `mux.dead_peer_timeout_ms` must exceed
+  2 x `mux.keepalive_interval_ms`); a keepalive at or above the proxy's
+  ~10 s cutoff is a warning.
+- **Schema.** `schema/culvert-config.schema.json` is generated from the Rust
+  types by `schemars`: each key's doc comment, its default, and whether both
+  peers must use the same value (`x-culvert-peers-must-agree`, today
+  `mux.max_chunk_bytes` and `mux.initial_credit_bytes`; nothing checks this
+  on the wire yet). A unit test fails when the committed file drifts; after
+  changing a key run `cargo run -- config schema > schema/culvert-config.schema.json`.
+- **Subcommands.** `culvert config schema` prints the schema; `culvert config
+  defaults` prints the default config as TOML headed by a `#:schema` line for
+  editors, and that output loads back unchanged through `--config`.
+
 ## Milestone status
 
 All milestones through 0.3.0 and the liveness work landed. `cargo build` +
-`cargo test` (57 tests) + `cargo clippy --all-targets` are clean, and a live
+`cargo test` (71 tests) + `cargo clippy --all-targets` are clean, and a live
 loopback — real `serve` + `connect` over localhost, forwarding a Unix socket to
-an echo server, 300 KiB (> `INITIAL_CREDIT`) — round-trips byte-intact.
+an echo server, 300 KiB (> the initial credit) — round-trips byte-intact.
 
 - **M1** — scaffold, `keygen`, Noise secure-channel core.
 - **M2** — HTTP SSE/POST transport; Noise runs end-to-end over real HTTP.

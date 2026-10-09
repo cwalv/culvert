@@ -64,6 +64,33 @@ culvert connect https://YOUR.DOMAIN/culvert \
   --our-key client.key --peer-pub server.pub
 ```
 
+## Configuration
+
+Both `serve` and `connect` take `--config <path>`: a TOML file of tuning
+values (keepalive and dead-peer intervals, timeouts, backoffs, buffer and
+window sizes). Every key is optional and an omitted one keeps its default, so
+no file at all means the shipped behaviour. Units are in the key names:
+
+```toml
+#:schema https://raw.githubusercontent.com/cwalv/culvert/main/schema/culvert-config.schema.json
+
+[mux]
+keepalive_interval_ms = 4000
+dead_peer_timeout_ms = 12000
+```
+
+```sh
+culvert config defaults > culvert.toml   # every key with its default
+culvert config schema                    # the JSON Schema (also in schema/)
+culvert connect ... --config culvert.toml
+```
+
+Unknown keys, wrong types and inconsistent values (a dead-peer timeout not
+above twice the keepalive interval, say) are rejected at startup with the key
+path. The schema (`schema/culvert-config.schema.json`) describes every key, its
+unit and default, and marks the values both ends must set identically
+(`mux.max_chunk_bytes`, `mux.initial_credit_bytes`).
+
 ## Deployment prerequisites (server side)
 
 - Public DNS name → this box, and TCP 443 reachable from the internet.
@@ -105,7 +132,7 @@ HTTP transport kept as a fallback for proxies that only tolerate plain HTTP.
 Integration tests drive a client-side Unix socket through the real transport
 + Noise + mux + forwarder to a server-side echo Unix socket and back
 (exercising credit replenishment on a payload several times
-`INITIAL_CREDIT`), a full-duplex bulk transfer over a real WebSocket crossing
+the initial credit window), a full-duplex bulk transfer over a real WebSocket crossing
 the credit window in both directions at once, and `auto` transport fallback
 to SSE/POST when the WS route is unreachable. `cargo test` (34 tests) covers
 the crypto spine, both transports, reconnect/resume for the HTTP transport,
