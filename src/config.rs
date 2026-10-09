@@ -116,9 +116,8 @@ pub struct SseConfig {
     /// session is full), in milliseconds. The link stays up meanwhile.
     pub push_retry_ms: u64,
     /// Per-stream receive window advertised for a session over sse, in
-    /// place of `mux.receive_window_bytes`, in bytes. A larger one lets
-    /// parallel downloads overrun the server's `/push` queue while the
-    /// client is busy posting, and each refused `/push` resets the link.
+    /// place of `mux.receive_window_bytes`, in bytes: what one stream
+    /// buffers here and moves toward this side per round trip.
     #[schemars(extend("x-culvert-peer-coupled" = "the peer's reliable.max_unacked_bytes must hold at least one window per saturated stream (67108864 on a peer with defaults), or saturated streams on a slow link hard-close the session"))]
     pub receive_window_bytes: u32,
 }
@@ -128,7 +127,7 @@ impl SseConfig {
         keepalive_interval_ms: 8_000,
         max_unauthenticated_sessions: 32,
         push_retry_ms: 10,
-        receive_window_bytes: 256 * 1024,
+        receive_window_bytes: 2 * 1024 * 1024,
     };
 }
 
@@ -142,7 +141,7 @@ pub struct ReliableConfig {
     /// full window of the peer's `transport.sse.receive_window_bytes`
     /// unacked on a slow link, so it must hold at least one window and
     /// should hold several.
-    #[schemars(extend("x-culvert-peer-coupled" = "must hold at least one of the peer's transport.sse.receive_window_bytes windows per saturated stream (262144 on a peer with defaults), or saturated streams on a slow link hard-close the session"))]
+    #[schemars(extend("x-culvert-peer-coupled" = "must hold at least one of the peer's transport.sse.receive_window_bytes windows per saturated stream (2097152 on a peer with defaults), or saturated streams on a slow link hard-close the session"))]
     pub max_unacked_bytes: u64,
     /// How long a standalone ack may wait so a burst coalesces into one ack,
     /// in milliseconds.

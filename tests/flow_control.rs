@@ -374,19 +374,18 @@ async fn bytes_ahead_of_a_failure_are_read_before_it() {
 /// `mux.receive_window_bytes` over anything else.
 #[tokio::test]
 async fn the_window_we_advertise_follows_the_transport() {
-    let tuning = Config::default();
+    let mux = MuxConfig {
+        receive_window_bytes: Config::default().transport.sse.receive_window_bytes / 2,
+        ..MuxConfig::DEFAULT
+    };
     for (transport, window) in [
-        ("sse", tuning.transport.sse.receive_window_bytes),
-        ("ws", tuning.mux.receive_window_bytes),
+        ("sse", Config::default().transport.sse.receive_window_bytes),
+        ("ws", mux.receive_window_bytes),
     ] {
-        let (_mux, peer) = session_against(&[], tuning.mux, transport).await;
+        let (_mux, peer) = session_against(&[], mux, transport).await;
         let ours = Hello::decode(peer.peer_hello()).unwrap();
         assert_eq!(ours.mux_peer().window, Some(window), "{transport}");
     }
-    assert_ne!(
-        tuning.transport.sse.receive_window_bytes,
-        tuning.mux.receive_window_bytes
-    );
 }
 
 /// A link that carries `RATE` bytes per second each way.
