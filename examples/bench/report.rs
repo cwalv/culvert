@@ -92,6 +92,14 @@ fn int(v: f64) -> String {
     format!("{v:.0}")
 }
 
+fn rate(v: f64) -> String {
+    if v >= 10.0 {
+        format!("{v:.0}")
+    } else {
+        format!("{v:.2}")
+    }
+}
+
 fn two(v: f64) -> String {
     format!("{v:.2}")
 }
@@ -207,7 +215,7 @@ fn throughput(o: &mut String, rows: &[&Row]) {
     let big = *sizes.last().unwrap();
     let _ = writeln!(
         o,
-        "\n### {} GET: rate and tunnel CPU\n\nCPU is per 100 MB moved, from `/proc/<pid>/stat` of each process.\n",
+        "\n### {} GET: rate and tunnel CPU\n\nCPU is per 100 MB moved, from `/proc/<pid>/stat` of each process, which counts in 10 ms ticks.\n",
         size_name(big)
     );
     let _ = writeln!(o, "| target | MB/s | serve CPU-s | connect CPU-s |");
@@ -219,7 +227,7 @@ fn throughput(o: &mut String, rows: &[&Row]) {
             .filter(|r| r.target == t && r.size == big)
             .collect();
         let per100 = 1e8 / big as f64;
-        let rate: Vec<f64> = rs
+        let rates: Vec<f64> = rs
             .iter()
             .map(|r| big as f64 / 1e6 / (r.ms / 1000.0))
             .collect();
@@ -236,7 +244,7 @@ fn throughput(o: &mut String, rows: &[&Row]) {
         let _ = writeln!(
             o,
             "| {t} | {} | {} | {} |",
-            cell(&rate, int),
+            cell(&rates, rate),
             cell(&serve, two),
             cell(&connect, two)
         );
@@ -305,7 +313,7 @@ fn concurrency(o: &mut String, rows: &[&Row]) {
                 o,
                 "| {k} | {t} | {} | {} | {} | {} | {} | {} |",
                 cell(&wall, dur),
-                cell(&agg, int),
+                cell(&agg, rate),
                 cell(&slow, dur),
                 cell(&serve, two),
                 cell(&connect, two),

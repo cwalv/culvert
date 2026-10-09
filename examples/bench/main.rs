@@ -889,7 +889,7 @@ impl Bench {
         let systems: Vec<System> = self
             .systems()
             .into_iter()
-            .filter(|s| self.wanted(s.name()))
+            .filter(|s| self.wanted(&format!("{}-fwd-tcp", s.name())))
             .collect();
         for rep in 1..=self.args.reps {
             for (vi, variant) in ["client", "both"].into_iter().enumerate() {

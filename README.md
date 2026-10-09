@@ -97,6 +97,22 @@ SSE session grace must exceed the client's redial backoff cap, so change
 those on both ends together. An older binary refuses `--config`; add the flag
 only with a binary that has it.
 
+## Development
+
+```sh
+cargo test                               # unit + integration tests
+cargo run --release --example bench      # benchmark: markdown summary on stdout
+cargo run --example faultproxy -- --target 127.0.0.1:8787   # link faults by hand
+```
+
+The benchmark runs `serve` and `connect` as real processes on loopback and
+reports throughput (1 B to 100 MB, both directions, tcp and unix forwards),
+echo latency, parallel transfers, tunnel start time and CPU/RSS per process,
+over ws and sse (and chisel, if it is on PATH); `--rtt-ms 40` adds latency
+between the two. The fault proxy adds delay, freezes the link, kills silent
+connections like the egress proxy, or resets them; the liveness tests use it
+as a library (`culvert::faultproxy`). See `AGENTS.md` for both.
+
 ## Deployment prerequisites (server side)
 
 - Public DNS name → this box, and TCP 443 reachable from the internet.
@@ -140,13 +156,12 @@ Integration tests drive a client-side Unix socket through the real transport
 (exercising credit replenishment on a payload several times
 the initial credit window), a full-duplex bulk transfer over a real WebSocket crossing
 the credit window in both directions at once, and `auto` transport fallback
-to SSE/POST when the WS route is unreachable. `cargo test` (34 tests) covers
+to SSE/POST when the WS route is unreachable. `cargo test` (92 tests) covers
 the crypto spine, both transports, reconnect/resume for the HTTP transport,
 the mux (including concurrent streams and backpressure), the forward-spec
 parser, and these end-to-end paths.
 
-Remaining before this is production-ready: a proxy simulator exercising the
-~10s silence-kill + nginx-buffering shape from the README's topology, and
-nginx needs WS-upgrade headers on the culvert location to carry `/ws` through
+Remaining before this is production-ready: a simulator for nginx's buffering
+(the fault proxy covers the egress proxy's ~10s silence kill), and nginx needs WS-upgrade headers on the culvert location to carry `/ws` through
 in production (see `deploy/nginx-culvert.conf`) — not yet done for the live
 deployment below.
