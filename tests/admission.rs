@@ -4,6 +4,8 @@
 //! against a real `serve::router`.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -16,10 +18,12 @@ use culvert::cli::TransportKind;
 use culvert::config::{ms, Config, MuxConfig};
 use culvert::connect;
 use culvert::faultproxy::FaultProxy;
-use culvert::hello::SessionRole;
+use culvert::forward::{Endpoint, Forward};
+use culvert::hello::{Hello, Record, SessionRole, PROTOCOL};
 use culvert::proto::{Bye, Cause, Frame};
 use culvert::secure::SecureChannel;
 use culvert::session::{self, Role, SessionConfig};
+use culvert::transport::mem;
 use culvert::transport::ws::WsClientTransport;
 
 mod stack;
@@ -445,7 +449,7 @@ async fn an_older_client_is_hung_up_on_and_an_idle_one_is_superseded() {
         );
         wait_for_path(&a_sock).await;
         assert!(since.elapsed() >= ms(FAST.dead_peer_timeout_ms));
-        let _via_a = forwarded(&a_sock).await;
+        let mut via_a = forwarded(&a_sock).await;
         let superseded = logs.matching(&["the session from", "not heard from for"]);
         assert_eq!(superseded.len(), 1, "{:#?}", logs.lines());
         let frames = timeout(BOUND, async {
@@ -480,6 +484,7 @@ async fn an_older_client_is_hung_up_on_and_an_idle_one_is_superseded() {
                 .all(|f| !matches!(f, Ok(Frame::Bye(_)) | Ok(Frame::Admitted(_)))),
             "an older client was sent an admission frame: {frames:?}"
         );
+        assert_echo(&mut via_a, b"the incumbent kept its session").await;
         let _still = forwarded(&a_sock).await;
         assert!(!a.is_finished());
         a.abort();
@@ -582,6 +587,253 @@ async fn side_sessions_coexist_and_own_no_forwards() {
         assert!(logs.matching(&["refusing a second main session"]).is_empty());
         assert_eq!(logs.matching(&["side session from", "established"]).len(), 2);
         m.abort();
+    })
+    .await
+    .expect("test timed out");
+}
+
+/// A side session never becomes a main one: a server from before admission
+/// would make it so, so the client stops before the handshake message that
+/// would establish it there. A main session still opens.
+#[tokio::test]
+async fn a_side_session_stops_short_of_a_server_without_admission() {
+    timeout(TEST_TIMEOUT, async {
+        let fx = Fixture::new("side-old");
+        let before_admission = Hello {
+            liveness: true,
+            record: Some(Record {
+                protocol: PROTOCOL,
+                build: "older".into(),
+                transport: "mem".into(),
+                window: Some(MuxConfig::DEFAULT.receive_window_bytes),
+                admission: false,
+                role: None,
+                instance: None,
+                take_over: false,
+            }),
+        };
+        for server_hello in [Vec::new(), before_admission.encode()] {
+            for role in [SessionRole::Side, SessionRole::Main] {
+                let mut cfg = fx.client_cfg(vec![], &[]);
+                cfg.role = role;
+                let (a, b) = mem::duplex();
+                let (client, server) = tokio::join!(
+                    session::open(Box::new(a), &cfg, Role::Initiator),
+                    SecureChannel::responder(
+                        Box::new(b),
+                        &fx.server.private,
+                        &fx.client.public,
+                        &server_hello
+                    ),
+                );
+                match role {
+                    SessionRole::Side => {
+                        let err = client.err().expect("a side session opened");
+                        assert!(
+                            format!("{err:#}").contains("predates side sessions"),
+                            "{err:#}"
+                        );
+                        assert!(server.is_err(), "the server established the side session");
+                    }
+                    SessionRole::Main => {
+                        client.expect("a main session did not open");
+                        server.expect("the server did not establish a main session");
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("test timed out");
+}
+
+/// A free loopback TCP address.
+fn free_tcp() -> String {
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    probe.local_addr().unwrap().to_string()
+}
+
+/// A server whose one forward listens on TCP at `listen` and dials `echo` on
+/// the main client.
+fn tcp_forward_server(fx: &Fixture, listen: &str, echo: &Path) -> SessionConfig {
+    let forward = Forward {
+        listen: Endpoint::Tcp(listen.to_string()),
+        dial_on_peer: unix(echo),
+    };
+    let mut cfg = fx.server_cfg(vec![forward], &[]);
+    cfg.tuning = tuning();
+    cfg
+}
+
+/// A main client with no forwards of its own that lets the server dial `echo`.
+fn dialer(fx: &Fixture, echo: &Path) -> SessionConfig {
+    let mut cfg = fx.client_cfg(vec![], &[echo]);
+    cfg.tuning = tuning();
+    cfg
+}
+
+/// The newcomer binds the server's forward only once the session it replaces
+/// has let go of it; a newcomer that bound first would fail on the bind.
+async fn assert_handed_over(listen: &str, newcomer: &JoinHandle<anyhow::Result<()>>, logs: &Logs) {
+    let mut fresh = connect_tcp(listen).await;
+    assert_echo(&mut fresh, b"via the newcomer").await;
+    assert!(!newcomer.is_finished(), "the newcomer's session ended");
+    assert!(
+        logs.matching(&["did not release"]).is_empty(),
+        "{:#?}",
+        logs.lines()
+    );
+    assert!(
+        logs.matching(&["forward listen side"]).is_empty(),
+        "{:#?}",
+        logs.lines()
+    );
+}
+
+#[tokio::test]
+async fn take_over_hands_the_servers_forward_to_the_newcomer() {
+    let logs = Logs::capture();
+    timeout(TEST_TIMEOUT, async {
+        let fx = Fixture::new("handoff");
+        let echo = fx.path("echo.sock");
+        let _echo = echo_server(&echo);
+        let listen = free_tcp();
+        let server = spawn_server(tcp_forward_server(&fx, &listen, &echo)).await;
+        let url = format!("http://{server}");
+
+        let a = dial_loop(url.clone(), TransportKind::Ws, dialer(&fx, &echo), "A");
+        let mut old = connect_tcp(&listen).await;
+        assert_echo(&mut old, b"via the first session").await;
+
+        let mut b_cfg = dialer(&fx, &echo);
+        b_cfg.tuning.session.take_over = true;
+        let b = spawn_client(url, Kind::Ws, b_cfg);
+        assert_closed(&mut old, BOUND).await;
+        assert_handed_over(&listen, &b, &logs).await;
+        a.abort();
+        b.abort();
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn a_reconnect_of_the_same_client_takes_the_servers_forward_back() {
+    let logs = Logs::capture();
+    timeout(TEST_TIMEOUT, async {
+        let fx = Fixture::new("handback");
+        let echo = fx.path("echo.sock");
+        let _echo = echo_server(&echo);
+        let slow = MuxConfig {
+            keepalive_interval_ms: 1_000,
+            dead_peer_timeout_ms: 8_000,
+            ..MuxConfig::DEFAULT
+        };
+        let listen = free_tcp();
+        let mut server_cfg = tcp_forward_server(&fx, &listen, &echo);
+        server_cfg.tuning.mux = slow;
+        let server = spawn_server(server_cfg).await;
+        let mut a_cfg = dialer(&fx, &echo);
+        a_cfg.tuning.mux = slow;
+
+        let proxy = FaultProxy::start(server).await.unwrap();
+        let lost = spawn_client(proxy.url(), Kind::Ws, a_cfg.clone());
+        let mut old = connect_tcp(&listen).await;
+        assert_echo(&mut old, b"via the first session").await;
+        proxy.freeze();
+
+        let again = spawn_client(format!("http://{server}"), Kind::Ws, a_cfg);
+        assert_closed(&mut old, BOUND).await;
+        assert_handed_over(&listen, &again, &logs).await;
+        assert_eq!(
+            logs.matching(&["replaced a lost one", "same client"]).len(),
+            1
+        );
+        lost.abort();
+        again.abort();
+    })
+    .await
+    .expect("test timed out");
+}
+
+/// A session taken over while its link is stalled under a backlog lets go of
+/// the server's forward at once; telling its client why waits behind the
+/// backlog, and the newcomer does not.
+#[tokio::test]
+async fn a_stalled_incumbent_releases_its_forward_before_its_bye_drains() {
+    let logs = Logs::capture();
+    timeout(TEST_TIMEOUT, async {
+        let fx = Fixture::new("stalled");
+        let echo = fx.path("echo.sock");
+        let _echo = echo_server(&echo);
+        let slow = MuxConfig {
+            keepalive_interval_ms: 1_000,
+            dead_peer_timeout_ms: 8_000,
+            ..MuxConfig::DEFAULT
+        };
+        let listen = free_tcp();
+        let mut server_cfg = tcp_forward_server(&fx, &listen, &echo);
+        server_cfg.tuning.mux = slow;
+        server_cfg.tuning.session.takeover_timeout_ms = 1_000;
+        let server = spawn_server(server_cfg).await;
+
+        let window = 256 * 1024 * 1024;
+        let mut a_cfg = dialer(&fx, &echo);
+        a_cfg.tuning.mux = MuxConfig {
+            receive_window_bytes: window,
+            ..slow
+        };
+        let proxy = FaultProxy::start(server).await.unwrap();
+        let a = spawn_client(proxy.url(), Kind::Ws, a_cfg);
+        let mut old = connect_tcp(&listen).await;
+        assert_echo(&mut old, b"via the first session").await;
+        proxy.freeze();
+
+        let (_rd, mut wr) = old.into_split();
+        let written = Arc::new(AtomicU64::new(0));
+        let pump = tokio::spawn({
+            let written = written.clone();
+            async move {
+                let chunk = vec![0u8; 64 * 1024];
+                while wr.write_all(&chunk).await.is_ok() {
+                    written.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                }
+            }
+        });
+        let stalled_at = timeout(BOUND, async {
+            let mut last = 0;
+            loop {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let now = written.load(Ordering::Relaxed);
+                if now == last {
+                    return now;
+                }
+                last = now;
+            }
+        })
+        .await
+        .expect("the backlog never stalled");
+        assert!(
+            stalled_at < u64::from(window),
+            "the window, not the link, stopped the backlog"
+        );
+
+        let mut b_cfg = dialer(&fx, &echo);
+        b_cfg.tuning.mux = slow;
+        b_cfg.tuning.session.take_over = true;
+        let b = spawn_client(format!("http://{server}"), Kind::Ws, b_cfg);
+        timeout(BOUND, async {
+            while logs.matching(&["took over the live one"]).is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the newcomer was not admitted");
+        assert_handed_over(&listen, &b, &logs).await;
+        assert_eq!(logs.matching(&["is taken over by"]).len(), 1);
+        pump.abort();
+        a.abort();
+        b.abort();
     })
     .await
     .expect("test timed out");

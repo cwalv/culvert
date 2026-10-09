@@ -272,19 +272,15 @@ async fn handle_session(t: Box<dyn Transport>, cfg: &SessionConfig, slot: &Slot)
         mux.admit(Admitted { replaced });
     }
     tracing::info!("session from {from} established");
-    let ending = mux.clone();
-    let stop = async {
-        if let Ok(bye) = end_rx.await {
-            if peer.admission() {
-                say_bye(&ending, bye, cfg).await;
-            }
-        }
-    };
-    log_end(
-        &format!("session from {from}"),
-        session::run(mux, cfg, SessionRole::Main, stop).await,
-    );
+    let mut ended_by = None;
+    let stop = async { ended_by = end_rx.await.ok() };
+    let res = session::forward(&mux, cfg, SessionRole::Main, stop).await;
+    // The session replacing this one waits for its listeners, not its Bye.
     drop(released_tx);
+    if let (Some(bye), true) = (ended_by, peer.admission()) {
+        say_bye(&mux, bye, cfg).await;
+    }
+    log_end(&format!("session from {from}"), session::end(&mux, res));
 }
 
 /// Tells the peer why its session ends, waiting at most

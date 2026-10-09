@@ -229,9 +229,9 @@ pub struct SessionConfig {
     /// waits as long again for the server's verdict on the session.
     #[schemars(extend("x-culvert-peer-coupled" = "a client's must exceed the server's session.takeover_timeout_ms (5000 on a server with defaults), or the client gives up on its verdict while the server replaces a session"))]
     pub handshake_timeout_ms: u64,
-    /// Server only: how long a session being replaced gets to tell its client
-    /// why and release its listeners before the new one binds its own, and
-    /// how long a refused session gets to tell its client why, in
+    /// Server only: how long a new main session waits for the one it replaces
+    /// to release its listeners before binding its own, and how long a
+    /// replaced or refused session then gets to tell its client why, in
     /// milliseconds.
     #[schemars(extend("x-culvert-peer-coupled" = "must stay below the client's session.handshake_timeout_ms (10000 on a client with defaults), or the client gives up on its verdict while this side replaces a session"))]
     pub takeover_timeout_ms: u64,

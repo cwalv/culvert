@@ -97,7 +97,23 @@ pub async fn open(
     let handshake = async {
         match role {
             Role::Initiator => {
-                SecureChannel::initiator(t, &cfg.our_key, &cfg.peer_pub, &ours).await
+                let half = SecureChannel::initiate(t, &cfg.our_key, &cfg.peer_pub).await?;
+                // A server without admission would make a side session its
+                // main one, ending the live main session: stop before message
+                // 3, which is what would establish it.
+                if cfg.role == SessionRole::Side {
+                    if let Ok(server) = Hello::decode(half.peer_hello()) {
+                        if !server.admission() {
+                            return Err(anyhow!(
+                                "the server (build {}) predates side sessions; upgrade it",
+                                server
+                                    .record
+                                    .map_or(crate::hello::UNKNOWN.into(), |r| r.build)
+                            ));
+                        }
+                    }
+                }
+                half.finish(&ours).await
             }
             Role::Responder => {
                 SecureChannel::responder(t, &cfg.our_key, &cfg.peer_pub, &ours).await
@@ -163,15 +179,31 @@ pub async fn run(
     role: SessionRole,
     stop: impl Future<Output = ()>,
 ) -> Result<()> {
+    let res = forward(&mux, cfg, role, stop).await;
+    end(&mux, res)
+}
+
+/// [`run`] without taking the mux down: on return the local listeners are
+/// closed, but the mux may still be up for the caller to [`end`].
+pub(crate) async fn forward(
+    mux: &Arc<Mux>,
+    cfg: &SessionConfig,
+    role: SessionRole,
+    stop: impl Future<Output = ()>,
+) -> Result<()> {
     let forwards = match role {
         SessionRole::Main => cfg.forwards.clone(),
         SessionRole::Side => Vec::new(),
     };
-    let res = tokio::select! {
+    tokio::select! {
         r = forward::run_listen_side(mux.clone(), forwards, &cfg.tuning, &cfg.metrics) => r.context("forward listen side"),
         r = forward::run_accept_side(mux.clone(), cfg.policy.clone(), cfg.metrics.clone(), &cfg.tuning.forward) => r.context("forward accept side"),
         () = stop => Ok(()),
-    };
+    }
+}
+
+/// Take the mux down after [`forward`] returned `res`.
+pub(crate) fn end(mux: &Mux, res: Result<()>) -> Result<()> {
     mux.close();
     match mux.bye() {
         Some(bye) => Err(bye.into()),

@@ -13,7 +13,7 @@
 use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, bail, Context, Result};
-use snow::{Builder, TransportState};
+use snow::{Builder, HandshakeState, TransportState};
 
 use crate::transport::{Transport, TransportSink, TransportSource};
 
@@ -36,11 +36,25 @@ impl SecureChannel {
     /// Client side of the handshake. Pins `remote_public` (the server's static
     /// key). `hello` rides in message 3, once the peer is authenticated.
     pub async fn initiator(
-        mut transport: Box<dyn Transport>,
+        transport: Box<dyn Transport>,
         local_private: &[u8],
         remote_public: &[u8],
         hello: &[u8],
     ) -> Result<Self> {
+        Self::initiate(transport, local_private, remote_public)
+            .await?
+            .finish(hello)
+            .await
+    }
+
+    /// [`SecureChannel::initiator`] up to the responder's hello: dropping the
+    /// result instead of finishing leaves the responder short of message 3,
+    /// so it never establishes the session.
+    pub async fn initiate(
+        mut transport: Box<dyn Transport>,
+        local_private: &[u8],
+        remote_public: &[u8],
+    ) -> Result<Initiating> {
         let params = NOISE_PARAMS.parse().context("parse noise params")?;
         let mut hs = Builder::new(params)
             .local_private_key(local_private)
@@ -59,14 +73,9 @@ impl SecureChannel {
             .ok_or_else(|| anyhow!("handshake closed before message 2"))?;
         let n = hs.read_message(&msg, &mut buf)?;
         let peer_hello = buf[..n].to_vec();
-        // -> s, se
-        let n = hs.write_message(hello, &mut buf)?;
-        transport.send(buf[..n].to_vec()).await?;
-
-        let noise = hs.into_transport_mode().context("enter transport mode")?;
-        Ok(Self {
+        Ok(Initiating {
             transport,
-            noise,
+            hs,
             peer_hello,
         })
     }
@@ -162,6 +171,38 @@ impl SecureChannel {
             },
             SecureReader { noise, source },
         )
+    }
+}
+
+/// A client handshake that has read the responder's hello and not yet sent
+/// its own.
+pub struct Initiating {
+    transport: Box<dyn Transport>,
+    hs: HandshakeState,
+    peer_hello: Vec<u8>,
+}
+
+impl Initiating {
+    /// The responder's handshake payload.
+    pub fn peer_hello(&self) -> &[u8] {
+        &self.peer_hello
+    }
+
+    /// Send message 3 carrying `hello`.
+    pub async fn finish(mut self, hello: &[u8]) -> Result<SecureChannel> {
+        let mut buf = vec![0u8; NOISE_MSG_MAX];
+        // -> s, se
+        let n = self.hs.write_message(hello, &mut buf)?;
+        self.transport.send(buf[..n].to_vec()).await?;
+        let noise = self
+            .hs
+            .into_transport_mode()
+            .context("enter transport mode")?;
+        Ok(SecureChannel {
+            transport: self.transport,
+            noise,
+            peer_hello: self.peer_hello,
+        })
     }
 }
 

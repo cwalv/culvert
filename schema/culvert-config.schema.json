@@ -331,7 +331,7 @@
           "type": "integer",
           "format": "uint64",
           "minimum": 0,
-          "description": "Server only: how long a session being replaced gets to tell its client why and release its listeners before the new one binds its own, and how long a refused session gets to tell its client why, in milliseconds. Default: 5000. Coupled to the peer: must stay below the client's session.handshake_timeout_ms (10000 on a client with defaults), or the client gives up on its verdict while this side replaces a session.",
+          "description": "Server only: how long a new main session waits for the one it replaces to release its listeners before binding its own, and how long a replaced or refused session then gets to tell its client why, in milliseconds. Default: 5000. Coupled to the peer: must stay below the client's session.handshake_timeout_ms (10000 on a client with defaults), or the client gives up on its verdict while this side replaces a session.",
           "default": 5000,
           "x-culvert-peer-coupled": "must stay below the client's session.handshake_timeout_ms (10000 on a client with defaults), or the client gives up on its verdict while this side replaces a session"
         },
