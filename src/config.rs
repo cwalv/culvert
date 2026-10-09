@@ -59,6 +59,11 @@ pub struct TransportConfig {
     /// message, or one `/push` body. Enforced before the peer authenticates.
     /// Must hold one Noise message and its framing.
     pub max_message_bytes: u32,
+    /// Set `TCP_NODELAY` on the link's sockets: the ws client's socket (and
+    /// its proxy `CONNECT`), the sse client's HTTP connections and every
+    /// socket the server accepts. Without it a small frame written behind
+    /// another waits for the peer's delayed ACK (~40 ms).
+    pub tcp_nodelay: bool,
     pub ws: WsConfig,
     pub sse: SseConfig,
 }
@@ -234,6 +239,9 @@ impl ReconnectConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct ForwardConfig {
+    /// Set `TCP_NODELAY` on forwarded `tcp:` sockets, both those a forward
+    /// listener accepts and those dialed for the peer.
+    pub tcp_nodelay: bool,
     pub probe: ProbeConfig,
 }
 
@@ -307,6 +315,7 @@ impl TransportConfig {
     pub const DEFAULT: TransportConfig = TransportConfig {
         setup_timeout_ms: 10_000,
         max_message_bytes: 128 * 1024,
+        tcp_nodelay: true,
         ws: WsConfig::DEFAULT,
         sse: SseConfig::DEFAULT,
     };
@@ -314,6 +323,7 @@ impl TransportConfig {
 
 impl ForwardConfig {
     pub const DEFAULT: ForwardConfig = ForwardConfig {
+        tcp_nodelay: true,
         probe: ProbeConfig::DEFAULT,
     };
 }

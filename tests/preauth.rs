@@ -45,7 +45,8 @@ async fn spawn_server(k: &Keys, tuning: Config) -> SocketAddr {
     let cfg = session_cfg(&k.server, &k.client, tuning);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, serve::router("", cfg)).await });
+    let link = cfg.tuning.transport.clone();
+    tokio::spawn(async move { serve::listen(listener, serve::router("", cfg), &link).await });
     addr
 }
 

@@ -69,7 +69,8 @@ async fn run_test(allow_echo: bool) {
                 .await
                 .expect("server noise handshake");
             let mux = Arc::new(Mux::start(chan, false, MuxConfig::DEFAULT, true));
-            let _ = forward::run_accept_side(mux, policy, Default::default()).await;
+            let _ = forward::run_accept_side(mux, policy, Default::default(), &Default::default())
+                .await;
         }
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

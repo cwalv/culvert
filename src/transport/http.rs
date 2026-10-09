@@ -55,8 +55,8 @@ impl HttpClientTransport {
     /// Build a reqwest client honoring `https_proxy`/`http_proxy` from the env
     /// and adding the cell CA bundle (`SSL_CERT_FILE`/`CURL_CA_BUNDLE`/
     /// `REQUESTS_CA_BUNDLE`) so the egress proxy's MITM cert validates.
-    fn build_client() -> Result<reqwest::Client> {
-        let mut builder = reqwest::Client::builder();
+    fn build_client(cfg: &Config) -> Result<reqwest::Client> {
+        let mut builder = reqwest::Client::builder().tcp_nodelay(cfg.transport.tcp_nodelay);
         for var in ["SSL_CERT_FILE", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE"] {
             if let Ok(path) = std::env::var(var) {
                 if let Ok(pem) = std::fs::read(&path) {
@@ -115,7 +115,7 @@ impl HttpDialer {
     /// must answer within `transport.setup_timeout_ms`.
     pub fn new(base_url: &str, cfg: &Config) -> Result<Self> {
         Ok(HttpDialer {
-            http: HttpClientTransport::build_client()?,
+            http: HttpClientTransport::build_client(cfg)?,
             base: base_url.trim_end_matches('/').to_string(),
             sid: uuid::Uuid::new_v4().to_string(),
             setup_timeout: ms(cfg.transport.setup_timeout_ms),

@@ -6,7 +6,7 @@ use anyhow::{bail, Context, Result};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 
-use crate::config::{ms, Config, ProbeConfig};
+use crate::config::{ms, Config, ForwardConfig, ProbeConfig};
 use crate::metrics::{ForwardStat, Metrics};
 use crate::mux::{Mux, Stream};
 
@@ -134,7 +134,7 @@ pub async fn bind_listener(ep: &Endpoint) -> Result<Listener> {
 }
 
 impl Listener {
-    pub async fn accept(&self) -> Result<Box<dyn Socket>> {
+    pub async fn accept(&self, cfg: &ForwardConfig) -> Result<Box<dyn Socket>> {
         match self {
             Listener::Unix(l) => {
                 let (sock, _) = l.accept().await.context("accept unix connection")?;
@@ -142,6 +142,8 @@ impl Listener {
             }
             Listener::Tcp(l) => {
                 let (sock, _) = l.accept().await.context("accept tcp connection")?;
+                sock.set_nodelay(cfg.tcp_nodelay)
+                    .context("set TCP_NODELAY")?;
                 Ok(Box::new(sock))
             }
         }
@@ -149,7 +151,7 @@ impl Listener {
 }
 
 /// Connect to `ep`.
-pub async fn dial(ep: &Endpoint) -> Result<Box<dyn Socket>> {
+pub async fn dial(ep: &Endpoint, cfg: &ForwardConfig) -> Result<Box<dyn Socket>> {
     match ep {
         Endpoint::Unix(path) => {
             let sock = UnixStream::connect(path)
@@ -161,6 +163,8 @@ pub async fn dial(ep: &Endpoint) -> Result<Box<dyn Socket>> {
             let sock = TcpStream::connect(hostport)
                 .await
                 .with_context(|| format!("dial tcp {hostport}"))?;
+            sock.set_nodelay(cfg.tcp_nodelay)
+                .context("set TCP_NODELAY")?;
             Ok(Box::new(sock))
         }
     }
@@ -204,16 +208,22 @@ pub async fn run_listen_side(
             );
             loops.push(Box::pin(probe));
         }
-        let accept = accept_loop(listener, mux.clone(), dial_spec, stat);
+        let accept = accept_loop(listener, mux.clone(), dial_spec, stat, &cfg.forward);
         loops.push(Box::pin(accept));
     }
     futures::future::join_all(loops).await;
     Ok(())
 }
 
-async fn accept_loop(listener: Listener, mux: Arc<Mux>, dial_spec: String, stat: Arc<ForwardStat>) {
+async fn accept_loop(
+    listener: Listener,
+    mux: Arc<Mux>,
+    dial_spec: String,
+    stat: Arc<ForwardStat>,
+    cfg: &ForwardConfig,
+) {
     loop {
-        let sock = match listener.accept().await {
+        let sock = match listener.accept(cfg).await {
             Ok(sock) => sock,
             Err(e) => {
                 tracing::warn!("forward listener accept failed: {e:#}");
@@ -253,10 +263,12 @@ pub async fn run_accept_side(
     mux: Arc<Mux>,
     policy: Arc<DialPolicy>,
     metrics: Arc<Metrics>,
+    cfg: &ForwardConfig,
 ) -> Result<()> {
     while let Some((dial_spec, mut stream)) = mux.accept().await {
         let policy = policy.clone();
         let metrics = metrics.clone();
+        let cfg = cfg.clone();
         let down = mux.closed();
         tokio::spawn(async move {
             if let Some(real) = dial_spec.strip_prefix("probe:") {
@@ -265,7 +277,7 @@ pub async fn run_accept_side(
                         tracing::warn!("refused probe of non-allowed endpoint '{real}'");
                         "err:notallowed".to_string()
                     }
-                    Ok(ep) => match dial(&ep).await {
+                    Ok(ep) => match dial(&ep, &cfg).await {
                         Ok(_sock) => "ok".to_string(), // reachable; drop sock -> close
                         Err(e) => format!("err:{}", classify_dial_error(&e)),
                     },
@@ -290,7 +302,7 @@ pub async fn run_accept_side(
                 return;
             }
             let stat = metrics.forward(&dial_spec);
-            let sock = match dial(&ep).await {
+            let sock = match dial(&ep, &cfg).await {
                 Ok(sock) => sock,
                 Err(e) => {
                     let reason = classify_dial_error(&e);

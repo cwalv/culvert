@@ -44,7 +44,10 @@ async fn fixture() -> Fixture {
     let client = SessionConfig::new(client_kp.private, server_kp.public, vec![], policy, tuning);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let server = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, serve::router("", server_cfg)).await });
+    let link = server_cfg.tuning.transport.clone();
+    tokio::spawn(
+        async move { serve::listen(listener, serve::router("", server_cfg), &link).await },
+    );
     Fixture { server, client }
 }
 

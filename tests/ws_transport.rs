@@ -80,6 +80,9 @@ async fn bulk_bidirectional_transfer_over_ws() {
                 let (_dial, server_stream) = mux.accept().await.expect("accept stream");
                 let got_c2s = duplex(server_stream, s2c, c2s_len).await;
                 let _ = result_tx.lock().unwrap().take().unwrap().send(got_c2s);
+                // Dropping the mux discards frames still queued: hold it
+                // until the client has read everything and hangs up.
+                mux.closed().await;
             }
         });
 

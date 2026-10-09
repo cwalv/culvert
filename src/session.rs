@@ -97,7 +97,7 @@ pub async fn establish(t: Box<dyn Transport>, cfg: &SessionConfig, role: Role) -
 pub async fn run(mux: Arc<Mux>, cfg: &SessionConfig, stop: impl Future<Output = ()>) -> Result<()> {
     let res = tokio::select! {
         r = forward::run_listen_side(mux.clone(), cfg.forwards.clone(), &cfg.tuning, &cfg.metrics) => r.context("forward listen side"),
-        r = forward::run_accept_side(mux.clone(), cfg.policy.clone(), cfg.metrics.clone()) => r.context("forward accept side"),
+        r = forward::run_accept_side(mux.clone(), cfg.policy.clone(), cfg.metrics.clone(), &cfg.tuning.forward) => r.context("forward accept side"),
         () = stop => Ok(()),
     };
     mux.close();

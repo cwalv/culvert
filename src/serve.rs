@@ -1,14 +1,17 @@
 use std::future::Future;
+use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use axum::routing::get;
+use axum::serve::ListenerExt;
 use axum::{Json, Router};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, Mutex as AsyncMutex};
 
 use crate::cli::ServeArgs;
-use crate::config::{ms, Config};
+use crate::config::{ms, Config, TransportConfig};
 use crate::forward::{DialPolicy, Forward};
 use crate::session::{self, Role, SessionConfig};
 use crate::transport::http::{transport_router, ServerTransport};
@@ -30,11 +33,12 @@ pub async fn run(args: ServeArgs) -> Result<()> {
 
     let base = normalize_base(&args.base_path);
     let telemetry = tuning.telemetry.clone();
+    let link = tuning.transport.clone();
     let cfg = SessionConfig::new(our_key, peer_pub, forwards.clone(), policy.clone(), tuning);
     let metrics = cfg.metrics.clone();
     let app = router(&base, cfg);
 
-    let listener = tokio::net::TcpListener::bind(&args.listen)
+    let listener = TcpListener::bind(&args.listen)
         .await
         .with_context(|| format!("bind {}", args.listen))?;
 
@@ -55,9 +59,20 @@ pub async fn run(args: ServeArgs) -> Result<()> {
     log_dial_policy(&policy);
 
     tokio::select! {
-        r = axum::serve(listener, app) => r.context("axum serve"),
+        r = listen(listener, app, &link) => r.context("axum serve"),
         never = metrics.log_periodically(&telemetry) => match never {},
     }
+}
+
+/// Serves `app` on `listener`, each accepted socket set up per `cfg`.
+pub async fn listen(listener: TcpListener, app: Router, cfg: &TransportConfig) -> io::Result<()> {
+    let nodelay = cfg.tcp_nodelay;
+    let listener = listener.tap_io(move |tcp: &mut TcpStream| {
+        if let Err(e) = tcp.set_nodelay(nodelay) {
+            tracing::warn!("set TCP_NODELAY on an accepted socket: {e}");
+        }
+    });
+    axum::serve(listener, app).await
 }
 
 /// Trim a trailing slash; "/" becomes "" (mount routes at the root).

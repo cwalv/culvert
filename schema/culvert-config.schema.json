@@ -10,6 +10,7 @@
       "default": {
         "setup_timeout_ms": 10000,
         "max_message_bytes": 131072,
+        "tcp_nodelay": true,
         "ws": {
           "ping_interval_ms": 4000,
           "close_grace_ms": 2000,
@@ -62,6 +63,7 @@
     "forward": {
       "$ref": "#/$defs/ForwardConfig",
       "default": {
+        "tcp_nodelay": true,
         "probe": {
           "enabled": true,
           "idle_ms": 60000,
@@ -96,6 +98,11 @@
           "minimum": 0,
           "description": "Largest message accepted from the peer, in bytes: one WebSocket message, or one `/push` body. Enforced before the peer authenticates. Must hold one Noise message and its framing. Default: 131072. Each side may set its own value.",
           "default": 131072
+        },
+        "tcp_nodelay": {
+          "type": "boolean",
+          "description": "Set `TCP_NODELAY` on the link's sockets: the ws client's socket (and its proxy `CONNECT`), the sse client's HTTP connections and every socket the server accepts. Without it a small frame written behind another waits for the peer's delayed ACK (~40 ms). Default: true. Each side may set its own value.",
+          "default": true
         },
         "ws": {
           "$ref": "#/$defs/WsConfig",
@@ -325,6 +332,11 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "tcp_nodelay": {
+          "type": "boolean",
+          "description": "Set `TCP_NODELAY` on forwarded `tcp:` sockets, both those a forward listener accepts and those dialed for the peer. Default: true. Each side may set its own value.",
+          "default": true
+        },
         "probe": {
           "$ref": "#/$defs/ProbeConfig",
           "default": {

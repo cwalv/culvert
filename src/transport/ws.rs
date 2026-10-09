@@ -54,7 +54,7 @@ use tokio_tungstenite::{client_async_with_config, WebSocketStream};
 use url::Url;
 
 use super::{ChannelSink, ChannelSource, Owner, Transport, TransportSink, TransportSource};
-use crate::config::{ms, Config, WsConfig};
+use crate::config::{ms, Config, TransportConfig, WsConfig};
 
 /// Runs a socket's writer and reader until both finish, or until
 /// `close_grace` after `released` fires, then drops the socket.
@@ -126,7 +126,7 @@ impl WsClientTransport {
         let limit = ms(cfg.transport.setup_timeout_ms);
         let ws_url = ws_url(base_url)?;
         let setup = async {
-            let stream = dial_stream(&ws_url, &cfg.transport.ws).await?;
+            let stream = dial_stream(&ws_url, &cfg.transport).await?;
             let limits = message_limits(cfg.transport.max_message_bytes);
             let (ws, _response) = client_async_with_config(ws_url.as_str(), stream, Some(limits))
                 .await
@@ -258,7 +258,7 @@ fn ws_url(base_url: &str) -> Result<Url> {
 /// Establish the raw stream `ws_url` will run its handshake over: a plain TCP
 /// socket for `ws://`, or a TLS stream (direct or through an HTTP `CONNECT`
 /// proxy) for `wss://`.
-async fn dial_stream(ws_url: &Url, cfg: &WsConfig) -> Result<Box<dyn AsyncStream>> {
+async fn dial_stream(ws_url: &Url, cfg: &TransportConfig) -> Result<Box<dyn AsyncStream>> {
     let tls = ws_url.scheme() == "wss";
     let host = ws_url
         .host_str()
@@ -276,13 +276,15 @@ async fn dial_stream(ws_url: &Url, cfg: &WsConfig) -> Result<Box<dyn AsyncStream
 
     let tcp = match proxy {
         Some(proxy_url) => {
-            let max_header = cfg.proxy_connect_max_header_bytes as usize;
+            let max_header = cfg.ws.proxy_connect_max_header_bytes as usize;
             connect_via_proxy(&proxy_url, &host, port, max_header).await?
         }
         None => TcpStream::connect((host.as_str(), port))
             .await
             .with_context(|| format!("TCP connect {host}:{port}"))?,
     };
+    tcp.set_nodelay(cfg.tcp_nodelay)
+        .context("set TCP_NODELAY")?;
 
     if !tls {
         return Ok(Box::new(tcp));
