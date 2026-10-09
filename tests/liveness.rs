@@ -756,6 +756,71 @@ async fn second_session_from_same_key_takes_over() {
     .expect("test timed out");
 }
 
+/// Connections that never authenticate (no handshake over /ws or /poll, or
+/// a handshake with the wrong key) end without touching the live session.
+#[tokio::test]
+async fn unauthenticated_connections_do_not_take_over() {
+    timeout(TEST_TIMEOUT, async {
+        let fx = Fixture::new("no-takeover");
+        let echo = fx.path("echo.sock");
+        let server_side = fx.path("server-side.sock");
+        let _echo_ended = echo_server(&echo);
+        let mut cfg = fx.server_cfg(vec![unix_forward(&server_side, &echo)], &[]);
+        cfg.handshake_timeout = Duration::from_secs(1);
+        let server = spawn_server(cfg).await;
+        let url = format!("http://{server}");
+
+        let client = spawn_client(url.clone(), Kind::Ws, fx.client_cfg(vec![], &[&echo]));
+        let mut conn = connect_unix(&server_side).await;
+        assert_echo(&mut conn, b"before the intruders").await;
+
+        let (mut mute_ws, _) = tokio_tungstenite::connect_async(format!("ws://{server}/ws"))
+            .await
+            .unwrap();
+        let mute_poll = reqwest::get(format!("{url}/poll?sid=intruder&ack=0"))
+            .await
+            .unwrap();
+        assert!(mute_poll.status().is_success());
+        let mut mute_poll = mute_poll.bytes_stream();
+        let impostor = keys::generate().unwrap();
+        let t = WsClientTransport::connect(&url).await.unwrap();
+        let mut wrong_key = SecureChannel::initiator(
+            Box::new(t),
+            &impostor.private,
+            &fx.server.public,
+            mux::HELLO,
+        )
+        .await
+        .unwrap();
+
+        timeout(BOUND, async {
+            while let Ok(Some(_)) = wrong_key.recv().await {}
+        })
+        .await
+        .expect("wrong-key session still open");
+        timeout(BOUND, async {
+            while let Some(Ok(msg)) = mute_ws.next().await {
+                if msg.is_close() {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("mute /ws still open");
+        timeout(BOUND, async {
+            while let Some(Ok(_)) = mute_poll.next().await {}
+        })
+        .await
+        .expect("mute /poll still open");
+
+        assert_echo(&mut conn, b"after the intruders").await;
+        assert!(!client.is_finished(), "an intruder ended the live session");
+        client.abort();
+    })
+    .await
+    .expect("test timed out");
+}
+
 // ---------------------------------------------------------------------------
 // 4. SSE resume against a restarted server
 // ---------------------------------------------------------------------------
