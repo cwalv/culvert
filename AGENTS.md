@@ -157,6 +157,15 @@ cell, a missing per-side CPU column or a serve/connect pid mix-up; the
 example's own unit tests (`[[example]] test = true`) cover the report math and
 the body check.
 
+After `TCP_NODELAY`, byte-string payloads and advertised windows (24f8211
+against 3468d22, `examples/bench` runs of each build by `--bin`,
+interleaved, loopback):
+ws echo p50 82 ms -> 0.21 ms; ws tunnel start to first byte 90 -> 8.6 ms;
+100 MB over ws 110-123 -> 300-312 MB/s at 0.77 against 1.6 CPU-s per 100 MB;
+16 parallel 10 MB GETs over ws 170 -> 530 MB/s; 100 MB over sse 81-83 ->
+186-287 MB/s, and 16 parallel over sse pass 5 of 5 at 303 MB/s; at 40 ms RTT
+a 10 MB ws GET runs at 43 MB/s (from 4.7).
+
 Baseline at 211caf6 (24-core host, 5 reps), the numbers a change should move:
 - **ws Nagle stall**: 200 B echo p50 82 ms over ws (sse 0.42 ms, chisel
   0.22 ms); a 1 B GET 41 ms; ws tunnel start to first byte 90 ms. No socket
@@ -237,14 +246,25 @@ Baseline at 211caf6 (24-core host, 5 reps), the numbers a change should move:
    One Noise message ≈ 65519 plaintext bytes max.
 3. **Mux** (`src/proto.rs` frames; `src/mux.rs`) — many logical streams over one
    secure channel. Frames: `Open{id,dial}`, `Data{id,bytes}`, `Credit{id,bytes}`,
-   `Close{id,error}`, `Ping`; `postcard`-encoded, one frame per Noise message.
-   `mux.max_chunk_bytes` = 16 KiB per Data payload; `mux.initial_credit_bytes`
-   = 256 KiB send window. Both are limits the sender sets for itself: the
-   receiver accepts any `Data` that fits one Noise message and returns credit
-   for what it drains, so the peers' values need not match.
-   **Credit-based backpressure is required**: a sender may only send up to its
-   remaining credit; the receiver replenishes with `Credit` as it drains bytes to
-   its local socket. Stream handles are `AsyncRead + AsyncWrite` so the
+   `Close{id,error}`, `Ping`; `postcard`-encoded (payloads as byte strings,
+   which encode exactly as a sequence of `u8`), one frame per Noise message.
+   `mux.max_chunk_bytes` = 16 KiB per Data payload, a limit the sender sets
+   for itself: the receiver accepts any `Data` that fits one Noise message.
+   **Credit-based backpressure is required**: each side advertises its
+   per-stream receive window in its handshake record (`window`:
+   `mux.receive_window_bytes` = 2 MiB over ws, `transport.sse.receive_window_bytes`
+   = 256 KiB over sse, where a larger one lets parallel downloads overrun the
+   `/push` queue), and a stream's sender may only send up to the receiver's
+   window ahead of its credit, taking whatever credit there is at once. The
+   receiver holds at most its window per stream (more fails the stream) and
+   returns `Credit` once `mux.credit_batch_bytes` (48 KiB) are drained to the
+   local socket or more than half the window is outstanding. A peer that
+   advertises no window (every build before the field) keeps the old
+   contract: it is sent `mux.unadvertised_window_bytes` (256 KiB), credited on
+   every read, and not bounded. Forwarded connections copy through
+   `forward.copy_buffer_bytes` (64 KiB) buffers, and every TCP socket a
+   session opens or accepts sets `TCP_NODELAY` (`transport.tcp_nodelay`,
+   `forward.tcp_nodelay`). Stream handles are `AsyncRead + AsyncWrite` so the
    forwarder can `tokio::io::copy_bidirectional`.
 
    **Liveness** (`config::MuxConfig`): each side sends `Ping` every 4 s and says
@@ -269,7 +289,8 @@ Baseline at 211caf6 (24-core host, 5 reps), the numbers a change should move:
 **Handshake payload** (`src/hello.rs`): each side's Noise handshake payload
 (msg2 from the responder, msg3 from the initiator, read only from an
 authenticated peer) is a capability byte (bit 0: liveness) followed by a
-JSON record `{protocol, build, transport}`. Readers ignore fields they do
+JSON record `{protocol, build, transport, window}` (`window`, the sender's
+per-stream receive window, is absent from builds before it). Readers ignore fields they do
 not know, so a later change adds a field (with a default) without a
 protocol bump; anything an older reader would misread is a `hello::PROTOCOL` bump.
 A reader compares `protocol` before it reads the rest of the record, so
@@ -330,15 +351,17 @@ add a key.
   `serde_path_to_error`). `Config::validate` holds the semantic checks, each
   error naming every key involved (e.g. `mux.dead_peer_timeout_ms` must exceed
   2 x `mux.keepalive_interval_ms`; `reliable.max_unacked_bytes` must hold one
-  encrypted `mux.initial_credit_bytes` window). Warnings: a keepalive at or
-  above the proxy's ~10 s cutoff, a resend buffer below four windows, and a
-  peer-coupled value a peer on the defaults cannot meet.
+  encrypted `mux.unadvertised_window_bytes` window). Warnings: a keepalive at or
+  above the proxy's ~10 s cutoff, a resend buffer below four windows of a
+  peer on the defaults, and a peer-coupled value a peer on the defaults
+  cannot meet.
 - **Peer coupling.** No key has to be equal on both ends, but some are
-  constrained by the peer's values, and nothing on the wire carries or checks
-  them yet (the handshake carries the protocol and build only): this side's `mux.keepalive_interval_ms` must stay under half the
+  constrained by the peer's values. The handshake carries the receive window
+  (the peer sends against it); nothing else is carried or checked: this side's `mux.keepalive_interval_ms` must stay under half the
   peer's `mux.dead_peer_timeout_ms` (and vice versa), and the server's
   `reliable.session_grace_ms` must exceed the client's
-  `reliable.redial_backoff_max_ms`. The schema states each such constraint
+  `reliable.redial_backoff_max_ms`, and `reliable.max_unacked_bytes` should
+  hold several of the peer's receive windows. The schema states each such constraint
   (`x-culvert-peer-coupled`); every other key says each side may set its own.
 - **Schema.** `schema/culvert-config.schema.json` is generated from the Rust
   types by `schemars`: each key's doc comment, its default and its peer
@@ -355,9 +378,9 @@ add a key.
 ## Milestone status
 
 All milestones through 0.3.0 and the liveness work landed. `cargo build` +
-`cargo test` (123 tests) + `cargo clippy --all-targets` are clean, and a live
+`cargo test` + `cargo clippy --all-targets` are clean, and a live
 loopback — real `serve` + `connect` over localhost, forwarding a Unix socket to
-an echo server, 300 KiB (> the initial credit) — round-trips byte-intact.
+an echo server, 300 KiB (> the sse receive window) — round-trips byte-intact.
 
 - **M1** — scaffold, `keygen`, Noise secure-channel core.
 - **M2** — HTTP SSE/POST transport; Noise runs end-to-end over real HTTP.
@@ -384,9 +407,12 @@ an echo server, 300 KiB (> the initial credit) — round-trips byte-intact.
   drives the real stack through the fault proxy (see Test tools).
 
 Known gaps before production-hardening (none block a first real run):
-- **Chatty credit** (one `Credit` per read delivery) and **cooperative flow
-  control** (a peer ignoring credit could grow the unbounded inbound buffer —
-  acceptable since both ends are our own mutually-authenticated code).
+- **Flow control toward older builds** stays as it was: a peer that
+  advertises no window is credited on every read and its inbound queue is
+  not bounded (it never read our window, so it cannot be held to it).
+- **Memory grows with the window**: a stream can hold a window in the
+  receiver's queue and another in the sender's frame queue, so 16 saturated
+  ws streams peak at ~60 MB RSS per process (15 MB with 256 KiB windows).
 - **Dead-peer detection needs both ends current**: pre-liveness builds (up to
   13a38ed, including the cell's b394fb3 client) send no liveness bit and no mux
   `Ping`, so neither side arms a deadline against them. Mixed versions keep

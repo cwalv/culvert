@@ -47,7 +47,8 @@ other procs ──▶ /tmp/x.sock      [culvert serve]      this box, behind ngi
    a build mismatch warned; `GET <base>/version` and `culvert --version` say
    the same. *[M1 ✓]*
 3. **Mux** — per-stream `Open / Data / Credit / Close` with credit-based
-   backpressure, plus a `Ping` both ways every 4s: a peer that announced it in
+   backpressure against the receive window each side advertises in its
+   handshake (2 MiB over ws, 256 KiB over sse), plus a `Ping` both ways every 4s: a peer that announced it in
    the handshake and then falls silent for 12s is declared dead, and every
    forwarded connection is closed. *[M3]*
 4. **Forwarder** — binds listeners, maps each connection to a stream, dials the
@@ -161,9 +162,9 @@ HTTP transport kept as a fallback for proxies that only tolerate plain HTTP.
 Integration tests drive a client-side Unix socket through the real transport
 + Noise + mux + forwarder to a server-side echo Unix socket and back
 (exercising credit replenishment on a payload several times
-the initial credit window), a full-duplex bulk transfer over a real WebSocket crossing
+the receive window), a full-duplex bulk transfer over a real WebSocket crossing
 the credit window in both directions at once, and `auto` transport fallback
-to SSE/POST when the WS route is unreachable. `cargo test` (123 tests) covers
+to SSE/POST when the WS route is unreachable. `cargo test` covers
 the crypto spine, both transports, reconnect/resume for the HTTP transport,
 the mux (including concurrent streams and backpressure), the forward-spec
 parser, and these end-to-end paths.
