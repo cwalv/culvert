@@ -33,14 +33,14 @@
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
@@ -50,6 +50,10 @@ use crate::config::{ms, ReliableConfig};
 // ---------------------------------------------------------------------------
 // Wire segment
 // ---------------------------------------------------------------------------
+
+/// Worst-case bytes a `Data` segment's encoding adds to its payload: the
+/// variant tag, two `u64` varints and a length varint for one Noise message.
+pub const SEGMENT_OVERHEAD: usize = 1 + 10 + 10 + 3;
 
 /// One reliability-layer unit on the wire (below Noise, above the raw link).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -429,6 +433,9 @@ async fn client_pump(
 pub struct ServerTransport {
     outbound_tx: mpsc::Sender<Vec<u8>>,
     deliver_rx: mpsc::Receiver<Vec<u8>>,
+    /// Counts this session against the unauthenticated-session cap until the
+    /// peer authenticates or the session ends.
+    unauthenticated: Option<OwnedSemaphorePermit>,
 }
 
 #[async_trait]
@@ -448,15 +455,21 @@ impl Transport for ServerTransport {
         let ServerTransport {
             outbound_tx,
             deliver_rx,
+            unauthenticated,
         } = *self;
+        let owner = unauthenticated.map(|permit| Arc::new(permit) as super::Owner);
         (
-            Box::new(ChannelSink::new(outbound_tx, None)),
-            Box::new(ChannelSource::new(deliver_rx, None)),
+            Box::new(ChannelSink::new(outbound_tx, owner.clone())),
+            Box::new(ChannelSource::new(deliver_rx, owner)),
         )
     }
 
     fn name(&self) -> &'static str {
         "sse"
+    }
+
+    fn authenticated(&mut self) {
+        self.unauthenticated = None;
     }
 }
 
@@ -489,6 +502,19 @@ pub struct SessionRegistry {
     cfg: ReliableConfig,
     handler: Arc<Handler>,
     sessions: Arc<StdMutex<HashMap<String, SessionHandle>>>,
+    /// One permit per session whose peer has not authenticated yet.
+    unauthenticated: Arc<Semaphore>,
+    max_unauthenticated: u32,
+    refusing: AtomicBool,
+}
+
+/// Why a `/poll` cannot attach.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// A resume of a session this server does not hold.
+    Gone,
+    /// A new session while the unauthenticated-session cap is reached.
+    Busy,
 }
 
 /// What a `/poll` handler needs to build its SSE response.
@@ -514,7 +540,13 @@ impl Drop for DetachGuard {
 }
 
 impl SessionRegistry {
-    pub fn new<F, Fut>(cfg: ReliableConfig, handler: F) -> Arc<SessionRegistry>
+    /// At most `max_unauthenticated` sessions may await their peer's
+    /// authentication at once.
+    pub fn new<F, Fut>(
+        cfg: ReliableConfig,
+        max_unauthenticated: u32,
+        handler: F,
+    ) -> Arc<SessionRegistry>
     where
         F: Fn(ServerTransport) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = ()> + Send + 'static,
@@ -525,13 +557,15 @@ impl SessionRegistry {
                 Box::pin(handler(t)) as Pin<Box<dyn Future<Output = ()> + Send>>
             }),
             sessions: Arc::new(StdMutex::new(HashMap::new())),
+            unauthenticated: Arc::new(Semaphore::new(max_unauthenticated as usize)),
+            max_unauthenticated,
+            refusing: AtomicBool::new(false),
         })
     }
 
     /// Handle a `GET /poll?sid&ack`: create the session if new, then attach a
-    /// fresh SSE sink and hand back the receiver to stream. `None` for a
-    /// resume (`ack > 0`) of a session that no longer exists.
-    pub fn attach(self: &Arc<Self>, sid: &str, ack: u64) -> Option<Attachment> {
+    /// fresh SSE sink and hand back the receiver to stream.
+    pub fn attach(self: &Arc<Self>, sid: &str, ack: u64) -> Result<Attachment, Refusal> {
         let mut sessions = self.sessions.lock().unwrap();
         // Drop a session whose pump has already exited (expired/hard-closed).
         if let Some(h) = sessions.get(sid) {
@@ -541,9 +575,20 @@ impl SessionRegistry {
         }
         if !sessions.contains_key(sid) {
             if ack > 0 {
-                return None;
+                return Err(Refusal::Gone);
             }
-            let handle = self.spawn_session(sid.to_string());
+            let Ok(permit) = self.unauthenticated.clone().try_acquire_owned() else {
+                if !self.refusing.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        "refusing new /poll sessions: {} are awaiting authentication \
+                         (transport.sse.max_unauthenticated_sessions)",
+                        self.max_unauthenticated
+                    );
+                }
+                return Err(Refusal::Busy);
+            };
+            self.refusing.store(false, Ordering::Relaxed);
+            let handle = self.spawn_session(sid.to_string(), permit);
             sessions.insert(sid.to_string(), handle);
         }
         let handle = sessions.get(sid).unwrap();
@@ -558,7 +603,7 @@ impl SessionRegistry {
             poll_tx: handle.poll_tx.clone(),
             generation,
         };
-        Some(Attachment { sink_rx, guard })
+        Ok(Attachment { sink_rx, guard })
     }
 
     /// Handle a `POST /push?sid`: feed the body (an encoded segment) to the
@@ -583,7 +628,7 @@ impl SessionRegistry {
         }
     }
 
-    fn spawn_session(self: &Arc<Self>, sid: String) -> SessionHandle {
+    fn spawn_session(self: &Arc<Self>, sid: String, permit: OwnedSemaphorePermit) -> SessionHandle {
         let cap = self.cfg.channel_capacity as usize;
         let (poll_tx, poll_rx) = mpsc::channel::<PollEvent>(cap);
         let (segin_tx, segin_rx) = mpsc::channel::<Vec<u8>>(cap);
@@ -593,6 +638,7 @@ impl SessionRegistry {
         let transport = ServerTransport {
             outbound_tx,
             deliver_rx,
+            unauthenticated: Some(permit),
         };
         let handler = (self.handler)(transport);
         let handler = tokio::spawn(handler);

@@ -14,13 +14,14 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::oneshot;
 
+use culvert::cli::TransportKind;
 use culvert::config::{Config, MuxConfig};
+use culvert::connect;
 use culvert::keys;
 use culvert::mux::{Mux, Stream};
 use culvert::secure::SecureChannel;
-use culvert::transport::http::{transport_router, HttpClientTransport, ServerTransport};
+use culvert::transport::http::{transport_router, ServerTransport};
 use culvert::transport::ws::{ws_router, WsClientTransport, WsServerTransport};
-use culvert::transport::Transport;
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -120,7 +121,7 @@ async fn bulk_bidirectional_transfer_over_ws() {
 /// `connect --transport auto` tries WS first; when the WS route is
 /// unreachable (here: a server that only exposes `/poll`+`/push`, i.e. a `GET
 /// /ws` 404s and the handshake never upgrades) it falls back to SSE/POST and
-/// the session still completes. Mirrors the negotiation logic in `connect::run`.
+/// the session still completes.
 #[tokio::test]
 async fn auto_transport_falls_back_to_sse_when_ws_unreachable() {
     tokio::time::timeout(TEST_TIMEOUT, async {
@@ -150,16 +151,10 @@ async fn auto_transport_falls_back_to_sse_when_ws_unreachable() {
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         let base = format!("http://{addr}");
 
-        // The same negotiation `connect::run` performs for `--transport auto`.
-        let transport: Box<dyn Transport> =
-            match WsClientTransport::connect(&base, &Config::DEFAULT).await {
-                Ok(t) => Box::new(t),
-                Err(_) => Box::new(
-                    HttpClientTransport::connect(&base, &Config::DEFAULT)
-                        .await
-                        .expect("sse fallback connect"),
-                ),
-            };
+        let transport = connect::dial(&base, TransportKind::Auto, &Config::DEFAULT)
+            .await
+            .expect("sse fallback connect");
+        assert_eq!(transport.name(), "sse");
 
         let mut chan =
             SecureChannel::initiator(transport, &client_kp.private, &server_kp.public, &[])

@@ -28,6 +28,9 @@ pub trait Transport: Send {
     fn split(self: Box<Self>) -> (Box<dyn TransportSink>, Box<dyn TransportSource>);
     /// What the peer is told this session runs over.
     fn name(&self) -> &'static str;
+    /// The peer has proved its key: release what is held only for
+    /// unauthenticated peers.
+    fn authenticated(&mut self) {}
 }
 
 /// The send half of a split [`Transport`].

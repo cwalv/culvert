@@ -15,7 +15,7 @@ use std::time::Duration;
 use anyhow::{bail, Result};
 use async_trait::async_trait;
 
-use culvert::config::{Config, MuxConfig, ReliableConfig};
+use culvert::config::{Config, MuxConfig, ReliableConfig, SseConfig};
 use culvert::keys;
 use culvert::mux::Mux;
 use culvert::secure::SecureChannel;
@@ -30,6 +30,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, Notify};
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(20);
+
+const MAX_UNAUTHENTICATED: u32 = SseConfig::DEFAULT.max_unauthenticated_sessions;
 
 // ---------------------------------------------------------------------------
 // In-memory severable link, wired to the real SessionRegistry
@@ -73,7 +75,7 @@ impl MemDialer {
 #[async_trait]
 impl Dialer for MemDialer {
     async fn dial(&self, ack: u64) -> Result<(Box<dyn LinkSink>, Box<dyn LinkSource>)> {
-        let attachment = self.registry.attach(&self.sid, ack).ok_or(SessionGone)?;
+        let attachment = self.registry.attach(&self.sid, ack).map_err(|_| SessionGone)?;
         let ctl = Arc::new(ConnCtl {
             severed: AtomicBool::new(false),
             notify: Notify::new(),
@@ -152,7 +154,7 @@ async fn secure_stream_survives_reconnect() {
 
     // Server session: Noise responder that echoes each message with a counter
     // prefix so duplicates or reordering would be detectable.
-    let registry = SessionRegistry::new(ReliableConfig::DEFAULT, move |t: ServerTransport| {
+    let registry = SessionRegistry::new(ReliableConfig::DEFAULT, MAX_UNAUTHENTICATED, move |t: ServerTransport| {
         let server_priv = server_priv.clone();
         let client_pub = client_pub.clone();
         async move {
@@ -218,7 +220,7 @@ async fn mux_byte_stream_survives_reconnect() {
     let client_pub = client_kp.public.clone();
 
     // Server: Noise responder + mux; echo every accepted stream.
-    let registry = SessionRegistry::new(ReliableConfig::DEFAULT, move |t: ServerTransport| {
+    let registry = SessionRegistry::new(ReliableConfig::DEFAULT, MAX_UNAUTHENTICATED, move |t: ServerTransport| {
         let server_priv = server_priv.clone();
         let client_pub = client_pub.clone();
         async move {
@@ -385,7 +387,7 @@ async fn http_path_survives_reconnect() {
 
     let base = format!("http://{addr}");
     let dialer = Arc::new(SeverableDialer {
-        inner: Arc::new(HttpDialer::new(&base).unwrap()),
+        inner: Arc::new(HttpDialer::new(&base, &Config::DEFAULT).unwrap()),
         current: Arc::new(Mutex::new(None)),
     });
     let severer = dialer.clone();
@@ -427,7 +429,7 @@ async fn idle_session_expires_after_grace() {
         session_grace_ms: 300,
         ..ReliableConfig::DEFAULT
     };
-    let registry = SessionRegistry::new(cfg, move |mut t: ServerTransport| async move {
+    let registry = SessionRegistry::new(cfg, MAX_UNAUTHENTICATED, move |mut t: ServerTransport| async move {
         // Keep the session alive until the pump signals EOF (expiry teardown).
         while let Ok(Some(_)) = t.recv().await {}
     });
@@ -458,7 +460,7 @@ async fn idle_session_expires_after_grace() {
 async fn stalled_sse_stream_does_not_wedge_the_server_session() {
     tokio::time::timeout(TEST_TIMEOUT, async {
         let (got_tx, mut got_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let registry = SessionRegistry::new(ReliableConfig::DEFAULT, move |t: ServerTransport| {
+        let registry = SessionRegistry::new(ReliableConfig::DEFAULT, MAX_UNAUTHENTICATED, move |t: ServerTransport| {
             let got_tx = got_tx.clone();
             async move {
                 let (mut sink, mut source) = Box::new(t).split();

@@ -48,8 +48,9 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 use tokio_rustls::TlsConnector;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{client_async, WebSocketStream};
+use tokio_tungstenite::{client_async_with_config, WebSocketStream};
 use url::Url;
 
 use super::{ChannelSink, ChannelSource, Owner, Transport, TransportSink, TransportSource};
@@ -120,15 +121,22 @@ impl WsClientTransport {
     /// Connect to `<base_url>/ws`, swapping the scheme to `ws`/`wss`. Honors
     /// `https_proxy`/`http_proxy` via an HTTP `CONNECT` tunnel and the cell CA
     /// bundle (`SSL_CERT_FILE`/`CURL_CA_BUNDLE`/`REQUESTS_CA_BUNDLE`) for the
-    /// TLS leg.
+    /// TLS leg. The whole setup is bounded by `transport.setup_timeout_ms`.
     pub async fn connect(base_url: &str, cfg: &Config) -> Result<Self> {
-        let cfg = &cfg.transport.ws;
+        let limit = ms(cfg.transport.setup_timeout_ms);
         let ws_url = ws_url(base_url)?;
-        let stream = dial_stream(&ws_url, cfg).await?;
-        let (ws, _response) = client_async(ws_url.as_str(), stream)
+        let setup = async {
+            let stream = dial_stream(&ws_url, &cfg.transport.ws).await?;
+            let limits = message_limits(cfg.transport.max_message_bytes);
+            let (ws, _response) = client_async_with_config(ws_url.as_str(), stream, Some(limits))
+                .await
+                .context("websocket handshake")?;
+            anyhow::Ok(ws)
+        };
+        let ws = tokio::time::timeout(limit, setup)
             .await
-            .context("websocket handshake")?;
-        Ok(Self::from_stream(ws, cfg))
+            .map_err(|_| anyhow!("ws setup timed out after {limit:?}"))??;
+        Ok(Self::from_stream(ws, &cfg.transport.ws))
     }
 
     fn from_stream<S>(ws: WebSocketStream<S>, cfg: &WsConfig) -> Self
@@ -221,6 +229,14 @@ async fn client_writer<S>(
             }
         }
     }
+}
+
+/// A peer message or frame larger than `max_bytes` fails the socket.
+fn message_limits(max_bytes: u32) -> WebSocketConfig {
+    let max = Some(max_bytes as usize);
+    WebSocketConfig::default()
+        .max_message_size(max)
+        .max_frame_size(max)
 }
 
 /// Rewrite `base_url`'s scheme (`http`/`https` -> `ws`/`wss`) and append
@@ -374,6 +390,7 @@ where
     F: Fn(WsServerTransport) -> Fut + Clone + Send + Sync + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
+    let max_message = cfg.transport.max_message_bytes as usize;
     let cfg = Arc::new(cfg.transport.ws.clone());
     Router::new().route(
         "/ws",
@@ -382,6 +399,8 @@ where
             let cfg = cfg.clone();
             async move {
                 upgrade
+                    .max_message_size(max_message)
+                    .max_frame_size(max_message)
                     .on_upgrade(move |socket| handler(WsServerTransport::from_socket(socket, &cfg)))
             }
         }),
@@ -471,6 +490,7 @@ mod tests {
     use super::*;
     use crate::keys;
     use crate::secure::SecureChannel;
+    use tokio_tungstenite::client_async;
 
     #[tokio::test]
     async fn noise_handshake_and_echo_over_ws() {
@@ -568,5 +588,65 @@ mod tests {
         let tcp = TcpStream::connect(addr).await.unwrap();
         let (frozen, _) = client_async(format!("ws://{addr}/ws"), tcp).await.unwrap();
         expect_tcp_closed(frozen.get_ref(), close_grace() + Duration::from_secs(3)).await;
+    }
+
+    async fn serve(router: Router) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        addr
+    }
+
+    const BOUND: Duration = Duration::from_secs(5);
+
+    #[tokio::test]
+    async fn server_takes_a_full_noise_message_and_refuses_a_larger_one() {
+        let (got_tx, mut got_rx) = mpsc::unbounded_channel::<Option<usize>>();
+        let router = ws_router(&Config::DEFAULT, move |mut t: WsServerTransport| {
+            let got_tx = got_tx.clone();
+            async move {
+                while let Ok(Some(msg)) = t.recv().await {
+                    let _ = got_tx.send(Some(msg.len()));
+                }
+                let _ = got_tx.send(None);
+            }
+        });
+        let addr = serve(router).await;
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+            .await
+            .unwrap();
+        let noise_max = crate::secure::NOISE_MSG_MAX;
+        ws.send(Message::Binary(vec![0; noise_max].into()))
+            .await
+            .unwrap();
+        let got = tokio::time::timeout(BOUND, got_rx.recv()).await.unwrap();
+        assert_eq!(got, Some(Some(noise_max)));
+
+        let too_big = Config::DEFAULT.transport.max_message_bytes as usize + 1;
+        let _ = ws.send(Message::Binary(vec![0; too_big].into())).await;
+        let got = tokio::time::timeout(BOUND, got_rx.recv()).await.unwrap();
+        assert_eq!(got, Some(None), "an oversized message was delivered");
+    }
+
+    #[tokio::test]
+    async fn client_refuses_a_message_larger_than_the_limit() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let too_big = Config::DEFAULT.transport.max_message_bytes as usize + 1;
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let _ = ws.send(Message::Binary(vec![0; too_big].into())).await;
+            ws
+        });
+        let mut client = WsClientTransport::connect(&format!("http://{addr}"), &Config::DEFAULT)
+            .await
+            .unwrap();
+        let got = tokio::time::timeout(BOUND, client.recv()).await.unwrap();
+        assert!(
+            matches!(got, Ok(None)),
+            "an oversized message was delivered"
+        );
+        drop(server);
     }
 }

@@ -16,10 +16,12 @@
 use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::sync::Arc;
+use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use axum::body::Bytes;
+use axum::extract::DefaultBodyLimit;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -30,7 +32,8 @@ use base64::Engine;
 use futures::stream::{Stream, StreamExt};
 
 use super::reliable::{
-    ClientTransport, Dialer, LinkSink, LinkSource, PushResult, SessionGone, SessionRegistry,
+    ClientTransport, Dialer, LinkSink, LinkSource, PushResult, Refusal, SessionGone,
+    SessionRegistry,
 };
 use super::{Transport, TransportSink, TransportSource};
 use crate::config::{ms, Config};
@@ -68,7 +71,7 @@ impl HttpClientTransport {
     }
 
     pub async fn connect(base_url: &str, cfg: &Config) -> Result<Self> {
-        Self::over_dialer(Arc::new(HttpDialer::new(base_url)?), cfg).await
+        Self::over_dialer(Arc::new(HttpDialer::new(base_url, cfg)?), cfg).await
     }
 
     /// Build a client over an arbitrary [`Dialer`] (the HTTP one, or a test
@@ -104,15 +107,18 @@ pub struct HttpDialer {
     http: reqwest::Client,
     base: String,
     sid: String,
+    setup_timeout: Duration,
 }
 
 impl HttpDialer {
-    /// Build a dialer for `base_url` with a fresh random `sid`.
-    pub fn new(base_url: &str) -> Result<Self> {
+    /// Build a dialer for `base_url` with a fresh random `sid`. Each `/poll`
+    /// must answer within `transport.setup_timeout_ms`.
+    pub fn new(base_url: &str, cfg: &Config) -> Result<Self> {
         Ok(HttpDialer {
             http: HttpClientTransport::build_client()?,
             base: base_url.trim_end_matches('/').to_string(),
             sid: uuid::Uuid::new_v4().to_string(),
+            setup_timeout: ms(cfg.transport.setup_timeout_ms),
         })
     }
 }
@@ -122,7 +128,11 @@ impl Dialer for HttpDialer {
     async fn dial(&self, ack: u64) -> Result<(Box<dyn LinkSink>, Box<dyn LinkSource>)> {
         let poll_url = format!("{}/poll?sid={}&ack={}", self.base, self.sid, ack);
         let push_url = format!("{}/push?sid={}", self.base, self.sid);
-        let resp = self.http.get(&poll_url).send().await.context("GET /poll")?;
+        let limit = self.setup_timeout;
+        let resp = tokio::time::timeout(limit, self.http.get(&poll_url).send())
+            .await
+            .map_err(|_| anyhow!("GET /poll timed out after {limit:?}"))?
+            .context("GET /poll")?;
         if resp.status() == StatusCode::GONE {
             return Err(SessionGone.into());
         }
@@ -218,12 +228,17 @@ where
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
     let state = PollState {
-        registry: SessionRegistry::new(cfg.reliable.clone(), handler),
+        registry: SessionRegistry::new(
+            cfg.reliable.clone(),
+            cfg.transport.sse.max_unauthenticated_sessions,
+            handler,
+        ),
         keepalive_interval_ms: cfg.transport.sse.keepalive_interval_ms,
     };
+    let max_push = cfg.transport.max_message_bytes as usize;
     Router::new()
         .route("/poll", get(poll))
-        .route("/push", post(push))
+        .route("/push", post(push).layer(DefaultBodyLimit::max(max_push)))
         .with_state(Arc::new(state))
 }
 
@@ -248,10 +263,10 @@ async fn poll(
     State(state): State<Arc<PollState>>,
     Query(q): Query<PollQuery>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, StatusCode> {
-    let attachment = state
-        .registry
-        .attach(&q.sid, q.ack)
-        .ok_or(StatusCode::GONE)?;
+    let attachment = state.registry.attach(&q.sid, q.ack).map_err(|r| match r {
+        Refusal::Gone => StatusCode::GONE,
+        Refusal::Busy => StatusCode::SERVICE_UNAVAILABLE,
+    })?;
     let guard = attachment.guard; // dropped when the SSE stream is dropped
     let stream = tokio_stream::wrappers::ReceiverStream::new(attachment.sink_rx).map(move |seg| {
         // Hold the detach guard alive for the life of the stream.

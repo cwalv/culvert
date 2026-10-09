@@ -131,7 +131,7 @@ fn spawn_client(url: String, kind: Kind, cfg: SessionConfig) -> JoinHandle<anyho
             Kind::Ws => Box::new(WsClientTransport::connect(&url, &cfg.tuning).await?),
             Kind::Sse => Box::new(HttpClientTransport::connect(&url, &cfg.tuning).await?),
             Kind::SlowSse(delay) => {
-                let inner = HttpDialer::new(&url)?;
+                let inner = HttpDialer::new(&url, &cfg.tuning)?;
                 Box::new(
                     HttpClientTransport::over_dialer(
                         Arc::new(SlowPost { inner, delay }),

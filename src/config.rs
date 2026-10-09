@@ -23,6 +23,11 @@ const PROXY_SILENCE_CUTOFF_MS: u64 = 10_000;
 pub const MAX_CHUNK_LIMIT: u32 =
     (crate::secure::MAX_PLAINTEXT - crate::proto::DATA_FRAME_OVERHEAD) as u32;
 
+/// The smallest peer message limit that still admits every message: one Noise
+/// message, in a reliable segment on sse.
+const MIN_MESSAGE_BYTES: usize =
+    crate::secure::NOISE_MSG_MAX + crate::transport::reliable::SEGMENT_OVERHEAD;
+
 /// Schema key carrying the constraint a value has against the peer's config.
 const PEER_COUPLED: &str = "x-culvert-peer-coupled";
 
@@ -44,6 +49,16 @@ pub struct Config {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct TransportConfig {
+    /// Client only: deadline for setting up one transport, in milliseconds:
+    /// for ws the TCP connect, proxy `CONNECT`, TLS and WebSocket upgrade
+    /// together; for sse each `/poll` until its response headers, including
+    /// the redials that resume a session. `--transport auto` falls back to
+    /// sse once ws misses it.
+    pub setup_timeout_ms: u64,
+    /// Largest message accepted from the peer, in bytes: one WebSocket
+    /// message, or one `/push` body. Enforced before the peer authenticates.
+    /// Must hold one Noise message and its framing.
+    pub max_message_bytes: u32,
     pub ws: WsConfig,
     pub sse: SseConfig,
 }
@@ -84,11 +99,16 @@ pub struct SseConfig {
     /// idle `/poll` stream, in milliseconds. Must stay under the egress
     /// proxy's ~10 s silence cutoff.
     pub keepalive_interval_ms: u64,
+    /// Server only: how many `/poll` sessions may wait for their peer to
+    /// authenticate at once; a `/poll` that would start one more gets `503`.
+    /// Each lasts at most `session.handshake_timeout_ms` unauthenticated.
+    pub max_unauthenticated_sessions: u32,
 }
 
 impl SseConfig {
     pub const DEFAULT: SseConfig = SseConfig {
         keepalive_interval_ms: 8_000,
+        max_unauthenticated_sessions: 32,
     };
 }
 
@@ -171,8 +191,7 @@ impl MuxConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct SessionConfig {
-    /// Deadline for the Noise handshake, in milliseconds. The client also
-    /// bounds each transport dial by it.
+    /// Deadline for the Noise handshake, in milliseconds.
     pub handshake_timeout_ms: u64,
     /// Server only: how long a new session waits for the one it supersedes to
     /// release its listeners before binding its own, in milliseconds.
@@ -286,6 +305,8 @@ default_from_const!(
 
 impl TransportConfig {
     pub const DEFAULT: TransportConfig = TransportConfig {
+        setup_timeout_ms: 10_000,
+        max_message_bytes: 128 * 1024,
         ws: WsConfig::DEFAULT,
         sse: SseConfig::DEFAULT,
     };
@@ -345,11 +366,17 @@ impl Config {
                 errors.push(format!("{key} must be greater than 0"));
             }
         };
-        let ws = &self.transport.ws;
+        let tr = &self.transport;
+        let ws = &tr.ws;
         let rel = &self.reliable;
         let mux = &self.mux;
         let rc = &self.reconnect;
         let probe = &self.forward.probe;
+        positive("transport.setup_timeout_ms", tr.setup_timeout_ms);
+        positive(
+            "transport.sse.max_unauthenticated_sessions",
+            tr.sse.max_unauthenticated_sessions.into(),
+        );
         positive("transport.ws.ping_interval_ms", ws.ping_interval_ms);
         positive("transport.ws.channel_capacity", ws.channel_capacity.into());
         positive(
@@ -378,6 +405,12 @@ impl Config {
         positive("forward.probe.timeout_ms", probe.timeout_ms);
         positive("telemetry.interval_ms", self.telemetry.interval_ms);
 
+        if (tr.max_message_bytes as usize) < MIN_MESSAGE_BYTES {
+            errors.push(format!(
+                "transport.max_message_bytes ({}) must be at least {MIN_MESSAGE_BYTES} to hold one Noise message and its framing",
+                tr.max_message_bytes
+            ));
+        }
         if mux.dead_peer_timeout_ms <= mux.keepalive_interval_ms.saturating_mul(2) {
             errors.push(format!(
                 "mux.dead_peer_timeout_ms ({}) must exceed 2 x mux.keepalive_interval_ms ({})",
@@ -645,6 +678,16 @@ mod tests {
         let msg = format!("{:#}", cfg.validate().unwrap_err());
         assert!(msg.contains("mux.initial_credit_bytes"), "{msg}");
         assert!(msg.contains("mux.max_chunk_bytes"), "{msg}");
+    }
+
+    #[test]
+    fn a_message_limit_below_one_noise_message_is_rejected() {
+        let mut cfg = Config::default();
+        cfg.transport.max_message_bytes = crate::secure::NOISE_MSG_MAX as u32;
+        let msg = format!("{:#}", cfg.validate().unwrap_err());
+        assert!(msg.contains("transport.max_message_bytes"), "{msg}");
+        cfg.transport.max_message_bytes = MIN_MESSAGE_BYTES as u32;
+        assert!(cfg.validate().unwrap().is_empty());
     }
 
     #[test]

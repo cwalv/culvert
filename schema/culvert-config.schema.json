@@ -8,6 +8,8 @@
     "transport": {
       "$ref": "#/$defs/TransportConfig",
       "default": {
+        "setup_timeout_ms": 10000,
+        "max_message_bytes": 131072,
         "ws": {
           "ping_interval_ms": 4000,
           "close_grace_ms": 2000,
@@ -15,7 +17,8 @@
           "proxy_connect_max_header_bytes": 8192
         },
         "sse": {
-          "keepalive_interval_ms": 8000
+          "keepalive_interval_ms": 8000,
+          "max_unauthenticated_sessions": 32
         }
       }
     },
@@ -80,6 +83,20 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "setup_timeout_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Client only: deadline for setting up one transport, in milliseconds: for ws the TCP connect, proxy `CONNECT`, TLS and WebSocket upgrade together; for sse each `/poll` until its response headers, including the redials that resume a session. `--transport auto` falls back to sse once ws misses it. Default: 10000. Each side may set its own value.",
+          "default": 10000
+        },
+        "max_message_bytes": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "description": "Largest message accepted from the peer, in bytes: one WebSocket message, or one `/push` body. Enforced before the peer authenticates. Must hold one Noise message and its framing. Default: 131072. Each side may set its own value.",
+          "default": 131072
+        },
         "ws": {
           "$ref": "#/$defs/WsConfig",
           "default": {
@@ -92,7 +109,8 @@
         "sse": {
           "$ref": "#/$defs/SseConfig",
           "default": {
-            "keepalive_interval_ms": 8000
+            "keepalive_interval_ms": 8000,
+            "max_unauthenticated_sessions": 32
           }
         }
       },
@@ -143,6 +161,13 @@
           "minimum": 0,
           "description": "Server only: period of the `: ka` keepalive comment on an otherwise idle `/poll` stream, in milliseconds. Must stay under the egress proxy's ~10 s silence cutoff. Default: 8000. Each side may set its own value.",
           "default": 8000
+        },
+        "max_unauthenticated_sessions": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "description": "Server only: how many `/poll` sessions may wait for their peer to authenticate at once; a `/poll` that would start one more gets `503`. Each lasts at most `session.handshake_timeout_ms` unauthenticated. Default: 32. Each side may set its own value.",
+          "default": 32
         }
       },
       "description": "The SSE-down / POST-up transport (`/poll` + `/push`)."
@@ -250,7 +275,7 @@
           "type": "integer",
           "format": "uint64",
           "minimum": 0,
-          "description": "Deadline for the Noise handshake, in milliseconds. The client also bounds each transport dial by it. Default: 10000. Each side may set its own value.",
+          "description": "Deadline for the Noise handshake, in milliseconds. Default: 10000. Each side may set its own value.",
           "default": 10000
         },
         "takeover_timeout_ms": {

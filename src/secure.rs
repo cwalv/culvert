@@ -20,7 +20,7 @@ use crate::transport::{Transport, TransportSink, TransportSource};
 pub const NOISE_PARAMS: &str = "Noise_XK_25519_ChaChaPoly_BLAKE2s";
 
 /// Fixed by the Noise spec, not tunable.
-const NOISE_MSG_MAX: usize = 65535;
+pub const NOISE_MSG_MAX: usize = 65535;
 pub const TAG_LEN: usize = 16;
 
 /// Largest plaintext one Noise transport message carries.
@@ -109,6 +109,7 @@ impl SecureChannel {
         if remote != expected_peer_public {
             bail!("peer key mismatch: connecting client is not the pinned peer");
         }
+        transport.authenticated();
 
         let noise = hs.into_transport_mode().context("enter transport mode")?;
         Ok(Self {

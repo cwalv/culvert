@@ -127,16 +127,16 @@ fn key_files(dir: &TempDir, kp: &snow::Keypair, peer: &snow::Keypair) -> (PathBu
     )
 }
 
-/// A file's handshake deadline and `reconnect.enabled = false` reach the
-/// client: against a server that never answers, `connect` gives up after the
-/// file's 200 ms instead of the default 10 s, and does not redial.
+/// A file's transport setup deadline and `reconnect.enabled = false` reach
+/// the client: against a server that never answers, `connect` gives up after
+/// the file's 200 ms instead of the default 10 s, and does not redial.
 #[tokio::test]
 async fn connect_runs_with_its_config_file() {
     let dir = TempDir::new("connect");
     let (our, peer) = key_files(&dir, &keys::generate().unwrap(), &keys::generate().unwrap());
     let path = dir.write(
         "client.toml",
-        "[reconnect]\nenabled = false\n\n[session]\nhandshake_timeout_ms = 200\n",
+        "[reconnect]\nenabled = false\n\n[transport]\nsetup_timeout_ms = 200\n",
     );
     let mute = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = mute.local_addr().unwrap();
@@ -166,7 +166,7 @@ async fn connect_runs_with_its_config_file() {
     };
     let err = timeout(Duration::from_secs(3), connect::run(args))
         .await
-        .expect("connect ignored the file's handshake deadline or reconnect.enabled")
+        .expect("connect ignored the file's setup deadline or reconnect.enabled")
         .unwrap_err();
     assert!(
         format!("{err:#}").contains("timed out after 200ms"),
