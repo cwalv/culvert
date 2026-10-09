@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use culvert::config::{Config, MuxConfig};
-use culvert::events::{Scope, Side};
+use culvert::events::{Events, Scope, Side};
 use culvert::forward::{self, DialPolicy, Endpoint, Forward};
 use culvert::keys;
 use culvert::mux::{Mux, Peer};
@@ -75,7 +75,7 @@ async fn run_test(allow_echo: bool) {
                 MuxConfig::DEFAULT,
                 Peer::like(&MuxConfig::DEFAULT),
             ));
-            let scope = Scope::new(&Default::default(), Side::Server);
+            let scope = Scope::new(&Arc::new(Events::to(std::io::sink())), Side::Server);
             let _ = forward::run_accept_side(
                 mux,
                 policy,
@@ -116,7 +116,7 @@ async fn run_test(allow_echo: bool) {
         dial_on_peer: Endpoint::Unix(echo_path.to_str().unwrap().to_string()),
     }];
     tokio::spawn(async move {
-        let scope = Scope::new(&Default::default(), Side::Client);
+        let scope = Scope::new(&Arc::new(Events::to(std::io::sink())), Side::Client);
         forward::run_listen_side(mux, forwards, &Config::DEFAULT, &Default::default(), &scope).await
     });
 

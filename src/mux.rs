@@ -628,10 +628,8 @@ impl DownWatch {
         *self.0.borrow()
     }
 
-    pub fn closed(mut self) -> impl Future<Output = ()> + Send + 'static {
-        async move {
-            let _ = self.0.wait_for(|down| *down).await;
-        }
+    pub async fn closed(mut self) {
+        let _ = self.0.wait_for(|down| *down).await;
     }
 }
 
