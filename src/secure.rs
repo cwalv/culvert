@@ -70,6 +70,17 @@ pub fn wrong_key_hint(local_private: &[u8], remote_public: &[u8]) -> String {
     )
 }
 
+/// What to check when the server hangs up after handshake message 3: it read
+/// message 1, so the client pinned its key, and it ends the attempt of a
+/// client whose key it does not pin.
+pub fn unpinned_client_hint(local_private: &[u8]) -> String {
+    format!(
+        "check that this client's public key ({}, from --our-key) is the one the server's \
+         --peer-pub pins",
+        keys::encode(&keys::public_of(local_private))
+    )
+}
+
 impl SecureChannel {
     /// Client side of the handshake. Pins `remote_public` (the server's static
     /// key). `hello` rides in message 3, once the peer is authenticated.

@@ -362,8 +362,20 @@ async fn handshake(
             return Err(match (mux.bye(), verdict, down) {
                 (Some(bye), _, _) => bye.into(),
                 (None, Err(_), _) => NoVerdict(limit).into(),
-                (None, Ok(_), down) => anyhow::Error::new(down.unwrap_or(crate::mux::Down::Closed))
-                    .context("the server hung up before admitting the session"),
+                (None, Ok(_), down) => {
+                    use crate::mux::Down;
+                    use crate::transport::LinkEnd;
+                    // An sse session the server dropped before admitting it
+                    // has nothing to resume: it was closed, not lost.
+                    let down = match down {
+                        Some(Down::Link(LinkEnd::SessionGone)) => Down::PeerClosed,
+                        down => down.unwrap_or(Down::Closed),
+                    };
+                    anyhow::Error::new(down).context(format!(
+                        "the server closed the session during the handshake: {}",
+                        crate::secure::unpinned_client_hint(&cfg.our_key)
+                    ))
+                }
             });
         };
         match &admitted.replaced {

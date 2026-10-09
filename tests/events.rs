@@ -545,6 +545,45 @@ async fn a_wrong_server_key_is_explained_to_an_sse_client() {
     a_wrong_server_key_is_explained_to_the_client(TransportKind::Sse, "ev-hint-sse").await;
 }
 
+/// A client whose key the server does not pin is hung up on after handshake
+/// message 3: over either transport it ends as `peer_closed`, says the
+/// server closed it during the handshake and names its own key to check.
+async fn an_unpinned_client_is_told_which_key_to_check(kind: TransportKind, name: &str) {
+    timeout(TEST_TIMEOUT, async {
+        let fx = Fixture::new(name);
+        let mut server = server_cfg(&fx, &[]);
+        server.peer_pub = keys::generate().unwrap().public;
+        let addr = spawn_server(server).await;
+        let mut client = fx.client_cfg(vec![], &[]);
+        client.tuning = fast();
+        let mut c = client.events.subscribe();
+        let url = format!("http://{addr}");
+        let task = tokio::spawn(async move { connect::dial_loop(&url, kind, &client).await });
+        let e = down(&mut c, Cause::PeerClosed).await;
+        let reason = e.reason.unwrap_or_default();
+        assert!(reason.contains("during the handshake"), "{reason}");
+        assert!(
+            reason.contains(&keys::encode(&fx.client.public)),
+            "{reason}"
+        );
+        assert!(reason.contains("--our-key"), "{reason}");
+        assert!(reason.contains("--peer-pub"), "{reason}");
+        task.abort();
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn an_unpinned_ws_client_is_told_which_key_to_check() {
+    an_unpinned_client_is_told_which_key_to_check(TransportKind::Ws, "ev-unpin-ws").await;
+}
+
+#[tokio::test]
+async fn an_unpinned_sse_client_is_told_which_key_to_check() {
+    an_unpinned_client_is_told_which_key_to_check(TransportKind::Sse, "ev-unpin-sse").await;
+}
+
 /// A client key the server does not pin ends the attempt as
 /// `handshake_failed` with the key it presented and the one pinned.
 #[tokio::test]
