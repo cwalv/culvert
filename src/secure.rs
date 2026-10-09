@@ -21,7 +21,7 @@ pub const NOISE_PARAMS: &str = "Noise_XK_25519_ChaChaPoly_BLAKE2s";
 
 /// Fixed by the Noise spec, not tunable.
 const NOISE_MSG_MAX: usize = 65535;
-const TAG_LEN: usize = 16;
+pub const TAG_LEN: usize = 16;
 
 /// Largest plaintext one Noise transport message carries.
 pub const MAX_PLAINTEXT: usize = NOISE_MSG_MAX - TAG_LEN;

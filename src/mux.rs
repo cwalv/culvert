@@ -6,9 +6,9 @@
 //! responder allocates even ids (2, 4, 6, ...) for streams it opens locally.
 //! This avoids collisions without a negotiation round-trip.
 //!
-//! **Flow control:** each stream direction starts with an implicit
-//! [`MuxConfig::initial_credit_bytes`] send window that both peers assume is granted at
-//! `Open` time (no handshake needed). A sender consumes credit before putting
+//! **Flow control:** each stream direction starts with the sender's own
+//! [`MuxConfig::initial_credit_bytes`] send window at `Open` time (no
+//! handshake needed, and the peers' values need not match). A sender consumes credit before putting
 //! bytes on the wire (blocking once exhausted) and the receiver replenishes
 //! the sender's window by emitting `Credit` frames as it drains bytes to the
 //! local consumer.

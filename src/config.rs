@@ -10,10 +10,10 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// Where editors find the schema; written as the `#:schema` header of
-/// `culvert config defaults`.
-pub const SCHEMA_URL: &str =
-    "https://raw.githubusercontent.com/cwalv/culvert/main/schema/culvert-config.schema.json";
+/// The `#:schema` target of `culvert config defaults`: a file written next to
+/// the config by the same binary's `culvert config schema`, so editors check
+/// against exactly the keys that binary accepts.
+pub const SCHEMA_FILE: &str = "culvert-config.schema.json";
 
 /// The egress proxy finalizes a connection silent this long; a keepalive at
 /// or above it is reported as a warning.
@@ -23,8 +23,8 @@ const PROXY_SILENCE_CUTOFF_MS: u64 = 10_000;
 pub const MAX_CHUNK_LIMIT: u32 =
     (crate::secure::MAX_PLAINTEXT - crate::proto::DATA_FRAME_OVERHEAD) as u32;
 
-/// Schema key marking a value both peers must set identically.
-const PEERS_MUST_AGREE: &str = "x-culvert-peers-must-agree";
+/// Schema key carrying the constraint a value has against the peer's config.
+const PEER_COUPLED: &str = "x-culvert-peer-coupled";
 
 /// culvert tuning. Every key is optional; an omitted key keeps its default.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -98,7 +98,9 @@ impl SseConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct ReliableConfig {
     /// Cap on each side's sent-but-unacked resend buffer, in bytes. Reaching
-    /// it means the peer stopped acking, and the session hard-closes.
+    /// it hard-closes the session. Every open stream can legitimately keep a
+    /// full `mux.initial_credit_bytes` window unacked on a slow link, so it
+    /// must hold at least one window and should hold several.
     pub max_unacked_bytes: u64,
     /// How long a standalone ack may wait so a burst coalesces into one ack,
     /// in milliseconds.
@@ -110,12 +112,14 @@ pub struct ReliableConfig {
     /// milliseconds; doubles per failed attempt.
     pub redial_backoff_initial_ms: u64,
     /// Client only: cap on the `/poll` re-dial delay, in milliseconds.
+    #[schemars(extend("x-culvert-peer-coupled" = "must stay below the server's reliable.session_grace_ms (30000 on a server with defaults), or a redial after a drop finds the session gone"))]
     pub redial_backoff_max_ms: u64,
     /// Server only: how long a finished session may keep flushing its last
     /// messages down the `/poll` stream, in milliseconds.
     pub final_flush_ms: u64,
     /// Server only: how long a session outlives its last `/poll` without a
     /// resume before it is torn down, in milliseconds.
+    #[schemars(extend("x-culvert-peer-coupled" = "must exceed the client's reliable.redial_backoff_max_ms (5000 on a client with defaults), or a client redialing after a drop finds its session gone"))]
     pub session_grace_ms: u64,
 }
 
@@ -135,19 +139,22 @@ impl ReliableConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct MuxConfig {
-    /// Period of the mux `Ping` each side sends, in milliseconds. Must stay
-    /// under the egress proxy's ~10 s silence cutoff.
+    /// Period of the mux `Ping` this side sends, in milliseconds. On an idle
+    /// tunnel these pings are all that resets the peer's dead-peer deadline.
+    /// Must stay under the egress proxy's ~10 s silence cutoff.
+    #[schemars(extend("x-culvert-peer-coupled" = "must stay below half the peer's mux.dead_peer_timeout_ms (12000 on a peer with defaults), or the peer declares this side dead while idle"))]
     pub keepalive_interval_ms: u64,
     /// How long a peer that announced pings in its handshake may stay silent
-    /// before the tunnel is declared dead, in milliseconds. Must exceed twice
-    /// `mux.keepalive_interval_ms` (and the peer's interval).
+    /// before the tunnel is declared dead, in milliseconds. Must also exceed
+    /// twice this side's `mux.keepalive_interval_ms`.
+    #[schemars(extend("x-culvert-peer-coupled" = "must exceed twice the peer's mux.keepalive_interval_ms (4000 on a peer with defaults), or an idle peer is declared dead"))]
     pub dead_peer_timeout_ms: u64,
-    /// Largest payload of one `Data` frame, in bytes.
-    #[schemars(extend("x-culvert-peers-must-agree" = true))]
+    /// Largest payload of one `Data` frame this side sends, in bytes. The
+    /// peer accepts any size that fits one Noise message.
     pub max_chunk_bytes: u32,
-    /// Send window each stream direction starts with, in bytes; the receiver
-    /// replenishes it with `Credit` as it drains.
-    #[schemars(extend("x-culvert-peers-must-agree" = true))]
+    /// Send window each stream starts with on this side, in bytes; the peer
+    /// returns it with `Credit` as it drains, so the peer buffers at most this
+    /// much per stream.
     pub initial_credit_bytes: u32,
 }
 
@@ -389,6 +396,20 @@ impl Config {
                 mux.initial_credit_bytes, mux.max_chunk_bytes
             ));
         }
+        let window = window_on_the_wire(mux);
+        if rel.max_unacked_bytes < window {
+            errors.push(format!(
+                "reliable.max_unacked_bytes ({}) must hold one stream's full window: \
+                 mux.initial_credit_bytes ({}) in mux.max_chunk_bytes ({}) frames is {window} bytes encrypted",
+                rel.max_unacked_bytes, mux.initial_credit_bytes, mux.max_chunk_bytes
+            ));
+        } else if rel.max_unacked_bytes < window.saturating_mul(SATURATED_STREAMS) {
+            warnings.push(format!(
+                "reliable.max_unacked_bytes ({}) is below {SATURATED_STREAMS} full mux.initial_credit_bytes windows \
+                 ({window} bytes each); that many saturated streams on a slow link hard-close the session",
+                rel.max_unacked_bytes
+            ));
+        }
         if rel.redial_backoff_max_ms < rel.redial_backoff_initial_ms {
             errors.push(format!(
                 "reliable.redial_backoff_max_ms ({}) must be at least reliable.redial_backoff_initial_ms ({})",
@@ -399,6 +420,37 @@ impl Config {
             errors.push(format!(
                 "reconnect.backoff_max_ms ({}) must be at least reconnect.backoff_initial_ms ({})",
                 rc.backoff_max_ms, rc.backoff_initial_ms
+            ));
+        }
+
+        let peer = MuxConfig::DEFAULT;
+        if mux.keepalive_interval_ms.saturating_mul(2) >= peer.dead_peer_timeout_ms {
+            warnings.push(format!(
+                "mux.keepalive_interval_ms ({}) is not below half of mux.dead_peer_timeout_ms on a peer \
+                 with defaults ({}); that peer declares this side dead while idle",
+                mux.keepalive_interval_ms, peer.dead_peer_timeout_ms
+            ));
+        }
+        if mux.dead_peer_timeout_ms <= peer.keepalive_interval_ms.saturating_mul(2) {
+            warnings.push(format!(
+                "mux.dead_peer_timeout_ms ({}) does not exceed twice mux.keepalive_interval_ms on a peer \
+                 with defaults ({}); such a peer is declared dead while idle",
+                mux.dead_peer_timeout_ms, peer.keepalive_interval_ms
+            ));
+        }
+        let peer = ReliableConfig::DEFAULT;
+        if rel.session_grace_ms <= peer.redial_backoff_max_ms {
+            warnings.push(format!(
+                "reliable.session_grace_ms ({}) does not exceed reliable.redial_backoff_max_ms on a client \
+                 with defaults ({}); its redial can find the session gone",
+                rel.session_grace_ms, peer.redial_backoff_max_ms
+            ));
+        }
+        if rel.redial_backoff_max_ms >= peer.session_grace_ms {
+            warnings.push(format!(
+                "reliable.redial_backoff_max_ms ({}) is not below reliable.session_grace_ms on a server \
+                 with defaults ({}); a redial can find the session gone",
+                rel.redial_backoff_max_ms, peer.session_grace_ms
             ));
         }
 
@@ -428,12 +480,17 @@ impl Config {
     pub fn defaults_toml() -> String {
         let body = toml::to_string_pretty(&Config::default())
             .expect("the default config serializes to TOML");
-        format!("#:schema {SCHEMA_URL}\n\n{body}")
+        format!(
+            "#:schema ./{SCHEMA_FILE}\n\
+             # Every key at its default, for reference: a config file needs only the\n\
+             # keys it changes. `culvert config schema > {SCHEMA_FILE}` writes the schema.\n\n{body}"
+        )
     }
 }
 
 /// The JSON Schema of a config file. Each key's description ends with its
-/// default and, where it applies, that both peers must use the same value.
+/// default and either the constraint it has against the peer's config or that
+/// each side may set it independently.
 pub fn schema() -> Value {
     let mut schema = schemars::schema_for!(Config).to_value();
     if let Some(defs) = schema.get_mut("$defs").and_then(Value::as_object_mut) {
@@ -471,8 +528,8 @@ fn annotate(prop: &mut Value) {
     if let Some(default) = obj.get("default") {
         extra.push_str(&format!(" Default: {default}."));
     }
-    if obj.get(PEERS_MUST_AGREE) == Some(&Value::Bool(true)) {
-        extra.push_str(" Both peers must use the same value.");
+    if let Some(Value::String(constraint)) = obj.get(PEER_COUPLED) {
+        extra.push_str(&format!(" Coupled to the peer: {constraint}."));
     } else {
         extra.push_str(" Each side may set its own value.");
     }
@@ -502,6 +559,17 @@ pub fn schema_json() -> String {
     let mut out = serde_json::to_string_pretty(&schema()).expect("schema serializes");
     out.push('\n');
     out
+}
+
+/// Open streams a resend buffer should hold full windows for.
+const SATURATED_STREAMS: u64 = 4;
+
+/// Encrypted bytes one stream's full send window takes on the wire.
+fn window_on_the_wire(mux: &MuxConfig) -> u64 {
+    let credit = u64::from(mux.initial_credit_bytes);
+    let frames = credit.div_ceil(u64::from(mux.max_chunk_bytes.max(1)));
+    let per_frame = (crate::proto::DATA_FRAME_OVERHEAD + crate::secure::TAG_LEN) as u64;
+    credit + frames * per_frame
 }
 
 /// Milliseconds as a [`Duration`].
@@ -585,14 +653,74 @@ mod tests {
         cfg.mux.keepalive_interval_ms = 10_000;
         cfg.mux.dead_peer_timeout_ms = 30_000;
         let warnings = cfg.validate().unwrap();
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("mux.keepalive_interval_ms") && w.contains("silence cutoff")),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn liveness_a_default_peer_cannot_meet_warns() {
+        let mut cfg = Config::default();
+        cfg.mux.keepalive_interval_ms = 1_000;
+        cfg.mux.dead_peer_timeout_ms = 3_000;
+        let warnings = cfg.validate().unwrap();
         assert_eq!(warnings.len(), 1, "{warnings:?}");
-        assert!(warnings[0].contains("mux.keepalive_interval_ms"));
+        assert!(
+            warnings[0].contains("mux.dead_peer_timeout_ms"),
+            "{warnings:?}"
+        );
+
+        let mut cfg = Config::default();
+        cfg.mux.keepalive_interval_ms = 6_000;
+        cfg.mux.dead_peer_timeout_ms = 30_000;
+        let warnings = cfg.validate().unwrap();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("mux.keepalive_interval_ms"),
+            "{warnings:?}"
+        );
+
+        let mut cfg = Config::default();
+        cfg.reliable.session_grace_ms = 5_000;
+        let warnings = cfg.validate().unwrap();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("reliable.session_grace_ms"),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn resend_buffer_below_one_window_is_rejected() {
+        let mut cfg = Config::default();
+        cfg.reliable.max_unacked_bytes = 16_000;
+        let msg = format!("{:#}", cfg.validate().unwrap_err());
+        for key in [
+            "reliable.max_unacked_bytes",
+            "mux.initial_credit_bytes",
+            "mux.max_chunk_bytes",
+        ] {
+            assert!(msg.contains(key), "{key}: {msg}");
+        }
+
+        cfg.reliable.max_unacked_bytes = 1024 * 1024;
+        let warnings = cfg.validate().unwrap();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("reliable.max_unacked_bytes"),
+            "{warnings:?}"
+        );
     }
 
     #[test]
     fn defaults_output_round_trips() {
         let text = Config::defaults_toml();
         assert!(text.starts_with("#:schema "));
+        let printed: toml::Table = text.parse().unwrap();
+        assert_eq!(printed, toml::Table::try_from(Config::default()).unwrap());
         assert_eq!(Config::parse(&text).unwrap(), Config::default());
     }
 
@@ -619,7 +747,15 @@ mod tests {
                 assert!(desc.contains("Default: "), "{name}.{key}: {desc:?}");
             }
         }
-        let chunk = &defs["MuxConfig"]["properties"]["max_chunk_bytes"]["description"];
-        assert!(chunk.as_str().unwrap().contains("Both peers"));
+        let mux = &defs["MuxConfig"]["properties"];
+        for key in ["keepalive_interval_ms", "dead_peer_timeout_ms"] {
+            let desc = mux[key]["description"].as_str().unwrap();
+            assert!(desc.contains("Coupled to the peer: "), "{key}: {desc}");
+        }
+        let chunk = mux["max_chunk_bytes"]["description"].as_str().unwrap();
+        assert!(
+            chunk.contains("Each side may set its own value."),
+            "{chunk}"
+        );
     }
 }

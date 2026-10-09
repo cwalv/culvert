@@ -155,7 +155,7 @@
           "type": "integer",
           "format": "uint64",
           "minimum": 0,
-          "description": "Cap on each side's sent-but-unacked resend buffer, in bytes. Reaching it means the peer stopped acking, and the session hard-closes. Default: 67108864. Each side may set its own value.",
+          "description": "Cap on each side's sent-but-unacked resend buffer, in bytes. Reaching it hard-closes the session. Every open stream can legitimately keep a full `mux.initial_credit_bytes` window unacked on a slow link, so it must hold at least one window and should hold several. Default: 67108864. Each side may set its own value.",
           "default": 67108864
         },
         "ack_flush_ms": {
@@ -183,8 +183,9 @@
           "type": "integer",
           "format": "uint64",
           "minimum": 0,
-          "description": "Client only: cap on the `/poll` re-dial delay, in milliseconds. Default: 5000. Each side may set its own value.",
-          "default": 5000
+          "description": "Client only: cap on the `/poll` re-dial delay, in milliseconds. Default: 5000. Coupled to the peer: must stay below the server's reliable.session_grace_ms (30000 on a server with defaults), or a redial after a drop finds the session gone.",
+          "default": 5000,
+          "x-culvert-peer-coupled": "must stay below the server's reliable.session_grace_ms (30000 on a server with defaults), or a redial after a drop finds the session gone"
         },
         "final_flush_ms": {
           "type": "integer",
@@ -197,8 +198,9 @@
           "type": "integer",
           "format": "uint64",
           "minimum": 0,
-          "description": "Server only: how long a session outlives its last `/poll` without a resume before it is torn down, in milliseconds. Default: 30000. Each side may set its own value.",
-          "default": 30000
+          "description": "Server only: how long a session outlives its last `/poll` without a resume before it is torn down, in milliseconds. Default: 30000. Coupled to the peer: must exceed the client's reliable.redial_backoff_max_ms (5000 on a client with defaults), or a client redialing after a drop finds its session gone.",
+          "default": 30000,
+          "x-culvert-peer-coupled": "must exceed the client's reliable.redial_backoff_max_ms (5000 on a client with defaults), or a client redialing after a drop finds its session gone"
         }
       },
       "description": "The reliable-delivery layer under the SSE transport: sequence numbers, acks, the resend buffer and resume."
@@ -211,31 +213,31 @@
           "type": "integer",
           "format": "uint64",
           "minimum": 0,
-          "description": "Period of the mux `Ping` each side sends, in milliseconds. Must stay under the egress proxy's ~10 s silence cutoff. Default: 4000. Each side may set its own value.",
-          "default": 4000
+          "description": "Period of the mux `Ping` this side sends, in milliseconds. On an idle tunnel these pings are all that resets the peer's dead-peer deadline. Must stay under the egress proxy's ~10 s silence cutoff. Default: 4000. Coupled to the peer: must stay below half the peer's mux.dead_peer_timeout_ms (12000 on a peer with defaults), or the peer declares this side dead while idle.",
+          "default": 4000,
+          "x-culvert-peer-coupled": "must stay below half the peer's mux.dead_peer_timeout_ms (12000 on a peer with defaults), or the peer declares this side dead while idle"
         },
         "dead_peer_timeout_ms": {
           "type": "integer",
           "format": "uint64",
           "minimum": 0,
-          "description": "How long a peer that announced pings in its handshake may stay silent before the tunnel is declared dead, in milliseconds. Must exceed twice `mux.keepalive_interval_ms` (and the peer's interval). Default: 12000. Each side may set its own value.",
-          "default": 12000
+          "description": "How long a peer that announced pings in its handshake may stay silent before the tunnel is declared dead, in milliseconds. Must also exceed twice this side's `mux.keepalive_interval_ms`. Default: 12000. Coupled to the peer: must exceed twice the peer's mux.keepalive_interval_ms (4000 on a peer with defaults), or an idle peer is declared dead.",
+          "default": 12000,
+          "x-culvert-peer-coupled": "must exceed twice the peer's mux.keepalive_interval_ms (4000 on a peer with defaults), or an idle peer is declared dead"
         },
         "max_chunk_bytes": {
           "type": "integer",
           "format": "uint32",
           "minimum": 0,
-          "description": "Largest payload of one `Data` frame, in bytes. Default: 16384. Both peers must use the same value.",
-          "default": 16384,
-          "x-culvert-peers-must-agree": true
+          "description": "Largest payload of one `Data` frame this side sends, in bytes. The peer accepts any size that fits one Noise message. Default: 16384. Each side may set its own value.",
+          "default": 16384
         },
         "initial_credit_bytes": {
           "type": "integer",
           "format": "uint32",
           "minimum": 0,
-          "description": "Send window each stream direction starts with, in bytes; the receiver replenishes it with `Credit` as it drains. Default: 262144. Both peers must use the same value.",
-          "default": 262144,
-          "x-culvert-peers-must-agree": true
+          "description": "Send window each stream starts with on this side, in bytes; the peer returns it with `Credit` as it drains, so the peer buffers at most this much per stream. Default: 262144. Each side may set its own value.",
+          "default": 262144
         }
       },
       "description": "The stream multiplexer: liveness and per-stream flow control."

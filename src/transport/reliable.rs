@@ -395,7 +395,10 @@ async fn client_pump(
                     None => return, // transport handle dropped
                     Some(payload) => match endpoint.queue_outbound(payload) {
                         Ok(segment) => backlog.push_back(segment),
-                        Err(Overflow) => return, // hard-close: peer not acking
+                        Err(Overflow) => {
+                            tracing::warn!("closing: unacked bytes reached reliable.max_unacked_bytes ({})", cfg.max_unacked_bytes);
+                            return;
+                        }
                     },
                 },
                 incoming = source.recv() => match incoming {
@@ -697,7 +700,10 @@ async fn server_pump(
                 Some(payload) => match endpoint.queue_outbound(payload) {
                     // Detached, the segment waits in the resend buffer for the next attach.
                     Ok(segment) => if attached { backlog.push_back(segment) },
-                    Err(Overflow) => break, // hard-close: peer not acking
+                    Err(Overflow) => {
+                        tracing::warn!("closing: unacked bytes reached reliable.max_unacked_bytes ({})", cfg.max_unacked_bytes);
+                        break;
+                    }
                 },
             },
             incoming = segin_rx.recv() => match incoming {
