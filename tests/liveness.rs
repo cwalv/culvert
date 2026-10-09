@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use futures::StreamExt;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
@@ -24,7 +25,8 @@ use culvert::proto::{Frame, StreamId};
 use culvert::secure::SecureChannel;
 use culvert::serve;
 use culvert::session::{self, Role, SessionConfig};
-use culvert::transport::http::HttpClientTransport;
+use culvert::transport::http::{HttpClientTransport, HttpDialer};
+use culvert::transport::reliable::{Dialer, LinkSink, LinkSource};
 use culvert::transport::ws::{ws_router, WsClientTransport, WsServerTransport};
 use culvert::transport::Transport;
 
@@ -116,6 +118,8 @@ async fn spawn_server(cfg: SessionConfig) -> SocketAddr {
 enum Kind {
     Ws,
     Sse,
+    /// SSE whose every POST takes this much longer, like a distant egress proxy.
+    SlowSse(Duration),
 }
 
 /// A client session as `culvert connect` runs one, minus the reconnect loop.
@@ -124,10 +128,43 @@ fn spawn_client(url: String, kind: Kind, cfg: SessionConfig) -> JoinHandle<anyho
         let t: Box<dyn Transport> = match kind {
             Kind::Ws => Box::new(WsClientTransport::connect(&url).await?),
             Kind::Sse => Box::new(HttpClientTransport::connect(&url).await?),
+            Kind::SlowSse(delay) => {
+                let inner = HttpDialer::new(&url)?;
+                Box::new(
+                    HttpClientTransport::over_dialer(Arc::new(SlowPost { inner, delay })).await?,
+                )
+            }
         };
         let mux = session::establish(t, &cfg, Role::Initiator).await?;
         session::run(mux, &cfg, std::future::pending()).await
     })
+}
+
+struct SlowPost {
+    inner: HttpDialer,
+    delay: Duration,
+}
+
+#[async_trait]
+impl Dialer for SlowPost {
+    async fn dial(&self, ack: u64) -> anyhow::Result<(Box<dyn LinkSink>, Box<dyn LinkSource>)> {
+        let (inner, source) = self.inner.dial(ack).await?;
+        let delay = self.delay;
+        Ok((Box::new(SlowSink { inner, delay }), source))
+    }
+}
+
+struct SlowSink {
+    inner: Box<dyn LinkSink>,
+    delay: Duration,
+}
+
+#[async_trait]
+impl LinkSink for SlowSink {
+    async fn send(&mut self, segment: Vec<u8>) -> anyhow::Result<()> {
+        tokio::time::sleep(self.delay).await;
+        self.inner.send(segment).await
+    }
 }
 
 /// Echoes every connection; reports each connection's end (EOF or error).
@@ -375,6 +412,58 @@ async fn blackholed_link_is_detected_on_both_sides() {
             timeout(BOUND, client).await.is_ok(),
             "client session outlived a dead link"
         );
+    })
+    .await
+    .expect("test timed out");
+}
+
+/// Uploading faster than the POSTs drain must not starve the SSE down
+/// stream: the server's pings and credit keep arriving, so a live server is
+/// never declared dead.
+#[tokio::test]
+async fn sse_session_survives_a_sustained_upload_over_slow_posts() {
+    timeout(TEST_TIMEOUT, async {
+        let fx = Fixture::new("slow-post");
+        let echo = fx.path("echo.sock");
+        let local = fx.path("local.sock");
+        let _echo_ended = echo_server(&echo);
+
+        let mut server_cfg = fx.server_cfg(vec![], &[&echo]);
+        server_cfg.keepalive = FAST;
+        let server = spawn_server(server_cfg).await;
+        let mut client_cfg = fx.client_cfg(vec![unix_forward(&local, &echo)], &[]);
+        client_cfg.keepalive = FAST;
+        let client = spawn_client(
+            format!("http://{server}"),
+            Kind::SlowSse(Duration::from_millis(15)),
+            client_cfg,
+        );
+
+        let mut sock = connect_unix(&local).await;
+        assert_echo(&mut sock, b"warm up").await;
+        tokio::time::sleep(FAST.interval * 3).await;
+
+        const WRITES: usize = 300;
+        const SIZE: usize = 200;
+        let (mut rd, mut wr) = sock.into_split();
+        let writer = tokio::spawn(async move {
+            for i in 0..WRITES {
+                wr.write_all(&[i as u8; SIZE]).await?;
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            std::io::Result::Ok(wr)
+        });
+        let mut got = vec![0u8; WRITES * SIZE];
+        timeout(Duration::from_secs(20), rd.read_exact(&mut got))
+            .await
+            .expect("echo stalled")
+            .expect("forward closed mid-upload: a live server was declared dead");
+        for (i, chunk) in got.chunks(SIZE).enumerate() {
+            assert!(chunk.iter().all(|&b| b == i as u8), "chunk {i} corrupted");
+        }
+        writer.await.unwrap().unwrap();
+        assert!(!client.is_finished(), "client session ended mid-upload");
+        client.abort();
     })
     .await
     .expect("test timed out");

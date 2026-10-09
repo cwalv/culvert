@@ -61,6 +61,10 @@ const CHAN_CAP: usize = 64;
 const BACKOFF_INITIAL: Duration = Duration::from_millis(100);
 const BACKOFF_MAX: Duration = Duration::from_secs(5);
 
+/// How long a finished server session may keep flushing its last messages
+/// down a slow SSE stream.
+const FINAL_FLUSH: Duration = Duration::from_secs(5);
+
 /// Default server-side grace period: how long a session (its `SecureChannel` +
 /// `Mux` + resend buffer) outlives its last live `/poll` before being torn down.
 pub const DEFAULT_SESSION_GRACE: Duration = Duration::from_secs(30);
@@ -312,6 +316,42 @@ impl ClientTransport {
     }
 }
 
+type Posting = Pin<Box<dyn Future<Output = (Box<dyn LinkSink>, Result<()>)> + Send>>;
+
+fn post(mut sink: Box<dyn LinkSink>, segment: Segment) -> Posting {
+    Box::pin(async move {
+        let sent = sink.send(segment.encode()).await;
+        (sink, sent)
+    })
+}
+
+/// Resolves with the in-flight send's result; pends while nothing is in flight.
+async fn in_flight<T>(fut: &mut Option<Pin<Box<dyn Future<Output = T> + Send>>>) -> T {
+    match fut.as_mut() {
+        Some(f) => f.await,
+        None => std::future::pending().await,
+    }
+}
+
+/// When a standalone ack becomes due: `ACK_FLUSH` after it was first owed.
+fn ack_due(endpoint: &Endpoint, due: &mut Option<Instant>) -> Option<Instant> {
+    if endpoint.ack_owed() {
+        Some(*due.get_or_insert_with(|| Instant::now() + ACK_FLUSH))
+    } else {
+        *due = None;
+        None
+    }
+}
+
+async fn sleep_until_some(at: Option<Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// One send at a time keeps segments in order on the wire; the in-flight send
+/// runs beside `source.recv()`, so a slow upload never stalls the down stream.
 async fn client_pump(
     dialer: Arc<dyn Dialer>,
     first: (Box<dyn LinkSink>, Box<dyn LinkSource>),
@@ -322,8 +362,7 @@ async fn client_pump(
     let mut conn = Some(first);
 
     loop {
-        // Establish (or re-establish) a connection.
-        let (mut sink, mut source) = match conn.take() {
+        let (sink, mut source) = match conn.take() {
             Some(c) => c,
             None => {
                 let mut backoff = BACKOFF_INITIAL;
@@ -340,56 +379,48 @@ async fn client_pump(
             }
         };
 
-        // On (re)connect, replay everything still unacked, in order.
-        let mut reconnect = false;
-        for seg in endpoint.replay() {
-            if sink.send(seg.encode()).await.is_err() {
-                reconnect = true;
-                break;
-            }
-        }
+        let mut backlog: VecDeque<Segment> = endpoint.replay().into();
+        let mut idle = Some(sink);
+        let mut posting: Option<Posting> = None;
+        let mut ack_at = None;
 
-        while !reconnect {
-            let ack_deadline: Option<Instant> = if endpoint.ack_owed() {
-                Some(Instant::now() + ACK_FLUSH)
-            } else {
-                None
-            };
-            let ack_sleep = async {
-                match ack_deadline {
-                    Some(d) => tokio::time::sleep_until(d).await,
-                    None => std::future::pending::<()>().await,
+        loop {
+            if let Some(sink) = idle.take() {
+                match backlog.pop_front() {
+                    Some(segment) => posting = Some(post(sink, segment)),
+                    None => idle = Some(sink),
                 }
-            };
+            }
+            let ack_at = ack_due(&endpoint, &mut ack_at).filter(|_| idle.is_some());
 
             tokio::select! {
-                biased;
-                _ = ack_sleep => {
-                    if let Some(seg) = endpoint.take_ack() {
-                        if sink.send(seg.encode()).await.is_err() { reconnect = true; }
+                (sink, sent) = in_flight(&mut posting) => {
+                    posting = None;
+                    if sent.is_err() {
+                        break; // reconnect
+                    }
+                    idle = Some(sink);
+                }
+                () = sleep_until_some(ack_at) => {
+                    if let Some(segment) = endpoint.take_ack() {
+                        backlog.push_back(segment);
                     }
                 }
-                outbound = outbound_rx.recv() => {
-                    match outbound {
-                        None => return, // transport handle dropped: shut down cleanly
-                        Some(payload) => match endpoint.queue_outbound(payload) {
-                            Ok(seg) => {
-                                if sink.send(seg.encode()).await.is_err() { reconnect = true; }
-                            }
-                            Err(Overflow) => return, // hard-close: peer not acking
-                        },
-                    }
-                }
-                incoming = source.recv() => {
-                    match incoming {
-                        None => reconnect = true,
-                        Some(bytes) => {
-                            if !handle_incoming(&mut endpoint, &bytes, &deliver_tx).await {
-                                return; // upper layer gone
-                            }
+                outbound = outbound_rx.recv(), if idle.is_some() => match outbound {
+                    None => return, // transport handle dropped
+                    Some(payload) => match endpoint.queue_outbound(payload) {
+                        Ok(segment) => backlog.push_back(segment),
+                        Err(Overflow) => return, // hard-close: peer not acking
+                    },
+                },
+                incoming = source.recv() => match incoming {
+                    None => break, // reconnect
+                    Some(bytes) => {
+                        if !handle_incoming(&mut endpoint, &bytes, &deliver_tx).await {
+                            return; // upper layer gone
                         }
                     }
-                }
+                },
             }
         }
     }
@@ -596,6 +627,9 @@ pub enum PushResult {
     Gone,
 }
 
+/// Segments bound for the attached SSE stream go through `backlog`, handed to
+/// the stream only as it has room, so a slow down stream never stalls inbound
+/// segments, attaches or teardown.
 #[allow(clippy::too_many_arguments)]
 async fn server_pump(
     grace: Duration,
@@ -608,97 +642,83 @@ async fn server_pump(
 ) {
     let mut endpoint = Endpoint::new();
     let mut sink: Option<mpsc::Sender<Vec<u8>>> = None;
+    let mut backlog: VecDeque<Segment> = VecDeque::new();
     let mut current_generation: u64 = 0;
     // When disconnected, the session lives until this deadline.
     let mut expiry: Option<Instant> = Some(Instant::now() + grace);
+    let mut ack_at = None;
+    // The handler has dropped its transport; `drained` once its last queued
+    // message is in the resend buffer.
+    let mut handler_done = false;
+    let mut drained = false;
 
-    'session: loop {
-        let ack_deadline: Option<Instant> = if endpoint.ack_owed() && sink.is_some() {
-            Some(Instant::now() + ACK_FLUSH)
-        } else {
-            None
-        };
-        let ack_sleep = async {
-            match ack_deadline {
-                Some(d) => tokio::time::sleep_until(d).await,
-                None => std::future::pending::<()>().await,
-            }
-        };
-        let expiry_sleep = async {
-            match expiry {
-                Some(d) => tokio::time::sleep_until(d).await,
-                None => std::future::pending::<()>().await,
-            }
-        };
+    loop {
+        let attached = sink.is_some();
+        if drained && (!attached || backlog.is_empty()) {
+            break;
+        }
+        let ack_at = ack_due(&endpoint, &mut ack_at).filter(|_| attached && backlog.is_empty());
+        let take_outbound = !drained && (handler_done || !attached || backlog.len() < CHAN_CAP);
 
         tokio::select! {
             biased;
-            _ = expiry_sleep => {
-                break 'session; // idle past the grace period with no reconnect
-            }
-            _ = ack_sleep => {
-                if let (Some(seg), Some(s)) = (endpoint.take_ack(), sink.as_ref()) {
-                    if s.send(seg.encode()).await.is_err() { sink = None; }
+            () = sleep_until_some(expiry) => break, // idle past the grace period
+            () = deliver_tx.closed(), if !handler_done => handler_done = true,
+            permit = room(sink.clone().filter(|_| !backlog.is_empty())) => match permit {
+                Some(permit) => {
+                    let segment = backlog.pop_front().expect("room is awaited only with a backlog");
+                    permit.send(segment.encode());
                 }
-                if sink.is_none() && expiry.is_none() { expiry = Some(Instant::now() + grace); }
+                None => {
+                    sink = None;
+                    backlog.clear();
+                    expiry = Some(Instant::now() + grace);
+                }
+            },
+            () = sleep_until_some(ack_at) => {
+                if let Some(segment) = endpoint.take_ack() {
+                    backlog.push_back(segment);
+                }
             }
-            event = poll_rx.recv() => {
-                match event {
-                    None => break 'session, // registry dropped
-                    Some(PollEvent::Attach { sink: new_sink, ack, generation }) => {
-                        current_generation = generation;
-                        endpoint.on_ack(ack);
+            event = poll_rx.recv() => match event {
+                None => break, // registry dropped
+                Some(PollEvent::Attach { sink: new_sink, ack, generation }) => {
+                    current_generation = generation;
+                    endpoint.on_ack(ack);
+                    if !drained {
                         expiry = None;
-                        // Replay unacked + resync ack down the fresh stream.
-                        let mut ok = true;
-                        for seg in endpoint.replay() {
-                            if new_sink.send(seg.encode()).await.is_err() { ok = false; break; }
-                        }
-                        if ok {
-                            let ack_seg = Segment::Ack { ack: endpoint.highest_delivered() };
-                            if new_sink.send(ack_seg.encode()).await.is_ok() {
-                                sink = Some(new_sink);
-                            } else {
-                                expiry = Some(Instant::now() + grace);
-                            }
-                        } else {
-                            expiry = Some(Instant::now() + grace);
-                        }
                     }
-                    Some(PollEvent::Detach { generation }) => {
-                        if generation == current_generation {
-                            sink = None;
-                            expiry = Some(Instant::now() + grace);
-                        }
+                    backlog = endpoint.replay().into();
+                    backlog.push_back(Segment::Ack { ack: endpoint.highest_delivered() });
+                    sink = Some(new_sink);
+                }
+                Some(PollEvent::Detach { generation }) => {
+                    if generation == current_generation {
+                        sink = None;
+                        backlog.clear();
+                        expiry = Some(Instant::now() + grace);
                     }
                 }
-            }
-            outbound = outbound_rx.recv() => {
-                match outbound {
-                    None => break 'session, // handler finished
-                    Some(payload) => match endpoint.queue_outbound(payload) {
-                        Ok(seg) => {
-                            if let Some(s) = sink.as_ref() {
-                                if s.send(seg.encode()).await.is_err() {
-                                    sink = None;
-                                    expiry = Some(Instant::now() + grace);
-                                }
-                            }
-                        }
-                        Err(Overflow) => break 'session, // hard-close: peer not acking
-                    },
+            },
+            outbound = outbound_rx.recv(), if take_outbound => match outbound {
+                None => {
+                    drained = true;
+                    expiry = Some(Instant::now() + FINAL_FLUSH);
                 }
-            }
-            incoming = segin_rx.recv() => {
-                match incoming {
-                    None => break 'session,
-                    Some(bytes) => {
-                        if !handle_incoming(&mut endpoint, &bytes, &deliver_tx).await {
-                            break 'session; // handler gone
-                        }
+                Some(payload) => match endpoint.queue_outbound(payload) {
+                    // Detached, the segment waits in the resend buffer for the next attach.
+                    Ok(segment) => if attached { backlog.push_back(segment) },
+                    Err(Overflow) => break, // hard-close: peer not acking
+                },
+            },
+            incoming = segin_rx.recv() => match incoming {
+                None => break,
+                Some(bytes) => {
+                    if !handle_incoming(&mut endpoint, &bytes, &deliver_tx).await {
+                        handler_done = true;
                     }
                 }
-            }
+            },
         }
     }
 
@@ -706,6 +726,15 @@ async fn server_pump(
     // None -> mux tears down); remove ourselves from the registry.
     drop(deliver_tx);
     sessions.lock().unwrap().remove(&sid);
+}
+
+/// Resolves once the SSE stream can take a segment (`None` if it is gone);
+/// pends without one.
+async fn room(sink: Option<mpsc::Sender<Vec<u8>>>) -> Option<mpsc::OwnedPermit<Vec<u8>>> {
+    match sink {
+        Some(s) => s.reserve_owned().await.ok(),
+        None => std::future::pending().await,
+    }
 }
 
 // ---------------------------------------------------------------------------

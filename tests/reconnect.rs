@@ -447,3 +447,65 @@ async fn idle_session_expires_after_grace() {
         "idle session should expire and be removed after the grace period"
     );
 }
+
+/// A down stream nobody reads must not stall the session: inbound segments
+/// still reach the handler, and a finished handler still ends the session.
+#[tokio::test]
+async fn stalled_sse_stream_does_not_wedge_the_server_session() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let (got_tx, mut got_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let registry = SessionRegistry::new(Duration::from_secs(30), move |t: ServerTransport| {
+            let got_tx = got_tx.clone();
+            async move {
+                let (mut sink, mut source) = Box::new(t).split();
+                let flood = async {
+                    for _ in 0..500 {
+                        if sink.send(vec![0u8; 64]).await.is_err() {
+                            return;
+                        }
+                    }
+                };
+                let recv = async {
+                    if let Ok(Some(msg)) = source.recv().await {
+                        let _ = got_tx.send(msg);
+                    }
+                };
+                tokio::select! {
+                    () = flood => {}
+                    () = recv => {}
+                }
+            }
+        });
+
+        let attachment = registry.attach("stalled", 0).unwrap();
+        let data = culvert::transport::reliable::Segment::Data {
+            seq: 1,
+            ack: 0,
+            payload: b"up".to_vec(),
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !matches!(registry.push("stalled", data.encode()), PushResult::Ok) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "push never accepted"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let got = tokio::time::timeout(Duration::from_secs(5), got_rx.recv())
+            .await
+            .expect("inbound segment stuck behind a full down stream");
+        assert_eq!(got.unwrap(), b"up");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !matches!(registry.push("stalled", vec![]), PushResult::NotFound) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "finished session lingers behind a stalled down stream"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        drop(attachment);
+    })
+    .await
+    .expect("test timed out");
+}
