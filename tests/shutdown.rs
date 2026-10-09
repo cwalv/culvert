@@ -401,14 +401,24 @@ async fn sigterm_ends_connect_gracefully() {
     .expect("test timed out");
 }
 
-/// `culvert serve` given SIGTERM tells its client why, removes its
-/// forward's socket file and exits 0.
-#[tokio::test]
-async fn sigterm_ends_serve_gracefully() {
+/// `culvert serve` given SIGTERM while its forward is relaying to the
+/// client lets that connection deliver every byte, tells its client why,
+/// removes its forward's socket file and exits 0.
+async fn sigterm_ends_serve(kind: Kind, name: &str) {
+    const LEN: usize = 4 << 20;
     timeout(TEST_TIMEOUT, async {
-        let fx = Fixture::new("term-s");
-        let echo = fx.path("echo.sock");
-        let _echo = echo_server(&echo);
+        let fx = Fixture::new(name);
+        let source = fx.path("source.sock");
+        let sources = tokio::net::UnixListener::bind(&source).unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = sources.accept().await {
+                tokio::spawn(async move {
+                    let _ = sock.write_all(&vec![9u8; LEN]).await;
+                    let _ = sock.shutdown().await;
+                    let _ = sock.read_to_end(&mut Vec::new()).await;
+                });
+            }
+        });
         let listen = fx.path("listen.sock");
         let free = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = free.local_addr().unwrap();
@@ -420,22 +430,40 @@ async fn sigterm_ends_serve_gracefully() {
             "--base-path".into(),
             "/".into(),
             "--forward".into(),
-            format!("unix:{} => peer:unix:{}", listen.display(), echo.display()),
+            format!(
+                "unix:{} => peer:unix:{}",
+                listen.display(),
+                source.display()
+            ),
         ];
         args.extend(key_args(&fx, true));
         let mut child = culvert(&args).spawn().unwrap();
         let stderr = tokio::spawn(event_lines(child.stderr.take().unwrap()));
 
-        let mut client = fx.client_cfg(vec![], &[&echo]);
+        let mut client = fx.client_cfg(vec![], &[&source]);
         client.tuning = tuning();
         let mut c = client.events.subscribe();
-        let task = dial_loop(format!("http://{addr}"), TransportKind::Ws, client);
+        let task = dial_loop(format!("http://{addr}"), transport(kind), client);
+        next(&mut c, Ev::SessionUp).await;
         let mut sock = connect_unix(&listen).await;
-        assert_echo(&mut sock, b"through the binary").await;
-        drop(sock);
-        next(&mut c, Ev::StreamClosed).await;
+        let mut first = [0u8; 1];
+        timeout(BOUND, sock.read_exact(&mut first))
+            .await
+            .expect("nothing came through the forward")
+            .unwrap();
 
         sigterm(&child);
+        let mut got = 1;
+        timeout(BOUND, async {
+            let mut buf = vec![0u8; 64 * 1024];
+            while let Ok(n @ 1..) = sock.read(&mut buf).await {
+                got += n;
+            }
+        })
+        .await
+        .expect("the forwarded connection was not drained");
+        assert_eq!(got, LEN, "the forwarded connection lost bytes");
+        drop(sock);
         let theirs = next(&mut c, Ev::SessionDown).await;
         assert_eq!(theirs.cause, Some(Cause::Shutdown), "{theirs:#?}");
         let status = timeout(BOUND, child.wait())
@@ -454,4 +482,14 @@ async fn sigterm_ends_serve_gracefully() {
     })
     .await
     .expect("test timed out");
+}
+
+#[tokio::test]
+async fn sigterm_ends_serve_gracefully_over_ws() {
+    sigterm_ends_serve(Kind::Ws, "term-s-ws").await;
+}
+
+#[tokio::test]
+async fn sigterm_ends_serve_gracefully_over_sse() {
+    sigterm_ends_serve(Kind::Sse, "term-s-sse").await;
 }

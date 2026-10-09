@@ -73,20 +73,26 @@ pub async fn run(args: ServeArgs, shutdown: Shutdown) -> Result<()> {
     log_dial_policy(&policy);
 
     let work = async {
+        // Kept serving until the sessions have ended: an sse session's pushes
+        // and polls, its drain and its Bye included, each need a request.
+        let serving = listen(listener, app, &link);
+        tokio::pin!(serving);
         tokio::select! {
-            r = listen(listener, app, &link) => r.context("axum serve"),
+            r = &mut serving => return r.context("axum serve"),
             never = metrics.log_periodically(&telemetry) => match never {},
-            () = shutdown.begun() => {
-                // Each session bounds its own drain and flush; this bounds a
-                // session still in its handshake.
-                let bound = ms(stopping.shutdown_drain_ms + 2 * stopping.shutdown_flush_ms);
-                if tokio::time::timeout(bound, shutdown.finished()).await.is_err() {
-                    tracing::warn!("culvert serve: sessions still running after {bound:?}; exiting");
-                }
-                listeners.release().await;
-                Ok(())
-            }
+            () = shutdown.begun() => {}
         }
+        // Each session bounds its own drain and flush; this bounds a session
+        // still in its handshake.
+        let bound = ms(stopping.shutdown_drain_ms + 2 * stopping.shutdown_flush_ms);
+        tokio::select! {
+            r = tokio::time::timeout(bound, shutdown.finished()) => if r.is_err() {
+                tracing::warn!("culvert serve: sessions still running after {bound:?}; exiting");
+            },
+            r = &mut serving => r.context("axum serve")?,
+        }
+        listeners.release().await;
+        Ok(())
     };
     events.exporting(&otlp, work).await
 }
