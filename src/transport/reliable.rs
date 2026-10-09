@@ -471,11 +471,8 @@ async fn client_pump(
             }
             let ack_at = ack_due(&endpoint, &mut ack_at, ack_flush)
                 .filter(|_| idle.is_some() || batch.is_some());
-            let take = !closed
-                && match batch {
-                    Some(batch) => backlog.bytes < batch,
-                    None => idle.is_some(),
-                };
+            let take =
+                !closed && (idle.is_some() || batch.is_some_and(|batch| backlog.bytes < batch));
 
             tokio::select! {
                 (sink, sent) = in_flight(&mut posting) => {

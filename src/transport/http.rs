@@ -9,7 +9,9 @@
 //! a dropped SSE stream is re-attached rather than starting over.
 //!
 //! Wire framing: one reliability [`Segment`](super::reliable::Segment) per SSE
-//! `data:` event (base64) going down, one raw POST body going up. Keepalive `:`
+//! `data:` event (base64) going down; going up, raw segments back to back in a
+//! POST body, more than one only toward a server whose `/poll` response names
+//! [`PUSH_BATCH_HEADER`]. Keepalive `:`
 //! comments flow every `transport.sse.keepalive_interval_ms` (under the ~10s
 //! egress-proxy silence cutoff).
 
@@ -184,8 +186,8 @@ impl LinkSink for PushSink {
 
     /// A `503` is the server's inbound queue for the session being full:
     /// backpressure, so the same body goes again on the same link.
-    async fn send(&mut self, segment: Vec<u8>) -> Result<()> {
-        let body = Bytes::from(segment);
+    async fn send(&mut self, body: Vec<u8>) -> Result<()> {
+        let body = Bytes::from(body);
         loop {
             let resp = self
                 .http
@@ -596,6 +598,14 @@ mod tests {
     #[tokio::test]
     async fn a_server_without_the_batch_header_gets_one_segment_per_post() {
         let bodies = bodies_for(None, 40).await;
+        assert!(bodies.iter().all(|&n| n == 1), "{bodies:?}");
+    }
+
+    /// A batch smaller than one segment, from a server or a hop, still
+    /// moves everything, one segment per body.
+    #[tokio::test]
+    async fn a_batch_under_one_segment_posts_them_one_by_one() {
+        let bodies = bodies_for(Some(0), 10).await;
         assert!(bodies.iter().all(|&n| n == 1), "{bodies:?}");
     }
 
