@@ -100,9 +100,10 @@ fn client_cfg(fx: &Fixture, listen: &Path, echo: &Path) -> SessionConfig {
 }
 
 /// Over ws: both ends name the same session and each other's key, the
-/// forward is bound, a stream reports what it moved, and a cut link ends
-/// the session on both ends as `peer_closed`, failing a stream still open
-/// as `tunnel_down` and unbinding the forward first.
+/// forward is bound for the process, a stream reports what it moved, and a
+/// cut link ends the session on both ends as `peer_closed`, failing a
+/// stream still open as `tunnel_down`; the forward is unbound only when the
+/// client goes.
 #[tokio::test]
 async fn a_session_reports_every_transition_and_a_cut_link_as_peer_closed() {
     timeout(TEST_TIMEOUT, async {
@@ -145,7 +146,7 @@ async fn a_session_reports_every_transition_and_a_cut_link_as_peer_closed() {
         let target = format!("unix:{}", echo.display());
         assert_eq!(bound.listen.as_deref(), Some(listen.as_str()));
         assert_eq!(bound.forward.as_deref(), Some(target.as_str()));
-        assert_eq!(bound.session.as_deref(), Some(id.as_str()));
+        assert_eq!(bound.session, None);
 
         let mut sock = connect_unix(&local).await;
         assert_echo(&mut sock, b"12345").await;
@@ -172,8 +173,6 @@ async fn a_session_reports_every_transition_and_a_cut_link_as_peer_closed() {
         assert_eq!(closed.stream, held_id);
         assert_eq!(closed.cause, Some(Cause::TunnelDown), "{closed:#?}");
         assert_eq!((closed.bytes_out, closed.bytes_in), (Some(4), Some(4)));
-        let unbound = next(&mut c, Kind::ForwardUnbound).await;
-        assert_eq!(unbound.listen.as_deref(), Some(listen.as_str()));
         let c_down = down(&mut c, Cause::PeerClosed).await;
         let s_down = down(&mut s, Cause::PeerClosed).await;
         for e in [&c_down, &s_down] {
@@ -181,7 +180,10 @@ async fn a_session_reports_every_transition_and_a_cut_link_as_peer_closed() {
             assert!(e.bytes_out >= Some(9) && e.bytes_in >= Some(9), "{e:#?}");
             assert!(e.duration_ms.is_some());
         }
-        task.abort();
+        assert!(task.await.unwrap().is_err());
+        let unbound = next(&mut c, Kind::ForwardUnbound).await;
+        assert_eq!(unbound.listen.as_deref(), Some(listen.as_str()));
+        assert!(!local.exists(), "the listener's path outlived the client");
     })
     .await
     .expect("test timed out");

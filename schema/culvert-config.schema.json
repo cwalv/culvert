@@ -73,6 +73,7 @@
         "tcp_nodelay": true,
         "copy_buffer_bytes": 65536,
         "dial_timeout_ms": 10000,
+        "session_wait_ms": 30000,
         "probe": {
           "enabled": true,
           "idle_ms": 60000,
@@ -426,6 +427,13 @@
           "minimum": 0,
           "description": "Deadline for dialing a forward's target for the peer, in milliseconds; a dial that misses it fails the stream with `dial_timeout`, which the peer is told. Default: 10000. Each side may set its own value.",
           "default": 10000
+        },
+        "session_wait_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "How long a connection accepted on a forward listener while no session is up (a reconnect in progress) waits for one, in milliseconds, before it is closed. Default: 30000. Each side may set its own value.",
+          "default": 30000
         },
         "probe": {
           "$ref": "#/$defs/ProbeConfig",

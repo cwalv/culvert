@@ -1,17 +1,20 @@
-use std::future::Future;
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::task::{ready, Context as TaskContext, Poll};
 use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
+use tokio::sync::{watch, Mutex as AsyncMutex};
 
 use crate::config::{ms, Config, ForwardConfig, ProbeConfig};
-use crate::events::{Cause, Kind, Scope};
+use crate::events::{Cause, Kind, Scope, Side};
 use crate::metrics::{ForwardStat, Metrics};
 use crate::mux::{DownWatch, Mux, Refused, Stream};
+use crate::transport::AbortOnDrop;
 
 /// A forwardable endpoint: a Unix-domain socket path or a TCP host:port.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,21 +121,77 @@ pub enum Listener {
     Tcp(TcpListener),
 }
 
+/// A forward listener that could not be bound; for a unix path, says who
+/// owns what is in the way.
+#[derive(Debug)]
+pub struct BindFailed(pub String);
+
+impl std::fmt::Display for BindFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for BindFailed {}
+
 /// Bind a listener for `ep`. For a Unix socket, unlinks a stale path first
 /// (a prior unclean shutdown otherwise leaves `AddrInUse`).
-pub async fn bind_listener(ep: &Endpoint) -> Result<Listener> {
+pub async fn bind_listener(ep: &Endpoint) -> Result<Listener, BindFailed> {
     match ep {
         Endpoint::Unix(path) => {
-            let _ = std::fs::remove_file(path);
-            let listener = UnixListener::bind(path).with_context(|| format!("bind unix {path}"))?;
-            Ok(Listener::Unix(listener))
+            let unlinked = match std::fs::remove_file(path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            };
+            match UnixListener::bind(path) {
+                Ok(listener) => Ok(Listener::Unix(listener)),
+                Err(e) => {
+                    let mut why = format!("bind unix {path}: {e}");
+                    if let Err(e) = unlinked {
+                        why.push_str(&format!("; removing what is there failed: {e}"));
+                    }
+                    why.push_str(&owner_note(Path::new(path)));
+                    Err(BindFailed(why))
+                }
+            }
         }
-        Endpoint::Tcp(hostport) => {
-            let listener = TcpListener::bind(hostport)
-                .await
-                .with_context(|| format!("bind tcp {hostport}"))?;
-            Ok(Listener::Tcp(listener))
-        }
+        Endpoint::Tcp(hostport) => TcpListener::bind(hostport)
+            .await
+            .map(Listener::Tcp)
+            .map_err(|e| BindFailed(format!("bind tcp {hostport}: {e}"))),
+    }
+}
+
+/// Who owns `path`, if it exists, against who this process runs as.
+fn owner_note(path: &Path) -> String {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return String::new();
+    };
+    let me = std::fs::metadata("/proc/self").map(|m| m.uid()).ok();
+    let us = me.map_or("this process".into(), |uid| {
+        format!("this process runs as {}", user_name(uid))
+    });
+    format!(
+        " ({} exists, owned by {}; {us})",
+        path.display(),
+        user_name(meta.uid())
+    )
+}
+
+/// `uid` with its name from `/etc/passwd`, when it has one.
+fn user_name(uid: u32) -> String {
+    let name = std::fs::read_to_string("/etc/passwd")
+        .ok()
+        .and_then(|text| {
+            text.lines().find_map(|line| {
+                let mut fields = line.split(':');
+                let name = fields.next()?;
+                (fields.nth(1)?.parse::<u32>().ok()? == uid).then(|| name.to_string())
+            })
+        });
+    match name {
+        Some(name) => format!("uid {uid} ({name})"),
+        None => format!("uid {uid}"),
     }
 }
 
@@ -195,97 +254,214 @@ async fn dial_now(ep: &Endpoint, cfg: &ForwardConfig) -> Result<Box<dyn Socket>>
     }
 }
 
-/// Run the listening side of every locally-declared `Forward`: for each
-/// accepted connection, open a mux stream telling the peer to dial
-/// `dial_on_peer`, and relay bytes until either side closes.
-///
-/// Also records per-forward telemetry (connections, bytes) and, per forward,
-/// runs an idle-gated dial-check probe (see [`idle_probe`]).
-///
-/// The listeners and probes live inside this future rather than in spawned
-/// tasks, so dropping it closes the listeners synchronously and the next
-/// session can bind the same endpoints immediately. Each listener emits
-/// `forward_bound` once bound and `forward_unbound` as it closes.
-pub async fn run_listen_side(
-    mux: Arc<Mux>,
-    forwards: Vec<Forward>,
-    cfg: &Config,
-    metrics: &Metrics,
-    scope: &Scope,
-) -> Result<()> {
-    // Callers select! this against the accept side, where the first future to
-    // finish ends the session — so with nothing to listen on, pend forever
-    // rather than return.
-    if forwards.is_empty() {
-        std::future::pending::<()>().await;
-    }
-    let mut bound = Vec::new();
-    let mut loops: Vec<Pin<Box<dyn Future<Output = ()> + Send>>> = Vec::new();
-    for fwd in forwards {
-        let listener = bind_listener(&fwd.listen).await?;
-        let dial_spec = fwd.dial_on_peer.to_spec();
-        let listen_spec = fwd.listen.to_spec();
-        bound.push(Bound::new(scope, &listen_spec, &dial_spec));
-        let stat = metrics.forward(&dial_spec);
-        // Idle-gated active dial-check: real traffic (on_open/on_close)
-        // suppresses it, so it adds traffic only in quiet times.
-        if cfg.forward.probe.enabled {
-            let probe = idle_probe(
-                mux.clone(),
-                dial_spec.clone(),
-                stat.clone(),
-                cfg.forward.probe.clone(),
-            );
-            loops.push(Box::pin(probe));
-        }
-        let accept = accept_loop(
-            listener,
-            mux.clone(),
-            Endpoints {
-                listen: Some(listen_spec),
-                dial: dial_spec,
-            },
-            stat,
-            &cfg.forward,
-            scope.clone(),
-        );
-        loops.push(Box::pin(accept));
-    }
-    futures::future::join_all(loops).await;
-    drop(bound);
-    Ok(())
+/// The forward listeners of one process: bound by the first main session
+/// admitted, kept across the sessions after it, each accepted connection
+/// relayed over whichever session is live. A connection accepted while
+/// none is waits up to `forward.session_wait_ms` for one.
+pub struct Listeners {
+    live: watch::Sender<Live>,
+    bound: AsyncMutex<Vec<BoundForward>>,
 }
 
-/// A bound forward listener, for its events.
-struct Bound {
+impl Default for Listeners {
+    fn default() -> Listeners {
+        Listeners {
+            live: watch::Sender::new(Live::Gap),
+            bound: AsyncMutex::default(),
+        }
+    }
+}
+
+/// The session new connections go to.
+#[derive(Clone)]
+enum Live {
+    Gap,
+    /// Held weakly: the listeners never keep a session's tunnel up.
+    Up(Weak<Mux>, Box<Scope>),
+    /// Released: connections still waiting are closed.
+    Released,
+}
+
+impl Live {
+    fn session(&self) -> Option<(Arc<Mux>, Scope)> {
+        match self {
+            Live::Up(mux, scope) => mux
+                .upgrade()
+                .filter(|mux| !mux.is_down())
+                .map(|mux| (mux, Scope::clone(scope))),
+            _ => None,
+        }
+    }
+}
+
+impl Listeners {
+    /// Bind every forward of `forwards` not bound yet, emitting
+    /// `forward_bound` on `scope`. A client stops at the first that fails
+    /// ([`BindFailed`]); a server emits `forward_bind_failed` for it and
+    /// binds the rest, trying it again on the next call.
+    pub async fn bind(
+        &self,
+        forwards: &[Forward],
+        cfg: &Config,
+        metrics: &Metrics,
+        scope: &Scope,
+    ) -> Result<()> {
+        let mut bound = self.bound.lock().await;
+        for fwd in forwards {
+            if bound.iter().any(|b| b.listen == fwd.listen) {
+                continue;
+            }
+            let dial = fwd.dial_on_peer.to_spec();
+            let listen = fwd.listen.to_spec();
+            let listener = match bind_listener(&fwd.listen).await {
+                Ok(listener) => listener,
+                Err(failed) if scope.side() == Side::Server => {
+                    tracing::warn!("forward {listen} => peer {dial} not bound: {failed}");
+                    scope.emit(Kind::ForwardBindFailed, |e| {
+                        e.listen = Some(listen.clone());
+                        e.forward = Some(dial.clone());
+                        e.cause = Some(Cause::ForwardFailed);
+                        e.reason = Some(failed.0.clone());
+                    });
+                    continue;
+                }
+                Err(failed) => return Err(failed.into()),
+            };
+            let identity = match &fwd.listen {
+                Endpoint::Unix(path) => std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino())),
+                Endpoint::Tcp(_) => None,
+            };
+            let stat = metrics.forward(&dial);
+            let mut tasks = vec![AbortOnDrop(tokio::spawn(accept_loop(
+                listener,
+                self.live.subscribe(),
+                Endpoints {
+                    listen: Some(listen.clone()),
+                    dial: dial.clone(),
+                },
+                stat.clone(),
+                cfg.forward.clone(),
+            )))];
+            // Idle-gated active dial-check: real traffic (on_open/on_close)
+            // suppresses it, so it adds traffic only in quiet times.
+            if cfg.forward.probe.enabled {
+                tasks.push(AbortOnDrop(tokio::spawn(idle_probe(
+                    self.live.subscribe(),
+                    dial.clone(),
+                    stat,
+                    cfg.forward.probe.clone(),
+                ))));
+            }
+            scope.emit(Kind::ForwardBound, |e| {
+                e.listen = Some(listen.clone());
+                e.forward = Some(dial.clone());
+            });
+            bound.push(BoundForward {
+                listen: fwd.listen.clone(),
+                identity,
+                _tasks: tasks,
+                scope: scope.clone(),
+                dial,
+            });
+        }
+        self.live.send_if_modified(|live| match live {
+            Live::Released => {
+                *live = Live::Gap;
+                true
+            }
+            _ => false,
+        });
+        Ok(())
+    }
+
+    /// New connections go to `mux` until the returned guard drops.
+    pub fn publish(&self, mux: &Arc<Mux>, scope: &Scope) -> Published<'_> {
+        self.live
+            .send_replace(Live::Up(Arc::downgrade(mux), Box::new(scope.clone())));
+        Published {
+            listeners: self,
+            mux: Arc::downgrade(mux),
+        }
+    }
+
+    /// Close every listener, unlinking each unix path still ours, and every
+    /// connection waiting for a session; relays already running go on.
+    pub async fn release(&self) {
+        let released = std::mem::take(&mut *self.bound.lock().await);
+        self.live.send_replace(Live::Released);
+        drop(released);
+    }
+}
+
+impl Drop for Listeners {
+    fn drop(&mut self) {
+        self.live.send_replace(Live::Released);
+        self.bound.get_mut().clear();
+    }
+}
+
+/// See [`Listeners::publish`].
+pub struct Published<'a> {
+    listeners: &'a Listeners,
+    mux: Weak<Mux>,
+}
+
+impl Drop for Published<'_> {
+    fn drop(&mut self) {
+        self.listeners.live.send_if_modified(|live| match live {
+            Live::Up(mux, _) if mux.ptr_eq(&self.mux) => {
+                *live = Live::Gap;
+                true
+            }
+            _ => false,
+        });
+    }
+}
+
+/// A bound forward listener: its tasks, and the path to unlink.
+struct BoundForward {
+    listen: Endpoint,
+    /// The unix socket file this side bound, to unlink only while it is
+    /// still that file.
+    identity: Option<(u64, u64)>,
+    _tasks: Vec<AbortOnDrop>,
     scope: Scope,
-    listen: String,
     dial: String,
 }
 
-impl Bound {
-    fn new(scope: &Scope, listen: &str, dial: &str) -> Bound {
-        let bound = Bound {
-            scope: scope.clone(),
-            listen: listen.to_string(),
-            dial: dial.to_string(),
-        };
-        bound.emit(Kind::ForwardBound);
-        bound
-    }
-
-    fn emit(&self, kind: Kind) {
-        self.scope.emit(kind, |e| {
-            e.listen = Some(self.listen.clone());
+impl Drop for BoundForward {
+    fn drop(&mut self) {
+        if let (Endpoint::Unix(path), Some(ours)) = (&self.listen, self.identity) {
+            let now = std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()));
+            if now == Some(ours) {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        self.scope.emit(Kind::ForwardUnbound, |e| {
+            e.listen = Some(self.listen.to_spec());
             e.forward = Some(self.dial.clone());
         });
     }
 }
 
-impl Drop for Bound {
-    fn drop(&mut self) {
-        self.emit(Kind::ForwardUnbound);
-    }
+/// The live session, waiting up to `wait` for one; `None` if none comes or
+/// the listeners are released.
+async fn live_session(
+    mut live: watch::Receiver<Live>,
+    wait: std::time::Duration,
+) -> Option<(Arc<Mux>, Scope)> {
+    let waiting = async {
+        loop {
+            let now = live.borrow_and_update().clone();
+            if let Some(up) = now.session() {
+                return Some(up);
+            }
+            if matches!(now, Live::Released) || live.changed().await.is_err() {
+                return None;
+            }
+        }
+    };
+    tokio::time::timeout(wait, waiting).await.ok().flatten()
 }
 
 /// What a forwarded stream's events name: the local listener, if this side
@@ -364,27 +540,37 @@ fn peer_refusal(refused: &Refused) -> (Cause, String) {
 
 async fn accept_loop(
     listener: Listener,
-    mux: Arc<Mux>,
+    live: watch::Receiver<Live>,
     at: Endpoints,
     stat: Arc<ForwardStat>,
-    cfg: &ForwardConfig,
-    scope: Scope,
+    cfg: ForwardConfig,
 ) {
+    let wait = ms(cfg.session_wait_ms);
     loop {
-        let sock = match listener.accept(cfg).await {
+        let sock = match listener.accept(&cfg).await {
             Ok(sock) => sock,
             Err(e) => {
                 tracing::warn!("forward listener accept failed: {e:#}");
                 continue;
             }
         };
-        let stream = mux.open(at.dial.clone()).await;
-        stat.on_open();
-        let events = StreamEvents::open(&scope, &at, stream.id());
-        let copy_buffer = cfg.copy_buffer_bytes as usize;
-        let down = mux.watch();
+        let live = live.clone();
+        let at = at.clone();
         let stat = stat.clone();
+        let copy_buffer = cfg.copy_buffer_bytes as usize;
         tokio::spawn(async move {
+            let Some((mux, scope)) = live_session(live, wait).await else {
+                tracing::debug!(
+                    "forward {}: no session within {wait:?}; closing a connection",
+                    at.dial
+                );
+                return;
+            };
+            let stream = mux.open(at.dial.clone()).await;
+            let down = mux.watch();
+            drop(mux);
+            stat.on_open();
+            let events = StreamEvents::open(&scope, &at, stream.id());
             let relayed = relay(sock, stream, down, copy_buffer).await;
             stat.on_close(relayed.to_peer, relayed.from_peer);
             if let Some((cause, _)) = &relayed.failed {
@@ -591,42 +777,50 @@ fn classify_dial_error(e: &anyhow::Error) -> String {
 }
 
 /// Per-forward idle-gated dial-check. Every `interval_ms`, if the forward has
-/// had no live connection for `idle_ms`, open a `probe:<spec>` stream; the peer
-/// dials the target and returns a status payload. Records the result and warns
-/// on failure. Adds no traffic while the forward is in use.
-async fn idle_probe(mux: Arc<Mux>, dial_spec: String, stat: Arc<ForwardStat>, cfg: ProbeConfig) {
+/// had no live connection for `idle_ms` and a session is live, open a
+/// `probe:<spec>` stream; the peer dials the target and returns a status
+/// payload. Records the result and warns on failure. Adds no traffic while
+/// the forward is in use.
+async fn idle_probe(
+    live: watch::Receiver<Live>,
+    dial_spec: String,
+    stat: Arc<ForwardStat>,
+    cfg: ProbeConfig,
+) {
     let idle = ms(cfg.idle_ms);
     let interval = ms(cfg.interval_ms);
     let timeout = ms(cfg.timeout_ms);
-    {
-        loop {
-            tokio::time::sleep(interval).await;
-            if !stat.is_idle(idle) {
-                continue;
-            }
-            let mut s = mux.open(format!("probe:{dial_spec}")).await;
-            let mut buf = Vec::new();
-            let result = match tokio::time::timeout(timeout, s.read_to_end(&mut buf)).await {
-                Ok(Ok(_)) => {
-                    let status = String::from_utf8_lossy(&buf);
-                    if status.is_empty() {
-                        "err:noresponse".to_string()
-                    } else {
-                        status.into_owned()
-                    }
-                }
-                Ok(Err(_)) => "err:io".to_string(),
-                Err(_) => "err:timeout".to_string(),
-            };
-            if result == "ok" {
-                tracing::debug!("forward probe {dial_spec}: ok");
-            } else {
-                tracing::warn!(
-                    "forward probe {dial_spec}: {result} (target unreachable while forward idle)"
-                );
-            }
-            stat.on_probe(&result);
+    loop {
+        tokio::time::sleep(interval).await;
+        if !stat.is_idle(idle) {
+            continue;
         }
+        let Some((mux, _)) = live.borrow().session() else {
+            continue;
+        };
+        let mut s = mux.open(format!("probe:{dial_spec}")).await;
+        drop(mux);
+        let mut buf = Vec::new();
+        let result = match tokio::time::timeout(timeout, s.read_to_end(&mut buf)).await {
+            Ok(Ok(_)) => {
+                let status = String::from_utf8_lossy(&buf);
+                if status.is_empty() {
+                    "err:noresponse".to_string()
+                } else {
+                    status.into_owned()
+                }
+            }
+            Ok(Err(_)) => "err:io".to_string(),
+            Err(_) => "err:timeout".to_string(),
+        };
+        if result == "ok" {
+            tracing::debug!("forward probe {dial_spec}: ok");
+        } else {
+            tracing::warn!(
+                "forward probe {dial_spec}: {result} (target unreachable while forward idle)"
+            );
+        }
+        stat.on_probe(&result);
     }
 }
 

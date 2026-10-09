@@ -146,7 +146,6 @@ struct Incumbent {
     instance: Option<String>,
     mux: Arc<Mux>,
     end: oneshot::Sender<Bye>,
-    released: oneshot::Receiver<()>,
     refusals: Throttle,
 }
 
@@ -234,7 +233,6 @@ async fn handle_session(t: Box<dyn Transport>, cfg: &SessionConfig, slot: &Slot)
         return;
     }
     let (end_tx, end_rx) = oneshot::channel::<Bye>();
-    let (released_tx, released_rx) = oneshot::channel::<()>();
     let replaced = {
         let mut slot = slot.0.lock().await;
         match judge(slot.as_ref(), &ask, &from, &cfg.tuning) {
@@ -274,10 +272,6 @@ async fn handle_session(t: Box<dyn Transport>, cfg: &SessionConfig, slot: &Slot)
                         }
                         let _ = prev.end.send(bye.clone());
                     }
-                    let takeover = ms(cfg.tuning.session.takeover_timeout_ms);
-                    if tokio::time::timeout(takeover, prev.released).await.is_err() {
-                        tracing::warn!("previous session did not release within {takeover:?}");
-                    }
                 }
                 *slot = Some(Incumbent {
                     from: from.clone(),
@@ -285,7 +279,6 @@ async fn handle_session(t: Box<dyn Transport>, cfg: &SessionConfig, slot: &Slot)
                     instance: ask.instance.clone(),
                     mux: mux.clone(),
                     end: end_tx,
-                    released: released_rx,
                     refusals: Throttle::new(ms(cfg.tuning.session.refusal_log_interval_ms)),
                 });
                 replaced
@@ -301,8 +294,6 @@ async fn handle_session(t: Box<dyn Transport>, cfg: &SessionConfig, slot: &Slot)
     let mut ended_by = None;
     let stop = async { ended_by = end_rx.await.ok() };
     let res = session::forward(&session, cfg, SessionRole::Main, stop).await;
-    // The session replacing this one waits for its listeners, not its Bye.
-    drop(released_tx);
     if let (Some(bye), true) = (&ended_by, admission) {
         say_bye(&mux, bye.clone(), cfg).await;
     }

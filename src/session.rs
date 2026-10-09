@@ -9,7 +9,7 @@ use anyhow::{anyhow, Context, Result};
 
 use crate::config::{ms, Config};
 use crate::events::{Cause, Events, Lifecycle, Scope, Side};
-use crate::forward::{self, DialPolicy, Forward};
+use crate::forward::{self, DialPolicy, Forward, Listeners};
 use crate::hello::{Ask, Hello, PeerLog, SessionRole};
 use crate::metrics::Metrics;
 use crate::mux::Mux;
@@ -27,6 +27,9 @@ pub struct SessionConfig {
     pub metrics: Arc<Metrics>,
     pub peer_log: Arc<PeerLog>,
     pub events: Arc<Events>,
+    /// The `forwards` listeners, shared by every clone of this config: one
+    /// set per process, across its sessions.
+    pub listeners: Arc<Listeners>,
     /// Client only: the kind of session this client asks for.
     pub role: SessionRole,
     /// Client only: names this client to the server, the same across its
@@ -52,6 +55,7 @@ impl SessionConfig {
             metrics: Arc::default(),
             peer_log: Arc::default(),
             events: Arc::default(),
+            listeners: Arc::default(),
             role: SessionRole::Main,
             instance: uuid::Uuid::new_v4().simple().to_string(),
         }
@@ -262,12 +266,12 @@ async fn handshake(
 }
 
 /// Forward in both directions until the mux goes down, a forwarder side
-/// fails, or `stop` resolves. Only a main session binds `cfg.forwards`. On
-/// return the local listeners are closed, the mux is down, so every relay
-/// still using it fails, and the session's `session_down` is emitted. Every
-/// end but `stop` is an error: the peer's [`crate::proto::Bye`] if it gave a
-/// reason, else why the mux went down ([`crate::mux::Down`]) or the
-/// forwarder failed.
+/// fails, or `stop` resolves. A main session binds `cfg.forwards` if they
+/// are not bound yet ([`Listeners::bind`]) and takes their connections while
+/// it runs. On return the mux is down, so every relay still using it fails,
+/// and the session's `session_down` is emitted. Every end but `stop` is an
+/// error: the peer's [`crate::proto::Bye`] if it gave a reason, else why the
+/// mux went down ([`crate::mux::Down`]) or the forwarder failed.
 pub async fn run(
     session: Session,
     cfg: &SessionConfig,
@@ -278,9 +282,9 @@ pub async fn run(
     end(session, res, None)
 }
 
-/// [`run`] without taking the mux down: on return the local listeners are
-/// closed, but the mux may still be up for the caller to [`end`]. `Ok` only
-/// when `stop` resolved.
+/// [`run`] without taking the mux down: on return the session no longer
+/// takes new connections, but the mux may still be up for the caller to
+/// [`end`]. `Ok` only when `stop` resolved.
 pub async fn forward(
     session: &Session,
     cfg: &SessionConfig,
@@ -288,16 +292,19 @@ pub async fn forward(
     stop: impl Future<Output = ()>,
 ) -> Result<()> {
     let mux = &session.mux;
-    let forwards = match role {
-        SessionRole::Main => cfg.forwards.clone(),
-        SessionRole::Side => Vec::new(),
-    };
     let scope = session.scope();
-    if role == SessionRole::Main {
-        cfg.metrics.track(mux);
-    }
+    let _published = match role {
+        SessionRole::Main => {
+            let process = Scope::new(&cfg.events, scope.side());
+            cfg.listeners
+                .bind(&cfg.forwards, &cfg.tuning, &cfg.metrics, &process)
+                .await?;
+            cfg.metrics.track(mux);
+            Some(cfg.listeners.publish(mux, scope))
+        }
+        SessionRole::Side => None,
+    };
     let res = tokio::select! {
-        r = forward::run_listen_side(mux.clone(), forwards, &cfg.tuning, &cfg.metrics, scope) => r.context("forward listen side"),
         r = forward::run_accept_side(mux.clone(), cfg.policy.clone(), cfg.metrics.clone(), &cfg.tuning.forward, scope) => r.context("forward accept side"),
         () = stop => return Ok(()),
     };

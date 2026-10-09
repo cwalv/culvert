@@ -6,7 +6,7 @@ use anyhow::{anyhow, Result};
 use crate::cli::{ConnectArgs, TransportKind};
 use crate::config::{ms, Config};
 use crate::events::{Cause, Lifecycle, Side};
-use crate::forward::{DialPolicy, Forward};
+use crate::forward::{BindFailed, DialPolicy, Forward};
 use crate::keys;
 use crate::mux::Down;
 use crate::proto::{Bye, Cause as ProtoCause};
@@ -50,7 +50,8 @@ pub fn session_config(args: &ConnectArgs) -> Result<SessionConfig> {
 
 /// Run sessions back to back, per `reconnect`. A refusal is logged once per
 /// `session.refusal_log_interval_ms` while it repeats; a client taken over
-/// waits `reconnect.bumped_backoff_ms` and stops asking to take over.
+/// releases its forward listeners, waits `reconnect.bumped_backoff_ms` and
+/// stops asking to take over. A forward that cannot be bound ends the loop.
 pub async fn dial_loop(url: &str, kind: TransportKind, cfg: &SessionConfig) -> Result<()> {
     let mut cfg = cfg.clone();
     let mut refusals = Throttle::new(ms(cfg.tuning.session.refusal_log_interval_ms));
@@ -66,6 +67,11 @@ pub async fn dial_loop(url: &str, kind: TransportKind, cfg: &SessionConfig) -> R
     loop {
         let started = Instant::now();
         let res = run_session(url, kind, &cfg, &mut refusals).await;
+        if let Err(e) = &res {
+            if e.chain().any(|c| c.is::<BindFailed>()) {
+                return res;
+            }
+        }
         let bye = res.as_ref().err().and_then(|e| e.downcast_ref::<Bye>());
         let refused = bye.is_some_and(|bye| bye.cause == ProtoCause::Refused);
         match bye {
@@ -92,6 +98,8 @@ pub async fn dial_loop(url: &str, kind: TransportKind, cfg: &SessionConfig) -> R
                         "culvert connect: no longer taking over, since another client took over this one"
                     );
                 }
+                // The main client is elsewhere now: its forwards are its own.
+                cfg.listeners.release().await;
                 tokio::time::sleep(wait).await;
                 backoff = min_backoff;
                 continue;

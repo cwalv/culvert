@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use culvert::config::{Config, MuxConfig};
 use culvert::events::{Events, Scope, Side};
-use culvert::forward::{self, DialPolicy, Endpoint, Forward};
+use culvert::forward::{self, DialPolicy, Endpoint, Forward, Listeners};
 use culvert::keys;
 use culvert::mux::{Mux, Peer};
 use culvert::secure::SecureChannel;
@@ -115,10 +115,13 @@ async fn run_test(allow_echo: bool) {
         listen: Endpoint::Unix(client_path.to_str().unwrap().to_string()),
         dial_on_peer: Endpoint::Unix(echo_path.to_str().unwrap().to_string()),
     }];
-    tokio::spawn(async move {
-        let scope = Scope::new(&Arc::new(Events::to(std::io::sink())), Side::Client);
-        forward::run_listen_side(mux, forwards, &Config::DEFAULT, &Default::default(), &scope).await
-    });
+    let scope = Scope::new(&Arc::new(Events::to(std::io::sink())), Side::Client);
+    let listeners = Listeners::default();
+    listeners
+        .bind(&forwards, &Config::DEFAULT, &Default::default(), &scope)
+        .await
+        .unwrap();
+    let _published = listeners.publish(&mux, &scope);
 
     // Wait for the client-side listener socket to actually exist before dialing it.
     for _ in 0..200 {

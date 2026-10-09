@@ -39,16 +39,19 @@ pub enum Kind {
     SessionDown,
     ForwardBound,
     ForwardUnbound,
+    /// A forward listener the server could not bind; it goes on without it.
+    ForwardBindFailed,
     StreamOpen,
     StreamClosed,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 6] = [
+    pub const ALL: [Kind; 7] = [
         Kind::SessionUp,
         Kind::SessionDown,
         Kind::ForwardBound,
         Kind::ForwardUnbound,
+        Kind::ForwardBindFailed,
         Kind::StreamOpen,
         Kind::StreamClosed,
     ];
@@ -59,6 +62,7 @@ impl Kind {
             Kind::SessionDown => "session_down",
             Kind::ForwardBound => "forward_bound",
             Kind::ForwardUnbound => "forward_unbound",
+            Kind::ForwardBindFailed => "forward_bind_failed",
             Kind::StreamOpen => "stream_open",
             Kind::StreamClosed => "stream_closed",
         }
