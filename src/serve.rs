@@ -66,11 +66,13 @@ pub async fn run(args: ServeArgs) -> Result<()> {
     }
     log_dial_policy(&policy);
 
-    tokio::select! {
-        r = listen(listener, app, &link) => r.context("axum serve"),
-        never = metrics.log_periodically(&telemetry) => match never {},
-        never = events.export(&otlp) => match never {},
-    }
+    let work = async {
+        tokio::select! {
+            r = listen(listener, app, &link) => r.context("axum serve"),
+            never = metrics.log_periodically(&telemetry) => match never {},
+        }
+    };
+    events.exporting(&otlp, work).await
 }
 
 /// Serves `app` on `listener`, each accepted socket set up per `cfg`.
@@ -319,18 +321,19 @@ async fn say_bye(mux: &Mux, bye: Bye, cfg: &SessionConfig) {
     let _ = tokio::time::timeout(limit, mux.closed()).await;
 }
 
-/// The operator's line for a session that ran: how long, and why it ended.
+/// The operator's line for a session that ran: how long, and why it ended;
+/// at INFO unless the cause points at a fault.
 fn log_end(what: &str, id: &str, transport: &str, up: Instant, res: Result<()>) {
+    let lived = format!("{:.1}", up.elapsed().as_secs_f64());
     let Err(e) = res else {
-        tracing::info!(session = %id, transport, "{what} ended");
+        tracing::info!(session = %id, transport, lived_s = %lived, "{what} ended");
         return;
     };
     let cause = Cause::of_error(&e, Cause::ForwardFailed);
-    let lived = up.elapsed().as_secs_f64();
-    if cause.is_clean() {
-        tracing::info!(session = %id, transport, %cause, "{what} ended after {lived:.1} s: {e:#}");
+    if cause.needs_attention() {
+        tracing::warn!(session = %id, transport, %cause, lived_s = %lived, "{what} ended: {e:#}");
     } else {
-        tracing::warn!(session = %id, transport, %cause, "{what} ended after {lived:.1} s: {e:#}");
+        tracing::info!(session = %id, transport, %cause, lived_s = %lived, "{what} ended: {e:#}");
     }
 }
 

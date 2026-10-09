@@ -1,16 +1,19 @@
 //! Lifecycle events. Each transition of a session, a forward listener or a
 //! forwarded stream is one JSON object on one line of stderr, every field
 //! present (null where it does not apply), and, with `events.otlp.endpoint`
-//! set, an OTLP log record. Diagnostic only: nothing reads them back, and an
-//! export that cannot keep up drops events rather than wait.
+//! set, an OTLP log record. Diagnostic only: nothing reads them back, a line
+//! that cannot be written is lost, and an export that cannot keep up drops
+//! events rather than wait.
 
 use std::collections::VecDeque;
 use std::convert::Infallible;
+use std::future::Future;
+use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
@@ -30,8 +33,7 @@ pub enum Side {
     Client,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     SessionUp,
     SessionDown,
@@ -42,6 +44,15 @@ pub enum Kind {
 }
 
 impl Kind {
+    pub const ALL: [Kind; 6] = [
+        Kind::SessionUp,
+        Kind::SessionDown,
+        Kind::ForwardBound,
+        Kind::ForwardUnbound,
+        Kind::StreamOpen,
+        Kind::StreamClosed,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Kind::SessionUp => "session_up",
@@ -55,8 +66,7 @@ impl Kind {
 }
 
 /// Why a session or a stream ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cause {
     /// The transport ended without a reason: the peer or a hop hung up.
     PeerClosed,
@@ -100,6 +110,32 @@ pub enum Cause {
 }
 
 impl Cause {
+    pub const ALL: [Cause; 23] = [
+        Cause::PeerClosed,
+        Cause::PingTimeout,
+        Cause::DecryptError,
+        Cause::TransportError,
+        Cause::SessionGone,
+        Cause::SessionExpired,
+        Cause::ResendOverflow,
+        Cause::Refused,
+        Cause::TakenOver,
+        Cause::Superseded,
+        Cause::HandshakeTimeout,
+        Cause::HandshakeFailed,
+        Cause::ProtocolMismatch,
+        Cause::NoVerdict,
+        Cause::SetupFailed,
+        Cause::ForwardFailed,
+        Cause::Closed,
+        Cause::Stopped,
+        Cause::TunnelDown,
+        Cause::IoError,
+        Cause::DialFailed,
+        Cause::NotAllowed,
+        Cause::BadSpec,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Cause::PeerClosed => "peer_closed",
@@ -177,11 +213,37 @@ impl Cause {
     pub fn is_clean(self) -> bool {
         matches!(self, Cause::Closed | Cause::Stopped)
     }
+
+    /// An end that points at a fault rather than at a link or a peer going
+    /// away as links and peers do.
+    pub fn needs_attention(self) -> bool {
+        matches!(
+            self,
+            Cause::DecryptError
+                | Cause::TransportError
+                | Cause::ResendOverflow
+                | Cause::HandshakeFailed
+                | Cause::ProtocolMismatch
+                | Cause::ForwardFailed
+        )
+    }
 }
 
 impl std::fmt::Display for Cause {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
+    }
+}
+
+impl Serialize for Cause {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.as_str())
+    }
+}
+
+impl Serialize for Kind {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.as_str())
     }
 }
 
@@ -265,17 +327,33 @@ impl Event {
 }
 
 /// Where one instance's events go.
-#[derive(Default)]
 pub struct Events {
+    out: Mutex<Box<dyn Write + Send>>,
     subscribers: Mutex<Vec<mpsc::UnboundedSender<Event>>>,
-    otlp: OnceLock<mpsc::Sender<Event>>,
+    otlp: Mutex<Option<mpsc::Sender<Event>>>,
     dropped: AtomicU64,
 }
 
+impl Default for Events {
+    fn default() -> Events {
+        Events::to(std::io::stderr())
+    }
+}
+
 impl Events {
+    /// Events whose lines go to `out` instead of stderr.
+    pub fn to(out: impl Write + Send + 'static) -> Events {
+        Events {
+            out: Mutex::new(Box::new(out)),
+            subscribers: Mutex::default(),
+            otlp: Mutex::default(),
+            dropped: AtomicU64::new(0),
+        }
+    }
+
     pub fn emit(&self, event: Event) {
-        eprint!("{}", event.line());
-        if let Some(tx) = self.otlp.get() {
+        let _ = self.out.lock().unwrap().write_all(event.line().as_bytes());
+        if let Some(tx) = self.otlp.lock().unwrap().as_ref() {
             if tx.try_send(event.clone()).is_err() {
                 self.dropped.fetch_add(1, Ordering::Relaxed);
             }
@@ -298,33 +376,47 @@ impl Events {
         self.dropped.load(Ordering::Relaxed)
     }
 
-    /// Exports every event emitted from now on to `cfg.endpoint`; never
-    /// returns, and pends without an endpoint.
-    pub async fn export(&self, cfg: &OtlpConfig) -> Infallible {
-        if cfg.endpoint.is_empty() {
-            return std::future::pending().await;
-        }
-        let (tx, rx) = mpsc::channel(cfg.queue_max_events as usize);
-        if self.otlp.set(tx).is_err() {
-            return std::future::pending().await;
-        }
+    /// Runs `work`, exporting every event emitted meanwhile to
+    /// `cfg.endpoint`, then sends what is still held, for at most
+    /// `cfg.timeout_ms`, and returns what `work` did. Without an endpoint, or
+    /// with an export already running, only runs `work`.
+    pub async fn exporting<T>(&self, cfg: &OtlpConfig, work: impl Future<Output = T>) -> T {
+        let Some(rx) = self.start_export(cfg) else {
+            return work.await;
+        };
         let client = reqwest::Client::builder()
             .no_proxy()
             .timeout(ms(cfg.timeout_ms))
             .build()
             .expect("an HTTP client without a proxy or extra roots builds");
-        Exporter {
+        let mut exporter = Exporter {
             cfg,
             client,
             rx,
             pending: VecDeque::new(),
             dropped: &self.dropped,
+        };
+        let out = tokio::select! {
+            out = work => out,
+            never = exporter.run() => match never {},
+        };
+        self.otlp.lock().unwrap().take();
+        let _ = tokio::time::timeout(ms(cfg.timeout_ms), exporter.flush()).await;
+        out
+    }
+
+    fn start_export(&self, cfg: &OtlpConfig) -> Option<mpsc::Receiver<Event>> {
+        let mut otlp = self.otlp.lock().unwrap();
+        if cfg.endpoint.is_empty() || otlp.is_some() {
+            return None;
         }
-        .run()
-        .await
+        let (tx, rx) = mpsc::channel(cfg.queue_max_events as usize);
+        *otlp = Some(tx);
+        Some(rx)
     }
 }
 
+/// Holds at most one batch; the channel in front of it holds the rest.
 struct Exporter<'a> {
     cfg: &'a OtlpConfig,
     client: reqwest::Client,
@@ -334,23 +426,17 @@ struct Exporter<'a> {
 }
 
 impl Exporter<'_> {
-    fn hold(&mut self, event: Event) {
-        if self.pending.len() >= self.cfg.queue_max_events as usize {
-            self.pending.pop_front();
-            self.dropped.fetch_add(1, Ordering::Relaxed);
-        }
-        self.pending.push_back(event);
-    }
-
-    async fn run(mut self) -> Infallible {
+    async fn run(&mut self) -> Infallible {
         let interval = ms(self.cfg.batch_interval_ms);
+        let retry_max = ms(self.cfg.retry_max_ms);
         let batch_max = self.cfg.batch_max_events as usize;
+        let mut retry = interval;
         let mut failing = false;
         let mut reported_drops = 0;
         loop {
             if self.pending.is_empty() {
                 match self.rx.recv().await {
-                    Some(event) => self.hold(event),
+                    Some(event) => self.pending.push_back(event),
                     None => return std::future::pending().await,
                 }
             }
@@ -359,25 +445,15 @@ impl Exporter<'_> {
             while self.pending.len() < batch_max {
                 tokio::select! {
                     event = self.rx.recv() => match event {
-                        Some(event) => self.hold(event),
+                        Some(event) => self.pending.push_back(event),
                         None => break,
                     },
                     () = &mut linger => break,
                 }
             }
-            let n = self.pending.len().min(batch_max);
-            let body = otlp_body(self.pending.iter().take(n));
-            let sent = self
-                .client
-                .post(&self.cfg.endpoint)
-                .header("content-type", "application/json")
-                .body(body.to_string())
-                .send()
-                .await
-                .and_then(|r| r.error_for_status());
-            match sent {
-                Ok(_) => {
-                    self.pending.drain(..n);
+            match self.post().await {
+                Ok(()) => {
+                    retry = interval;
                     let dropped = self.dropped.load(Ordering::Relaxed);
                     if failing || dropped > reported_drops {
                         tracing::info!(
@@ -392,14 +468,44 @@ impl Exporter<'_> {
                 Err(e) => {
                     if !failing {
                         tracing::warn!(
-                            "events: export to {} failed, holding up to {} events: {e}",
+                            "events: export to {} failed, retrying for up to every {retry_max:?} \
+                             while holding up to {} events: {e}",
                             self.cfg.endpoint,
-                            self.cfg.queue_max_events
+                            self.cfg.queue_max_events + self.cfg.batch_max_events
                         );
                         failing = true;
                     }
-                    tokio::time::sleep(interval).await;
+                    tokio::time::sleep(retry).await;
+                    retry = (retry * 2).min(retry_max);
                 }
+            }
+        }
+    }
+
+    /// POSTs the oldest batch held, dropping it from `pending` once taken.
+    async fn post(&mut self) -> reqwest::Result<()> {
+        let n = self.pending.len().min(self.cfg.batch_max_events as usize);
+        let body = otlp_body(self.pending.iter().take(n));
+        self.client
+            .post(&self.cfg.endpoint)
+            .header("content-type", "application/json")
+            .body(body.to_string())
+            .send()
+            .await?
+            .error_for_status()?;
+        self.pending.drain(..n);
+        Ok(())
+    }
+
+    /// Sends everything held and queued, once the sender is gone; stops at
+    /// the first POST that fails.
+    async fn flush(&mut self) {
+        while let Ok(event) = self.rx.try_recv() {
+            self.pending.push_back(event);
+        }
+        while !self.pending.is_empty() {
+            if self.post().await.is_err() {
+                return;
             }
         }
     }
@@ -692,16 +798,75 @@ mod tests {
         assert_eq!(v["schema"], SCHEMA);
     }
 
+    /// The names a reader matches on: the JSON line, the OTLP record and
+    /// the log line all spell each the same, and no two share one.
     #[test]
-    fn cause_names_match_their_serialization() {
-        for cause in [
-            Cause::PeerClosed,
-            Cause::PingTimeout,
-            Cause::TakenOver,
-            Cause::BadSpec,
-        ] {
-            assert_eq!(serde_json::to_value(cause).unwrap(), cause.as_str());
+    fn every_name_is_its_serialization_and_unique() {
+        let names: Vec<&str> = Cause::ALL
+            .iter()
+            .map(|c| c.as_str())
+            .chain(Kind::ALL.iter().map(|k| k.as_str()))
+            .collect();
+        for (i, name) in names.iter().enumerate() {
+            assert!(
+                name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'),
+                "{name}"
+            );
+            assert!(!names[..i].contains(name), "{name} twice");
         }
+        for c in Cause::ALL {
+            assert_eq!(serde_json::to_value(c).unwrap(), c.as_str());
+            assert_eq!(c.to_string(), c.as_str());
+        }
+        for k in Kind::ALL {
+            assert_eq!(serde_json::to_value(k).unwrap(), k.as_str());
+        }
+        assert_eq!(Cause::SessionExpired.as_str(), "session_expired");
+        assert_eq!(Kind::StreamClosed.as_str(), "stream_closed");
+    }
+
+    struct Broken;
+
+    impl Write for Broken {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::from_raw_os_error(28))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::Error::from_raw_os_error(28))
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct Lines(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Lines {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Each event is one line on the writer; one that cannot take it loses
+    /// the line, and the event still reaches its subscribers.
+    #[test]
+    fn a_line_goes_to_the_writer_and_a_failed_write_is_lost() {
+        let lines = Lines::default();
+        let events = Arc::new(Events::to(lines.clone()));
+        Scope::new(&events, Side::Server).emit(Kind::ForwardBound, |_| {});
+        let text = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
+        let v: Value = serde_json::from_str(text.strip_suffix('\n').unwrap()).unwrap();
+        assert_eq!(v["event"], "forward_bound");
+
+        let events = Arc::new(Events::to(Broken));
+        let mut rx = events.subscribe();
+        let life = Lifecycle::new(&events, Side::Client, None, None);
+        life.scope().emit(Kind::SessionUp, |_| {});
+        drop(life);
+        assert_eq!(rx.try_recv().unwrap().event, Kind::SessionUp);
+        assert_eq!(rx.try_recv().unwrap().cause, Some(Cause::Stopped));
     }
 
     #[test]

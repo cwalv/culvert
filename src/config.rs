@@ -363,20 +363,27 @@ pub struct OtlpConfig {
     /// OTLP/HTTP logs URL the events are POSTed to, e.g.
     /// `http://127.0.0.1:4318/v1/logs`; empty disables the export. Dialed
     /// directly, never through `https_proxy`/`http_proxy`. Through this
-    /// side's own forward, each export can itself open a forwarded stream
-    /// whose events are exported in turn.
+    /// side's own forward, each POST opens a forwarded stream whose events
+    /// are exported in turn, and while the collector is down each retry is a
+    /// failed dial on the peer: prefer a collector this side reaches
+    /// directly.
     pub endpoint: String,
-    /// Deadline for one POST, in milliseconds. A failed batch is kept and
-    /// retried after `events.otlp.batch_interval_ms`.
+    /// Deadline for one POST, in milliseconds; also how long an exiting
+    /// `serve` or `connect` spends sending the events still held.
     pub timeout_ms: u64,
     /// How long an event may wait for others to share its POST, in
-    /// milliseconds; also the retry delay after a failed POST.
+    /// milliseconds; also the first retry delay after a failed POST.
     pub batch_interval_ms: u64,
+    /// Longest delay between retries of a failed POST, in milliseconds; each
+    /// retry waits twice as long as the one before, from
+    /// `events.otlp.batch_interval_ms` up to this.
+    pub retry_max_ms: u64,
     /// Most events in one POST.
     pub batch_max_events: u32,
-    /// Most events held for export, in the queue and awaiting a retry;
-    /// beyond it new events are dropped and counted, so a collector that is
-    /// slow or down never holds up a session.
+    /// Most events queued for export beside the batch being sent or retried
+    /// (up to `events.otlp.batch_max_events` more); beyond it new events are
+    /// dropped and counted, so a collector that is slow or down never holds
+    /// up a session.
     pub queue_max_events: u32,
 }
 
@@ -385,6 +392,7 @@ impl OtlpConfig {
         endpoint: String::new(),
         timeout_ms: 5_000,
         batch_interval_ms: 1_000,
+        retry_max_ms: 60_000,
         batch_max_events: 100,
         queue_max_events: 1_000,
     };
@@ -545,6 +553,12 @@ impl Config {
         positive("events.otlp.batch_interval_ms", otlp.batch_interval_ms);
         positive("events.otlp.batch_max_events", otlp.batch_max_events.into());
         positive("events.otlp.queue_max_events", otlp.queue_max_events.into());
+        if otlp.retry_max_ms < otlp.batch_interval_ms {
+            errors.push(format!(
+                "events.otlp.retry_max_ms ({}) must be at least events.otlp.batch_interval_ms ({})",
+                otlp.retry_max_ms, otlp.batch_interval_ms
+            ));
+        }
         if otlp.batch_max_events > otlp.queue_max_events {
             errors.push(format!(
                 "events.otlp.batch_max_events ({}) must be at most events.otlp.queue_max_events ({})",
@@ -982,6 +996,7 @@ mod tests {
             ("endpoint = \"127.0.0.1:4318\"", "events.otlp.endpoint"),
             ("batch_max_events = 2000", "events.otlp.batch_max_events"),
             ("queue_max_events = 0", "events.otlp.queue_max_events"),
+            ("retry_max_ms = 10", "events.otlp.retry_max_ms"),
         ] {
             let cfg = Config::parse(&format!("[events.otlp]\n{toml}\n")).unwrap();
             let msg = format!("{:#}", cfg.validate().unwrap_err());

@@ -94,6 +94,7 @@
           "endpoint": "",
           "timeout_ms": 5000,
           "batch_interval_ms": 1000,
+          "retry_max_ms": 60000,
           "batch_max_events": 100,
           "queue_max_events": 1000
         }
@@ -492,6 +493,7 @@
             "endpoint": "",
             "timeout_ms": 5000,
             "batch_interval_ms": 1000,
+            "retry_max_ms": 60000,
             "batch_max_events": 100,
             "queue_max_events": 1000
           }
@@ -505,22 +507,29 @@
       "properties": {
         "endpoint": {
           "type": "string",
-          "description": "OTLP/HTTP logs URL the events are POSTed to, e.g. `http://127.0.0.1:4318/v1/logs`; empty disables the export. Dialed directly, never through `https_proxy`/`http_proxy`. Through this side's own forward, each export can itself open a forwarded stream whose events are exported in turn. Default: \"\". Each side may set its own value.",
+          "description": "OTLP/HTTP logs URL the events are POSTed to, e.g. `http://127.0.0.1:4318/v1/logs`; empty disables the export. Dialed directly, never through `https_proxy`/`http_proxy`. Through this side's own forward, each POST opens a forwarded stream whose events are exported in turn, and while the collector is down each retry is a failed dial on the peer: prefer a collector this side reaches directly. Default: \"\". Each side may set its own value.",
           "default": ""
         },
         "timeout_ms": {
           "type": "integer",
           "format": "uint64",
           "minimum": 0,
-          "description": "Deadline for one POST, in milliseconds. A failed batch is kept and retried after `events.otlp.batch_interval_ms`. Default: 5000. Each side may set its own value.",
+          "description": "Deadline for one POST, in milliseconds; also how long an exiting `serve` or `connect` spends sending the events still held. Default: 5000. Each side may set its own value.",
           "default": 5000
         },
         "batch_interval_ms": {
           "type": "integer",
           "format": "uint64",
           "minimum": 0,
-          "description": "How long an event may wait for others to share its POST, in milliseconds; also the retry delay after a failed POST. Default: 1000. Each side may set its own value.",
+          "description": "How long an event may wait for others to share its POST, in milliseconds; also the first retry delay after a failed POST. Default: 1000. Each side may set its own value.",
           "default": 1000
+        },
+        "retry_max_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Longest delay between retries of a failed POST, in milliseconds; each retry waits twice as long as the one before, from `events.otlp.batch_interval_ms` up to this. Default: 60000. Each side may set its own value.",
+          "default": 60000
         },
         "batch_max_events": {
           "type": "integer",
@@ -533,7 +542,7 @@
           "type": "integer",
           "format": "uint32",
           "minimum": 0,
-          "description": "Most events held for export, in the queue and awaiting a retry; beyond it new events are dropped and counted, so a collector that is slow or down never holds up a session. Default: 1000. Each side may set its own value.",
+          "description": "Most events queued for export beside the batch being sent or retried (up to `events.otlp.batch_max_events` more); beyond it new events are dropped and counted, so a collector that is slow or down never holds up a session. Default: 1000. Each side may set its own value.",
           "default": 1000
         }
       },

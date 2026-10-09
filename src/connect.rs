@@ -8,6 +8,7 @@ use crate::config::{ms, Config};
 use crate::events::{Cause, Lifecycle, Side};
 use crate::forward::{DialPolicy, Forward};
 use crate::keys;
+use crate::mux::Down;
 use crate::proto::{Bye, Cause as ProtoCause};
 use crate::session::{self, Role, SessionConfig, Throttle};
 use crate::transport::http::HttpClientTransport;
@@ -19,11 +20,13 @@ pub async fn run(args: ConnectArgs) -> Result<()> {
     crate::serve::log_dial_policy(&cfg.policy);
     let telemetry = cfg.tuning.telemetry.clone();
     let otlp = cfg.tuning.events.otlp.clone();
-    tokio::select! {
-        r = dial_loop(&args.url, args.transport, &cfg) => r,
-        never = cfg.metrics.log_periodically(&telemetry) => match never {},
-        never = cfg.events.export(&otlp) => match never {},
-    }
+    let work = async {
+        tokio::select! {
+            r = dial_loop(&args.url, args.transport, &cfg) => r,
+            never = cfg.metrics.log_periodically(&telemetry) => match never {},
+        }
+    };
+    cfg.events.exporting(&otlp, work).await
 }
 
 /// The session `connect` runs: its config file, keys and forwards, with the
@@ -163,15 +166,32 @@ async fn run_session(
     let up = Instant::now();
     let res = session::run(session, cfg, cfg.role, std::future::pending()).await;
     if let Err(e) = &res {
-        let bye = e.downcast_ref::<Bye>();
-        if bye.is_none_or(|bye| bye.cause != ProtoCause::TakenOver) {
-            tracing::warn!(
-                cause = %Cause::of_error(e, Cause::ForwardFailed),
+        let lived = format!("{:.1}", up.elapsed().as_secs_f64());
+        let cause = Cause::of_error(e, Cause::ForwardFailed);
+        match e.downcast_ref::<Bye>() {
+            Some(bye) if bye.cause == ProtoCause::TakenOver => {}
+            Some(bye) => tracing::warn!(
+                %cause,
                 transport = selected,
                 session = %id,
-                "culvert connect: session ended after {:.1} s: {e:#}",
-                up.elapsed().as_secs_f64()
-            );
+                lived_s = %lived,
+                "culvert connect: session ended: {}",
+                bye.reason
+            ),
+            None if e.downcast_ref::<Down>().is_some() => tracing::warn!(
+                %cause,
+                transport = selected,
+                session = %id,
+                lived_s = %lived,
+                "culvert connect: tunnel dropped: {e:#}"
+            ),
+            None => tracing::warn!(
+                %cause,
+                transport = selected,
+                session = %id,
+                lived_s = %lived,
+                "culvert connect: session failed: {e:#}"
+            ),
         }
     }
     res
