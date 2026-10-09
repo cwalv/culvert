@@ -1403,7 +1403,7 @@ mod tests {
             SecureChannel::responder(Box::new(server_end), &server.private, &client.public, &[]),
         );
         let peer = Peer::like(&MuxConfig::DEFAULT);
-        let client_mux = Mux::start(c.unwrap(), true, MuxConfig::DEFAULT, peer.clone());
+        let client_mux = Mux::start(c.unwrap(), true, MuxConfig::DEFAULT, peer);
         let server_mux = Mux::start(s.unwrap(), false, MuxConfig::DEFAULT, peer);
         let mut out = client_mux.open("bulk").await;
         let (_, mut inbound) = tokio::time::timeout(Duration::from_secs(5), server_mux.accept())
