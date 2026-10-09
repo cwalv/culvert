@@ -194,7 +194,7 @@ fn connect_take_over_flag_reaches_the_session() {
             "--config".as_ref(),
             path.as_os_str(),
         ];
-        argv.extend(flag.iter().map(|f| std::ffi::OsStr::new(f)));
+        argv.extend(flag.iter().map(std::ffi::OsStr::new));
         let Command::Connect(args) = Cli::try_parse_from(argv).unwrap().command else {
             panic!("not connect")
         };
