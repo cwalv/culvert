@@ -224,12 +224,7 @@ pub struct Stream {
 }
 
 impl Stream {
-    fn new(
-        id: StreamId,
-        write_tx: WriteTx,
-        table: SharedTable,
-        max_chunk: usize,
-    ) -> Self {
+    fn new(id: StreamId, write_tx: WriteTx, table: SharedTable, max_chunk: usize) -> Self {
         let registered = table.lock().unwrap().register(id);
         Stream {
             id,
