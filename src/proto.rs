@@ -69,6 +69,8 @@ pub enum Cause {
     Superseded,
     /// The sender is shutting down (SIGTERM or SIGINT); either side sends it.
     Shutdown,
+    /// A client's one-off session has done what it was for.
+    Done,
 }
 
 impl std::fmt::Display for Cause {
@@ -78,6 +80,7 @@ impl std::fmt::Display for Cause {
             Cause::TakenOver => "taken over",
             Cause::Superseded => "superseded",
             Cause::Shutdown => "shutting down",
+            Cause::Done => "done",
         })
     }
 }

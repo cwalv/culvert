@@ -426,6 +426,18 @@ impl Listeners {
         }
     }
 
+    /// [`carry`] `sock` over the session these listeners publish: a stream
+    /// the caller asks for itself, as forwarded connections are carried.
+    pub async fn carry(
+        &self,
+        sock: &mut dyn Socket,
+        at: &Endpoints,
+        stat: &ForwardStat,
+        cfg: &ForwardConfig,
+    ) -> Option<Relayed> {
+        carry(sock, self.live.subscribe(), at, stat, cfg).await
+    }
+
     /// Close every listener, unlinking each unix path still ours, and every
     /// connection waiting for a session; relays already running go on.
     pub async fn release(&self) {
@@ -512,9 +524,9 @@ async fn live_session(
 /// What a forwarded stream's events name: the local listener, if this side
 /// accepted it, and the endpoint dialed.
 #[derive(Clone)]
-struct Endpoints {
-    listen: Option<String>,
-    dial: String,
+pub struct Endpoints {
+    pub listen: Option<String>,
+    pub dial: String,
 }
 
 /// One forwarded stream, from `stream_open` to its `stream_closed`.
@@ -590,7 +602,6 @@ async fn accept_loop(
     stat: Arc<ForwardStat>,
     cfg: ForwardConfig,
 ) {
-    let wait = ms(cfg.session_wait_ms);
     loop {
         let mut sock = match listener.accept(&cfg).await {
             Ok(sock) => sock,
@@ -602,48 +613,102 @@ async fn accept_loop(
         let live = live.clone();
         let at = at.clone();
         let stat = stat.clone();
-        let copy_buffer = cfg.copy_buffer_bytes as usize;
-        let mut replay = Replay::up_to(cfg.replay_bytes as usize);
-        tokio::spawn(async move {
-            let deadline = tokio::time::Instant::now() + wait;
-            let mut refused = None;
-            let relayed = loop {
-                let Some(route) = live_session(live.clone(), deadline).await else {
-                    tracing::debug!(
-                        "forward {}: no session within {wait:?}; closing a connection",
-                        at.dial
-                    );
-                    match refused {
-                        Some(relayed) => break relayed,
-                        None => return,
-                    }
-                };
-                let stream = route.mux.open(at.dial.clone()).await;
-                let down = route.mux.watch();
-                drop(route.mux);
-                if refused.is_none() {
-                    stat.on_open();
-                }
-                let events = StreamEvents::open(&route.scope, &at, stream.id());
-                let relayed = relay(&mut sock, &mut replay, stream, down, copy_buffer).await;
-                events.closed(&relayed);
-                if !matches!(relayed.failed, Some((Cause::Shutdown, _))) {
-                    break relayed;
-                }
-                route.draining.0.store(true, Ordering::Relaxed);
-                if !replay.restart() {
-                    break relayed;
-                }
-                refused = Some(relayed);
-            };
-            stat.on_close(relayed.to_peer, relayed.from_peer);
-            if let Some((cause, _)) = &relayed.failed {
-                if cause.is_dial() {
-                    stat.on_dial_failure(cause.as_str());
-                }
-            }
-        });
+        let cfg = cfg.clone();
+        tokio::spawn(async move { carry(&mut *sock, live, &at, &stat, &cfg).await });
     }
+}
+
+/// Relays `sock` to `at.dial` on the peer over the live session, waiting up
+/// to `forward.session_wait_ms` for one. A connection the peer refuses
+/// because it is shutting down starts over on the next session, what it had
+/// sent replayed first, unless the peer had answered it or it sent more than
+/// `forward.replay_bytes`. `None` if no session came before anything was
+/// relayed.
+async fn carry(
+    sock: &mut dyn Socket,
+    live: watch::Receiver<Live>,
+    at: &Endpoints,
+    stat: &ForwardStat,
+    cfg: &ForwardConfig,
+) -> Option<Relayed> {
+    let wait = ms(cfg.session_wait_ms);
+    let deadline = tokio::time::Instant::now() + wait;
+    let mut replay = Replay::up_to(cfg.replay_bytes as usize);
+    let mut refused = None;
+    let relayed = loop {
+        let Some(route) = live_session(live.clone(), deadline).await else {
+            tracing::debug!(
+                "forward {}: no session within {wait:?}; closing a connection",
+                at.dial
+            );
+            match refused {
+                Some(relayed) => break relayed,
+                None => return None,
+            }
+        };
+        if refused.is_none() {
+            stat.on_open();
+        }
+        let draining = route.draining.clone();
+        let relayed = attempt(route, at, sock, &mut replay, cfg.copy_buffer_bytes as usize).await;
+        if !matches!(relayed.failed, Some((Cause::Shutdown, _))) {
+            break relayed;
+        }
+        draining.0.store(true, Ordering::Relaxed);
+        if !replay.restart() {
+            break relayed;
+        }
+        refused = Some(relayed);
+    };
+    stat.on_close(relayed.to_peer, relayed.from_peer);
+    if let Some((cause, _)) = &relayed.failed {
+        if cause.is_dial() {
+            stat.on_dial_failure(cause.as_str());
+        }
+    }
+    Some(relayed)
+}
+
+/// One stream to `at.dial` over `route`, from `stream_open` to
+/// `stream_closed`.
+async fn attempt(
+    route: Route,
+    at: &Endpoints,
+    sock: &mut dyn Socket,
+    replay: &mut Replay,
+    buffer: usize,
+) -> Relayed {
+    let stream = route.mux.open(at.dial.clone()).await;
+    let down = route.mux.watch();
+    drop(route.mux);
+    let events = StreamEvents::open(&route.scope, at, stream.id());
+    let relayed = relay(sock, replay, stream, down, buffer).await;
+    events.closed(&relayed);
+    relayed
+}
+
+/// Relays `sock` to `at.dial` on the peer over `mux`, the session `scope`
+/// names, without waiting for another session or starting over.
+pub async fn carry_on(
+    mux: Arc<Mux>,
+    scope: &Scope,
+    at: &Endpoints,
+    sock: &mut dyn Socket,
+    cfg: &ForwardConfig,
+) -> Relayed {
+    let route = Route {
+        mux,
+        scope: scope.clone(),
+        draining: Draining::default(),
+    };
+    attempt(
+        route,
+        at,
+        sock,
+        &mut Replay::up_to(0),
+        cfg.copy_buffer_bytes as usize,
+    )
+    .await
 }
 
 /// Run the accepting side: for every peer-initiated `Open`, dial the
@@ -727,7 +792,7 @@ pub async fn run_accept_side(
             };
             let mut sock = sock;
             let relayed = relay(
-                &mut sock,
+                &mut *sock,
                 &mut Replay::up_to(0),
                 stream,
                 down,
@@ -741,10 +806,11 @@ pub async fn run_accept_side(
 }
 
 /// What a relay moved, and why it ended if not cleanly.
-struct Relayed {
-    to_peer: u64,
-    from_peer: u64,
-    failed: Option<(Cause, String)>,
+#[derive(Debug)]
+pub struct Relayed {
+    pub to_peer: u64,
+    pub from_peer: u64,
+    pub failed: Option<(Cause, String)>,
 }
 
 /// What a local connection sent before the peer's first byte, kept so the
@@ -778,7 +844,7 @@ impl Replay {
 /// starting with what `replay` holds. Holds no [`Mux`], so dropping the
 /// session takes its relays down.
 async fn relay(
-    sock: &mut Box<dyn Socket>,
+    sock: &mut dyn Socket,
     replay: &mut Replay,
     mut stream: Stream,
     down: DownWatch,
@@ -814,7 +880,7 @@ async fn relay(
 /// A local socket that counts what passes through it, so a relay that fails
 /// still reports what it moved, and keeps what it read for a [`Replay`].
 struct Counted<'a> {
-    inner: &'a mut Box<dyn Socket>,
+    inner: &'a mut dyn Socket,
     replay: &'a mut Replay,
     read: u64,
     written: u64,
@@ -838,7 +904,7 @@ impl AsyncRead for Counted<'_> {
             }
         }
         let before = buf.filled().len();
-        ready!(Pin::new(&mut **this.inner).poll_read(cx, buf))?;
+        ready!(Pin::new(&mut *this.inner).poll_read(cx, buf))?;
         let fresh = &buf.filled()[before..];
         this.read += fresh.len() as u64;
         if let Some(kept) = &mut replay.kept {
@@ -859,7 +925,7 @@ impl AsyncWrite for Counted<'_> {
         cx: &mut TaskContext<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        let n = ready!(Pin::new(&mut **self.inner).poll_write(cx, buf))?;
+        let n = ready!(Pin::new(&mut *self.inner).poll_write(cx, buf))?;
         self.written += n as u64;
         if n > 0 {
             self.replay.kept = None;
@@ -868,14 +934,14 @@ impl AsyncWrite for Counted<'_> {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut **self.inner).poll_flush(cx)
+        Pin::new(&mut *self.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(
         mut self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
     ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut **self.inner).poll_shutdown(cx)
+        Pin::new(&mut *self.inner).poll_shutdown(cx)
     }
 }
 

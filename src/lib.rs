@@ -6,6 +6,7 @@
 pub mod cli;
 pub mod config;
 pub mod connect;
+pub mod control;
 pub mod events;
 pub mod faultproxy;
 pub mod forward;
@@ -17,6 +18,7 @@ pub mod proto;
 pub mod secure;
 pub mod serve;
 pub mod session;
+pub mod stdio;
 #[cfg(test)]
 mod testlog;
 pub mod transport;

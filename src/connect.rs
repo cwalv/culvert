@@ -5,12 +5,13 @@ use anyhow::{anyhow, Result};
 
 use crate::cli::{ConnectArgs, TransportKind};
 use crate::config::{ms, Config};
+use crate::control::{self, ControlSocket};
 use crate::events::{Cause, Lifecycle, Side};
 use crate::forward::{BindFailed, DialPolicy, Forward};
 use crate::keys;
 use crate::mux::Down;
 use crate::proto::{Bye, Cause as ProtoCause};
-use crate::session::{self, Role, SessionConfig, Shutdown, Throttle};
+use crate::session::{self, Role, Session, SessionConfig, Shutdown, Throttle};
 use crate::transport::http::HttpClientTransport;
 use crate::transport::ws::WsClientTransport;
 use crate::transport::Transport;
@@ -20,6 +21,7 @@ use crate::transport::Transport;
 pub async fn run(args: ConnectArgs, shutdown: Shutdown) -> Result<()> {
     let mut cfg = session_config(&args)?;
     cfg.shutdown = shutdown;
+    let control = ControlSocket::bind(&cfg.tuning.control)?;
     keys::log_keys("connect", &cfg.our_key, &cfg.peer_pub);
     crate::serve::log_dial_policy(&cfg.policy);
     let telemetry = cfg.tuning.telemetry.clone();
@@ -28,6 +30,7 @@ pub async fn run(args: ConnectArgs, shutdown: Shutdown) -> Result<()> {
         let res = tokio::select! {
             r = dial_loop(&args.url, args.transport, &cfg) => r,
             never = cfg.metrics.log_periodically(&telemetry) => match never {},
+            never = control::run(control, &cfg) => match never {},
         };
         cfg.listeners.release().await;
         res
@@ -153,45 +156,8 @@ async fn run_session(
     cfg: &SessionConfig,
     refusals: &mut Throttle,
 ) -> Result<()> {
-    let dialed = tokio::select! {
-        dialed = dial(url, kind, &cfg.tuning) => dialed,
-        () = cfg.shutdown.begun() => return Ok(()),
-    };
-    let transport = match dialed {
-        Ok(t) => t,
-        Err(e) => {
-            let requested = match kind {
-                TransportKind::Ws => Some("ws"),
-                TransportKind::Sse => Some("sse"),
-                TransportKind::Auto => None,
-            };
-            let mut life = Lifecycle::new(&cfg.events, Side::Client, requested, Some(url));
-            life.set_instance(Some(cfg.instance.clone()));
-            life.set_role(cfg.role);
-            life.down(Cause::SetupFailed, Some(format!("{e:#}")), None, None);
-            tracing::warn!(cause = %Cause::SetupFailed, "culvert connect: session failed: {e:#}");
-            return Err(e);
-        }
-    };
-    let selected = transport.name();
-    tracing::debug!(transport = selected, "culvert connect: transport selected");
-
-    let established = tokio::select! {
-        established = session::establish(transport, cfg, Role::Initiator) => established,
-        () = cfg.shutdown.begun() => return Ok(()),
-    };
-    let session = match established {
-        Ok(session) => session,
-        Err(e) => {
-            if e.downcast_ref::<Bye>().is_none() {
-                tracing::warn!(
-                    cause = %Cause::of_error(&e, Cause::HandshakeFailed),
-                    transport = selected,
-                    "culvert connect: session failed: {e:#}"
-                );
-            }
-            return Err(e);
-        }
+    let Some((session, selected)) = open_session(url, kind, cfg).await? else {
+        return Ok(());
     };
     refusals.reset();
     let id = session.scope().session().unwrap_or_default().to_string();
@@ -243,6 +209,57 @@ async fn run_session(
         }
     }
     res
+}
+
+/// Dial the transport and run the Noise handshake: a session admitted by
+/// the server, and the name of its transport. A failure is logged here
+/// unless the server refused the session ([`Bye`]); `None` once the shutdown
+/// began.
+pub async fn open_session(
+    url: &str,
+    kind: TransportKind,
+    cfg: &SessionConfig,
+) -> Result<Option<(Session, &'static str)>> {
+    let dialed = tokio::select! {
+        dialed = dial(url, kind, &cfg.tuning) => dialed,
+        () = cfg.shutdown.begun() => return Ok(None),
+    };
+    let transport = match dialed {
+        Ok(t) => t,
+        Err(e) => {
+            let requested = match kind {
+                TransportKind::Ws => Some("ws"),
+                TransportKind::Sse => Some("sse"),
+                TransportKind::Auto => None,
+            };
+            let mut life = Lifecycle::new(&cfg.events, Side::Client, requested, Some(url));
+            life.set_instance(Some(cfg.instance.clone()));
+            life.set_role(cfg.role);
+            life.down(Cause::SetupFailed, Some(format!("{e:#}")), None, None);
+            tracing::warn!(cause = %Cause::SetupFailed, "culvert connect: session failed: {e:#}");
+            return Err(e);
+        }
+    };
+    let selected = transport.name();
+    tracing::debug!(transport = selected, "culvert connect: transport selected");
+
+    let established = tokio::select! {
+        established = session::establish(transport, cfg, Role::Initiator) => established,
+        () = cfg.shutdown.begun() => return Ok(None),
+    };
+    match established {
+        Ok(session) => Ok(Some((session, selected))),
+        Err(e) => {
+            if e.downcast_ref::<Bye>().is_none() {
+                tracing::warn!(
+                    cause = %Cause::of_error(&e, Cause::HandshakeFailed),
+                    transport = selected,
+                    "culvert connect: session failed: {e:#}"
+                );
+            }
+            Err(e)
+        }
+    }
 }
 
 /// Set up the transport `kind` to `url`. `Auto` tries ws and falls back to

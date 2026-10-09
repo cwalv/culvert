@@ -14,6 +14,7 @@ use tokio::sync::{oneshot, Mutex as AsyncMutex};
 
 use crate::cli::ServeArgs;
 use crate::config::{ms, Config, TransportConfig};
+use crate::control::{self, ControlSocket};
 use crate::events::Cause;
 use crate::forward::{DialPolicy, Forward};
 use crate::hello::{Ask, SessionRole};
@@ -30,6 +31,7 @@ use crate::{hello, keys};
 pub async fn run(args: ServeArgs, shutdown: Shutdown) -> Result<()> {
     // Validate config, keys and forwards up front so misconfiguration fails fast.
     let tuning = Config::load(args.config.as_deref())?;
+    let control = ControlSocket::bind(&tuning.control)?;
     let our_key = keys::load_secret(&args.our_key)?;
     let peer_pub = keys::load_public(&args.peer_pub)?;
     let forwards: Vec<Forward> = args
@@ -50,6 +52,7 @@ pub async fn run(args: ServeArgs, shutdown: Shutdown) -> Result<()> {
     let events = cfg.events.clone();
     let listeners = cfg.listeners.clone();
     let stopping = cfg.tuning.session.clone();
+    let desk = cfg.clone();
     let app = router(&base, cfg);
 
     let listener = TcpListener::bind(&args.listen)
@@ -77,9 +80,12 @@ pub async fn run(args: ServeArgs, shutdown: Shutdown) -> Result<()> {
         // and polls, its drain and its Bye included, each need a request.
         let serving = listen(listener, app, &link);
         tokio::pin!(serving);
+        let control = control::run(control, &desk);
+        tokio::pin!(control);
         tokio::select! {
             r = &mut serving => return r.context("axum serve"),
             never = metrics.log_periodically(&telemetry) => match never {},
+            never = &mut control => match never {},
             () = shutdown.begun() => {}
         }
         // Each session bounds its own drain and flush; this bounds a session
@@ -90,6 +96,7 @@ pub async fn run(args: ServeArgs, shutdown: Shutdown) -> Result<()> {
                 tracing::warn!("culvert serve: sessions still running after {bound:?}; exiting");
             },
             r = &mut serving => r.context("axum serve")?,
+            never = &mut control => match never {},
         }
         listeners.release().await;
         Ok(())

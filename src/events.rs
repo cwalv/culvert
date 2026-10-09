@@ -187,6 +187,7 @@ impl Cause {
             proto::Cause::TakenOver => Cause::TakenOver,
             proto::Cause::Superseded => Cause::Superseded,
             proto::Cause::Shutdown => Cause::Shutdown,
+            proto::Cause::Done => Cause::Closed,
         }
     }
 

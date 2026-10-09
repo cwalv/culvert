@@ -105,6 +105,14 @@
           "queue_max_events": 1000
         }
       }
+    },
+    "control": {
+      "$ref": "#/$defs/ControlConfig",
+      "default": {
+        "socket": "",
+        "group": "",
+        "request_timeout_ms": 10000
+      }
     }
   },
   "$defs": {
@@ -593,6 +601,30 @@
         }
       },
       "description": "Export of the events as OTLP/HTTP JSON log records. Diagnostic only: a slow or absent collector costs dropped events, never tunnel traffic."
+    },
+    "ControlConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "socket": {
+          "type": "string",
+          "description": "Path of the control socket; empty opens none. Created mode 0770 whatever the umask, owned by `control.group`, and removed when the process stops. Whoever can connect to it reaches every endpoint the peer's `--allow-dial` lists. `culvert stdio --config` reads it too. Default: \"\". Each side may set its own value.",
+          "default": ""
+        },
+        "group": {
+          "type": "string",
+          "description": "Group given the control socket, by name or number; empty keeps the process's own group. The process must be a member of it. Default: \"\". Each side may set its own value.",
+          "default": ""
+        },
+        "request_timeout_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "How long a caller gets to send its request after connecting, in milliseconds. Default: 10000. Each side may set its own value.",
+          "default": 10000
+        }
+      },
+      "description": "The control socket of a running `serve` or `connect`, on which `culvert stdio` asks for one stream over the live session."
     }
   }
 }

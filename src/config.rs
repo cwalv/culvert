@@ -44,6 +44,7 @@ pub struct Config {
     pub forward: ForwardConfig,
     pub telemetry: TelemetryConfig,
     pub events: EventsConfig,
+    pub control: ControlConfig,
 }
 
 /// The two link transports between client and server.
@@ -365,6 +366,32 @@ impl TelemetryConfig {
     };
 }
 
+/// The control socket of a running `serve` or `connect`, on which `culvert
+/// stdio` asks for one stream over the live session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct ControlConfig {
+    /// Path of the control socket; empty opens none. Created mode 0770
+    /// whatever the umask, owned by `control.group`, and removed when the
+    /// process stops. Whoever can connect to it reaches every endpoint the
+    /// peer's `--allow-dial` lists. `culvert stdio --config` reads it too.
+    pub socket: String,
+    /// Group given the control socket, by name or number; empty keeps the
+    /// process's own group. The process must be a member of it.
+    pub group: String,
+    /// How long a caller gets to send its request after connecting, in
+    /// milliseconds.
+    pub request_timeout_ms: u64,
+}
+
+impl ControlConfig {
+    pub const DEFAULT: ControlConfig = ControlConfig {
+        socket: String::new(),
+        group: String::new(),
+        request_timeout_ms: 10_000,
+    };
+}
+
 /// Lifecycle events: each session, forward and stream transition is one
 /// JSON line on stderr, always, and with `events.otlp.endpoint` set also an
 /// OTLP log record.
@@ -446,7 +473,8 @@ default_from_const!(
     ProbeConfig,
     TelemetryConfig,
     EventsConfig,
-    OtlpConfig
+    OtlpConfig,
+    ControlConfig
 );
 
 impl TransportConfig {
@@ -481,6 +509,7 @@ impl Config {
         forward: ForwardConfig::DEFAULT,
         telemetry: TelemetryConfig::DEFAULT,
         events: EventsConfig::DEFAULT,
+        control: ControlConfig::DEFAULT,
     };
 
     /// The defaults, or `path` layered over them, validated. Warnings are
@@ -527,6 +556,10 @@ impl Config {
         let rc = &self.reconnect;
         let probe = &self.forward.probe;
         positive("transport.setup_timeout_ms", tr.setup_timeout_ms);
+        positive(
+            "control.request_timeout_ms",
+            self.control.request_timeout_ms,
+        );
         positive(
             "transport.sse.max_unauthenticated_sessions",
             tr.sse.max_unauthenticated_sessions.into(),
