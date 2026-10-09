@@ -58,6 +58,18 @@ impl std::fmt::Display for DecryptError {
 
 impl std::error::Error for DecryptError {}
 
+/// What to check when the server does not answer handshake message 1: under
+/// XK it cannot read it unless the client pinned the server's key, and it
+/// ends the attempt unless it pins the client's.
+pub fn wrong_key_hint(local_private: &[u8], remote_public: &[u8]) -> String {
+    format!(
+        "check that --peer-pub ({}) is the server's public key, and that the server's \
+         --peer-pub is this client's ({})",
+        keys::encode(remote_public),
+        keys::encode(&keys::public_of(local_private))
+    )
+}
+
 impl SecureChannel {
     /// Client side of the handshake. Pins `remote_public` (the server's static
     /// key). `hello` rides in message 3, once the peer is authenticated.
@@ -93,14 +105,12 @@ impl SecureChannel {
         let n = hs.write_message(&[], &mut buf)?;
         transport.send(buf[..n].to_vec()).await?;
         // <- e, ee
-        let msg = transport.recv().await?.ok_or_else(|| {
-            anyhow!(
-                "the server hung up before handshake message 2: check that --peer-pub ({}) is the \
-                 server's public key, and that the server's --peer-pub is this client's ({})",
-                keys::encode(remote_public),
-                keys::encode(&keys::public_of(local_private))
-            )
-        })?;
+        let hint = || wrong_key_hint(local_private, remote_public);
+        let msg = transport
+            .recv()
+            .await
+            .with_context(|| format!("no handshake message 2 from the server: {}", hint()))?
+            .ok_or_else(|| anyhow!("the server hung up before handshake message 2: {}", hint()))?;
         let n = hs.read_message(&msg, &mut buf)?;
         let peer_hello = buf[..n].to_vec();
         Ok(Initiating {

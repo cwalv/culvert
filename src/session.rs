@@ -2,6 +2,7 @@
 //! handshake under a deadline, the mux, and both directions of the forwarder.
 
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -275,10 +276,12 @@ async fn handshake(
     let mux_cfg = cfg.tuning.mux_for(t.name());
     let ask = (role == Role::Initiator).then(|| cfg.ask());
     let ours = Hello::ours(t.name(), mux_cfg.receive_window_bytes, ask.as_ref()).encode();
+    let answered = AtomicBool::new(false);
     let handshake = async {
         match role {
             Role::Initiator => {
                 let half = SecureChannel::initiate(t, &cfg.our_key, &cfg.peer_pub).await?;
+                answered.store(true, Ordering::Relaxed);
                 // A server without admission would make a side session its
                 // main one, ending the live main session: stop before message
                 // 3, which is what would establish it.
@@ -302,10 +305,16 @@ async fn handshake(
         }
     };
     let limit = ms(cfg.tuning.session.handshake_timeout_ms);
-    let mut chan = tokio::time::timeout(limit, handshake)
-        .await
-        .map_err(|_| HandshakeTimeout(limit))?
-        .context("noise handshake")?;
+    let mut chan = match tokio::time::timeout(limit, handshake).await {
+        Ok(chan) => chan.context("noise handshake")?,
+        Err(_) if role == Role::Initiator && !answered.load(Ordering::Relaxed) => {
+            return Err(anyhow::Error::new(HandshakeTimeout(limit)).context(format!(
+                "the server never answered handshake message 1: {}",
+                crate::secure::wrong_key_hint(&cfg.our_key, &cfg.peer_pub)
+            )));
+        }
+        Err(_) => return Err(HandshakeTimeout(limit).into()),
+    };
     life.authenticated(chan.session_id(), &cfg.peer_pub);
     let peer = match Hello::decode(chan.peer_hello()) {
         Ok(peer) => peer,
