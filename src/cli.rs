@@ -1,6 +1,9 @@
 use std::path::PathBuf;
 
+use anyhow::Result;
 use clap::{Args, Parser, Subcommand, ValueEnum};
+
+use crate::{config, connect, keys, serve};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -11,6 +14,24 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 pub struct Cli {
     #[command(subcommand)]
     pub command: Command,
+}
+
+impl Cli {
+    pub async fn run(self) -> Result<()> {
+        match self.command {
+            Command::Serve(args) => serve::run(args).await,
+            Command::Connect(args) => connect::run(args).await,
+            Command::Keygen(args) => keys::keygen(args),
+            Command::Config(ConfigCommand::Schema) => {
+                print!("{}", config::schema_json());
+                Ok(())
+            }
+            Command::Config(ConfigCommand::Defaults) => {
+                print!("{}", config::Config::defaults_toml());
+                Ok(())
+            }
+        }
+    }
 }
 
 #[derive(Subcommand, Debug)]
