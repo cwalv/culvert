@@ -43,7 +43,8 @@ use tokio::task::JoinHandle;
 
 use crate::config::{ms, MuxConfig};
 use crate::proto::{Admitted, Bye, Frame, StreamId};
-use crate::secure::{SecureChannel, SecureReader, SecureWriter};
+use crate::secure::{DecryptError, SecureChannel, SecureReader, SecureWriter};
+use crate::transport::LinkEnd;
 
 type Inbound = io::Result<Vec<u8>>;
 
@@ -144,6 +145,8 @@ struct Table {
     admitted: watch::Sender<Option<Admitted>>,
     /// Why the peer ended the session, if it said.
     bye: Option<Bye>,
+    /// Why the mux went down, first cause only.
+    why: Option<Down>,
 }
 
 impl Table {
@@ -160,6 +163,7 @@ impl Table {
             },
             admitted: watch::Sender::new(None),
             bye: None,
+            why: None,
         }))
     }
 
@@ -185,7 +189,8 @@ impl Table {
         }
     }
 
-    fn fail_all(&mut self) {
+    fn fail_all(&mut self, why: Down) {
+        self.why.get_or_insert(why);
         self.down.send_replace(true);
         for handle in self.streams.values_mut() {
             handle.fail();
@@ -431,6 +436,14 @@ pub struct Mux {
     driver: JoinHandle<()>,
     max_chunk: usize,
     heard: Arc<Heard>,
+    moved: Arc<Moved>,
+}
+
+/// `Data` payload bytes the mux has carried each way.
+#[derive(Default)]
+struct Moved {
+    sent: AtomicU64,
+    received: AtomicU64,
 }
 
 impl Drop for Mux {
@@ -453,6 +466,7 @@ impl Mux {
             start: Instant::now(),
             after_ms: AtomicU64::new(0),
         });
+        let moved = Arc::new(Moved::default());
         let driver = tokio::spawn(drive(
             secure,
             write_rx,
@@ -463,6 +477,7 @@ impl Mux {
             deadline,
             max_chunk,
             heard.clone(),
+            moved.clone(),
         ));
         Mux {
             write_tx,
@@ -472,6 +487,7 @@ impl Mux {
             driver,
             max_chunk,
             heard,
+            moved,
         }
     }
 
@@ -545,7 +561,20 @@ impl Mux {
     /// Take the mux down now.
     pub fn close(&self) {
         self.driver.abort();
-        self.table.lock().unwrap().fail_all();
+        self.table.lock().unwrap().fail_all(Down::Closed);
+    }
+
+    /// Why the mux went down; `None` while it is up.
+    pub fn down(&self) -> Option<Down> {
+        self.table.lock().unwrap().why.clone()
+    }
+
+    /// `Data` payload bytes sent and received so far.
+    pub fn moved(&self) -> (u64, u64) {
+        (
+            self.moved.sent.load(Ordering::Relaxed),
+            self.moved.received.load(Ordering::Relaxed),
+        )
     }
 
     pub fn is_down(&self) -> bool {
@@ -563,10 +592,53 @@ impl Mux {
 }
 
 /// Why the mux went down.
-enum Down {
-    /// A `Bye` was sent or received; whoever handles its reason logs it.
-    Bye(String),
-    Lost(String),
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Down {
+    /// [`Mux::close`] on this side.
+    Closed,
+    /// This side sent a `Bye`.
+    SaidBye,
+    /// The peer sent a `Bye`, which [`Mux::bye`] holds.
+    PeerBye,
+    /// The transport ended without a reason.
+    PeerClosed,
+    /// No frame arrived from the peer within the dead-peer bound.
+    PeerSilent(Duration),
+    /// A message from the peer failed to decrypt.
+    Decrypt(String),
+    /// The link ended for a reason of its own.
+    Link(LinkEnd),
+    /// Sending or receiving failed.
+    Transport(String),
+}
+
+impl std::fmt::Display for Down {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Down::Closed => f.write_str("closed"),
+            Down::SaidBye => f.write_str("said bye"),
+            Down::PeerBye => f.write_str("the peer ended the session"),
+            Down::PeerClosed => f.write_str("transport closed"),
+            Down::PeerSilent(limit) => write!(f, "peer silent for {limit:?}"),
+            Down::Decrypt(e) | Down::Transport(e) => f.write_str(e),
+            Down::Link(end) => write!(f, "{end}"),
+        }
+    }
+}
+
+impl std::error::Error for Down {}
+
+impl Down {
+    /// A failed send or receive, by what failed it.
+    fn failed(what: &str, e: &anyhow::Error) -> Down {
+        if let Some(end) = e.chain().find_map(|c| c.downcast_ref::<LinkEnd>()) {
+            return Down::Link(*end);
+        }
+        if e.chain().any(|c| c.is::<DecryptError>()) {
+            return Down::Decrypt(format!("{e:#}"));
+        }
+        Down::Transport(format!("{what} failed: {e:#}"))
+    }
 }
 
 /// Runs the writer, reader and pinger concurrently in one task; whichever
@@ -582,18 +654,19 @@ async fn drive(
     deadline: Option<Duration>,
     max_chunk: usize,
     heard: Arc<Heard>,
+    moved: Arc<Moved>,
 ) {
     let (writer, reader) = secure.into_split();
     let down = tokio::select! {
-        down = write_loop(writer, write_rx) => down,
-        down = read_loop(reader, &table, &accept_tx, &write_tx, deadline, max_chunk, &heard) => down,
-        why = ping_loop(&write_tx, ping_interval) => Down::Lost(why),
+        down = write_loop(writer, write_rx, &moved) => down,
+        down = read_loop(reader, &table, &accept_tx, &write_tx, deadline, max_chunk, &heard, &moved) => down,
+        down = ping_loop(&write_tx, ping_interval) => down,
     };
-    match down {
-        Down::Bye(why) => tracing::debug!("mux down: {why}"),
-        Down::Lost(why) => tracing::info!("mux down: {why}"),
+    match &down {
+        Down::SaidBye | Down::PeerBye => tracing::debug!("mux down: {down}"),
+        _ => tracing::info!("mux down: {down}"),
     }
-    table.lock().unwrap().fail_all();
+    table.lock().unwrap().fail_all(down);
 }
 
 /// Drains the outgoing frame queue onto the wire, one `Frame` per Noise
@@ -601,25 +674,29 @@ async fn drive(
 async fn write_loop(
     mut writer: SecureWriter,
     mut write_rx: mpsc::UnboundedReceiver<Outgoing>,
+    moved: &Moved,
 ) -> Down {
     while let Some(out) = write_rx.recv().await {
         if let Err(e) = writer.send(&out.frame.encode()).await {
-            return Down::Lost(format!("send failed: {e:#}"));
+            return Down::failed("send", &e);
+        }
+        if let Frame::Data { bytes, .. } = &out.frame {
+            moved.sent.fetch_add(bytes.len() as u64, Ordering::Relaxed);
         }
         if out.last {
-            return Down::Bye("said bye".into());
+            return Down::SaidBye;
         }
     }
-    Down::Lost("frame queue closed".into())
+    Down::Closed
 }
 
-async fn ping_loop(write_tx: &WriteTx, interval: Duration) -> String {
+async fn ping_loop(write_tx: &WriteTx, interval: Duration) -> Down {
     let mut tick = tokio::time::interval(interval);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tick.tick().await;
         if write_tx.send(Frame::Ping.into()).is_err() {
-            return "frame queue closed".into();
+            return Down::Closed;
         }
     }
 }
@@ -628,6 +705,7 @@ async fn ping_loop(write_tx: &WriteTx, interval: Duration) -> String {
 /// writer, so inbound `Credit` frames are processed even while an outbound
 /// send is slow. With a `deadline`, every gap between inbound frames, the
 /// first counted from the handshake, must stay under it.
+#[allow(clippy::too_many_arguments)]
 async fn read_loop(
     mut reader: SecureReader,
     table: &SharedTable,
@@ -636,20 +714,21 @@ async fn read_loop(
     deadline: Option<Duration>,
     max_chunk: usize,
     heard: &Heard,
+    moved: &Moved,
 ) -> Down {
     let mut undecodable_seen = false;
     loop {
         let next = match deadline {
             Some(limit) => match tokio::time::timeout(limit, reader.recv()).await {
                 Ok(next) => next,
-                Err(_) => return Down::Lost(format!("peer silent for {limit:?}")),
+                Err(_) => return Down::PeerSilent(limit),
             },
             None => reader.recv().await,
         };
         let bytes = match next {
             Ok(Some(bytes)) => bytes,
-            Ok(None) => return Down::Lost("transport closed".into()),
-            Err(e) => return Down::Lost(format!("receive failed: {e:#}")),
+            Ok(None) => return Down::PeerClosed,
+            Err(e) => return Down::failed("receive", &e),
         };
         heard.now();
         let frame = match Frame::decode(&bytes) {
@@ -665,14 +744,17 @@ async fn read_loop(
         match frame {
             Frame::Open { id, dial } => {
                 if *table.lock().unwrap().down.borrow() {
-                    return Down::Lost("closed".into());
+                    return Down::Closed;
                 }
                 let stream = Stream::new(id, write_tx.clone(), table.clone(), max_chunk);
                 if accept_tx.send((dial, stream)).is_err() {
-                    return Down::Lost("mux dropped".into());
+                    return Down::Closed;
                 }
             }
             Frame::Data { id, bytes } => {
+                moved
+                    .received
+                    .fetch_add(bytes.len() as u64, Ordering::Relaxed);
                 let mut table = table.lock().unwrap();
                 let window = table.receiving.window;
                 // Unknown/half-closed stream id: peer raced a Close; drop silently.
@@ -714,9 +796,8 @@ async fn read_loop(
                 table.lock().unwrap().admitted.send_replace(Some(admitted));
             }
             Frame::Bye(bye) => {
-                let why = format!("the peer ended the session ({bye})");
                 table.lock().unwrap().bye = Some(bye);
-                return Down::Bye(why);
+                return Down::PeerBye;
             }
         }
     }

@@ -1,12 +1,15 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{ready, Context as TaskContext, Poll};
+use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 
 use crate::config::{ms, Config, ForwardConfig, ProbeConfig};
+use crate::events::{Cause, Kind, Scope};
 use crate::metrics::{ForwardStat, Metrics};
 use crate::mux::{Mux, Stream};
 
@@ -179,12 +182,14 @@ pub async fn dial(ep: &Endpoint, cfg: &ForwardConfig) -> Result<Box<dyn Socket>>
 ///
 /// The listeners and probes live inside this future rather than in spawned
 /// tasks, so dropping it closes the listeners synchronously and the next
-/// session can bind the same endpoints immediately.
+/// session can bind the same endpoints immediately. Each listener emits
+/// `forward_bound` once bound and `forward_unbound` as it closes.
 pub async fn run_listen_side(
     mux: Arc<Mux>,
     forwards: Vec<Forward>,
     cfg: &Config,
     metrics: &Metrics,
+    scope: &Scope,
 ) -> Result<()> {
     // Callers select! this against the accept side, where the first future to
     // finish ends the session — so with nothing to listen on, pend forever
@@ -192,10 +197,13 @@ pub async fn run_listen_side(
     if forwards.is_empty() {
         std::future::pending::<()>().await;
     }
+    let mut bound = Vec::new();
     let mut loops: Vec<Pin<Box<dyn Future<Output = ()> + Send>>> = Vec::new();
     for fwd in forwards {
         let listener = bind_listener(&fwd.listen).await?;
         let dial_spec = fwd.dial_on_peer.to_spec();
+        let listen_spec = fwd.listen.to_spec();
+        bound.push(Bound::new(scope, &listen_spec, &dial_spec));
         let stat = metrics.forward(&dial_spec);
         // Idle-gated active dial-check: real traffic (on_open/on_close)
         // suppresses it, so it adds traffic only in quiet times.
@@ -208,19 +216,122 @@ pub async fn run_listen_side(
             );
             loops.push(Box::pin(probe));
         }
-        let accept = accept_loop(listener, mux.clone(), dial_spec, stat, &cfg.forward);
+        let accept = accept_loop(
+            listener,
+            mux.clone(),
+            Endpoints {
+                listen: Some(listen_spec),
+                dial: dial_spec,
+            },
+            stat,
+            &cfg.forward,
+            scope.clone(),
+        );
         loops.push(Box::pin(accept));
     }
     futures::future::join_all(loops).await;
+    drop(bound);
     Ok(())
+}
+
+/// A bound forward listener, for its events.
+struct Bound {
+    scope: Scope,
+    listen: String,
+    dial: String,
+}
+
+impl Bound {
+    fn new(scope: &Scope, listen: &str, dial: &str) -> Bound {
+        let bound = Bound {
+            scope: scope.clone(),
+            listen: listen.to_string(),
+            dial: dial.to_string(),
+        };
+        bound.emit(Kind::ForwardBound);
+        bound
+    }
+
+    fn emit(&self, kind: Kind) {
+        self.scope.emit(kind, |e| {
+            e.listen = Some(self.listen.clone());
+            e.forward = Some(self.dial.clone());
+        });
+    }
+}
+
+impl Drop for Bound {
+    fn drop(&mut self) {
+        self.emit(Kind::ForwardUnbound);
+    }
+}
+
+/// What a forwarded stream's events name: the local listener, if this side
+/// accepted it, and the endpoint dialed.
+#[derive(Clone)]
+struct Endpoints {
+    listen: Option<String>,
+    dial: String,
+}
+
+/// One forwarded stream, from `stream_open` to its `stream_closed`.
+struct StreamEvents {
+    scope: Scope,
+    at: Endpoints,
+    id: u32,
+    started: Instant,
+}
+
+impl StreamEvents {
+    fn open(scope: &Scope, at: &Endpoints, id: u32) -> StreamEvents {
+        let ev = StreamEvents {
+            scope: scope.clone(),
+            at: at.clone(),
+            id,
+            started: Instant::now(),
+        };
+        ev.emit(Kind::StreamOpen, |_| {});
+        ev
+    }
+
+    fn emit(&self, kind: Kind, fill: impl FnOnce(&mut crate::events::Event)) {
+        self.scope.emit(kind, |e| {
+            e.listen = self.at.listen.clone();
+            e.forward = Some(self.at.dial.clone());
+            e.stream = Some(self.id);
+            fill(e);
+        });
+    }
+
+    fn closed(self, relayed: &Relayed) {
+        let duration = self.started.elapsed();
+        self.emit(Kind::StreamClosed, |e| {
+            e.bytes_out = Some(relayed.to_peer);
+            e.bytes_in = Some(relayed.from_peer);
+            e.duration_ms = Some(duration.as_millis() as u64);
+            if let Some((cause, reason)) = &relayed.failed {
+                e.cause = Some(*cause);
+                e.reason = Some(reason.clone());
+            }
+        });
+    }
+
+    fn failed(self, cause: Cause, reason: String) {
+        self.closed(&Relayed {
+            to_peer: 0,
+            from_peer: 0,
+            failed: Some((cause, reason)),
+        });
+    }
 }
 
 async fn accept_loop(
     listener: Listener,
     mux: Arc<Mux>,
-    dial_spec: String,
+    at: Endpoints,
     stat: Arc<ForwardStat>,
     cfg: &ForwardConfig,
+    scope: Scope,
 ) {
     loop {
         let sock = match listener.accept(cfg).await {
@@ -230,19 +341,16 @@ async fn accept_loop(
                 continue;
             }
         };
-        let stream = mux.open(dial_spec.clone()).await;
+        let stream = mux.open(at.dial.clone()).await;
         stat.on_open();
+        let events = StreamEvents::open(&scope, &at, stream.id());
         let copy_buffer = cfg.copy_buffer_bytes as usize;
-        let down = mux.closed();
+        let mux = mux.clone();
         let stat = stat.clone();
         tokio::spawn(async move {
-            match relay(sock, stream, down, copy_buffer).await {
-                Ok((to_peer, from_peer)) => stat.on_close(to_peer, from_peer),
-                Err(e) => {
-                    tracing::debug!("forward relay ended: {e:#}");
-                    stat.on_close(0, 0);
-                }
-            }
+            let relayed = relay(sock, stream, &mux, copy_buffer).await;
+            stat.on_close(relayed.to_peer, relayed.from_peer);
+            events.closed(&relayed);
         });
     }
 }
@@ -259,18 +367,20 @@ async fn accept_loop(
 /// relay. Probes obey the same policy (`err:notallowed`), so they can't be used
 /// to map what this host can reach. `err:notallowed` is deliberately distinct
 /// from `err:denied`, which is the OS refusing the dial (EACCES) on an allowed
-/// endpoint — the two mean opposite fixes.
+/// endpoint — the two mean opposite fixes. Probes emit no events.
 pub async fn run_accept_side(
     mux: Arc<Mux>,
     policy: Arc<DialPolicy>,
     metrics: Arc<Metrics>,
     cfg: &ForwardConfig,
+    scope: &Scope,
 ) -> Result<()> {
     while let Some((dial_spec, mut stream)) = mux.accept().await {
         let policy = policy.clone();
         let metrics = metrics.clone();
         let cfg = cfg.clone();
-        let down = mux.closed();
+        let mux = mux.clone();
+        let scope = scope.clone();
         tokio::spawn(async move {
             if let Some(real) = dial_spec.strip_prefix("probe:") {
                 let status = match Endpoint::parse(real) {
@@ -288,10 +398,16 @@ pub async fn run_accept_side(
                 let _ = stream.shutdown().await;
                 return;
             }
+            let at = Endpoints {
+                listen: None,
+                dial: dial_spec.clone(),
+            };
+            let events = StreamEvents::open(&scope, &at, stream.id());
             let ep = match Endpoint::parse(&dial_spec) {
                 Ok(ep) => ep,
                 Err(e) => {
                     tracing::warn!("peer requested an unparseable dial spec '{dial_spec}': {e:#}");
+                    events.failed(Cause::BadSpec, format!("{e:#}"));
                     return;
                 }
             };
@@ -300,6 +416,7 @@ pub async fn run_accept_side(
                 // arbitrary specs must not grow the registry.
                 tracing::warn!("refused dial of non-allowed endpoint '{dial_spec}'");
                 metrics.forward("notallowed").on_dial_failure("notallowed");
+                events.failed(Cause::NotAllowed, "not in --allow-dial".into());
                 return;
             }
             let stat = metrics.forward(&dial_spec);
@@ -309,28 +426,91 @@ pub async fn run_accept_side(
                     let reason = classify_dial_error(&e);
                     tracing::warn!("dial {dial_spec} failed: {e:#}");
                     stat.on_dial_failure(&reason);
+                    events.failed(Cause::DialFailed, format!("{e:#}"));
                     return;
                 }
             };
-            if let Err(e) = relay(sock, stream, down, cfg.copy_buffer_bytes as usize).await {
-                tracing::debug!("forward relay ended: {e:#}");
-            }
+            let relayed = relay(sock, stream, &mux, cfg.copy_buffer_bytes as usize).await;
+            events.closed(&relayed);
         });
     }
     Ok(())
 }
 
+/// What a relay moved, and why it ended if not cleanly.
+struct Relayed {
+    to_peer: u64,
+    from_peer: u64,
+    failed: Option<(Cause, String)>,
+}
+
 /// Copies both ways until both directions finish or the mux goes down; either
 /// way the local socket is dropped on return.
-async fn relay(
-    mut sock: Box<dyn Socket>,
-    mut stream: Stream,
-    down: impl Future<Output = ()>,
-    buffer: usize,
-) -> std::io::Result<(u64, u64)> {
-    tokio::select! {
-        copied = tokio::io::copy_bidirectional_with_sizes(&mut sock, &mut stream, buffer, buffer) => copied,
-        () = down => Err(std::io::Error::new(std::io::ErrorKind::ConnectionAborted, "tunnel down")),
+async fn relay(mut sock: Box<dyn Socket>, mut stream: Stream, mux: &Mux, buffer: usize) -> Relayed {
+    let mut local = Counted {
+        inner: &mut sock,
+        read: 0,
+        written: 0,
+    };
+    let failed = tokio::select! {
+        copied = tokio::io::copy_bidirectional_with_sizes(&mut local, &mut stream, buffer, buffer) => match copied {
+            Ok(_) => None,
+            Err(_) if mux.is_down() => Some((Cause::TunnelDown, "tunnel down".to_string())),
+            Err(e) => {
+                tracing::debug!("forward relay ended: {e}");
+                Some((Cause::IoError, e.to_string()))
+            }
+        },
+        () = mux.closed() => Some((Cause::TunnelDown, "tunnel down".to_string())),
+    };
+    Relayed {
+        to_peer: local.read,
+        from_peer: local.written,
+        failed,
+    }
+}
+
+/// A local socket that counts what passes through it, so a relay that fails
+/// still reports what it moved.
+struct Counted<'a> {
+    inner: &'a mut Box<dyn Socket>,
+    read: u64,
+    written: u64,
+}
+
+impl AsyncRead for Counted<'_> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        ready!(Pin::new(&mut **self.inner).poll_read(cx, buf))?;
+        self.read += (buf.filled().len() - before) as u64;
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for Counted<'_> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let n = ready!(Pin::new(&mut **self.inner).poll_write(cx, buf))?;
+        self.written += n as u64;
+        Poll::Ready(Ok(n))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut **self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut **self.inner).poll_shutdown(cx)
     }
 }
 

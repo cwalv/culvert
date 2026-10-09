@@ -97,7 +97,8 @@ async fn a_hung_ws_setup_times_out_and_auto_falls_back_to_sse() {
     let mux = timeout(BOUND, session::establish(t, &fx.client, Role::Initiator))
         .await
         .expect("handshake hung")
-        .expect("handshake over the sse fallback failed");
+        .expect("handshake over the sse fallback failed")
+        .mux;
     assert!(!mux.is_down());
 }
 

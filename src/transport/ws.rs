@@ -116,6 +116,7 @@ pub struct WsClientTransport {
     outbound_tx: mpsc::Sender<Vec<u8>>,
     deliver_rx: mpsc::Receiver<Vec<u8>>,
     owner: Owner,
+    url: String,
 }
 
 impl WsClientTransport {
@@ -137,10 +138,10 @@ impl WsClientTransport {
         let ws = tokio::time::timeout(limit, setup)
             .await
             .map_err(|_| anyhow!("ws setup timed out after {limit:?}"))??;
-        Ok(Self::from_stream(ws, &cfg.transport.ws))
+        Ok(Self::from_stream(ws, &cfg.transport.ws, base_url))
     }
 
-    fn from_stream<S>(ws: WebSocketStream<S>, cfg: &WsConfig) -> Self
+    fn from_stream<S>(ws: WebSocketStream<S>, cfg: &WsConfig, url: &str) -> Self
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -163,6 +164,7 @@ impl WsClientTransport {
             outbound_tx,
             deliver_rx,
             owner: Arc::new(owner),
+            url: url.to_string(),
         }
     }
 }
@@ -185,6 +187,7 @@ impl Transport for WsClientTransport {
             outbound_tx,
             deliver_rx,
             owner,
+            url: _,
         } = *self;
         (
             Box::new(ChannelSink::new(outbound_tx, Some(owner.clone()))),
@@ -193,6 +196,10 @@ impl Transport for WsClientTransport {
     }
     fn name(&self) -> &'static str {
         "ws"
+    }
+
+    fn remote(&self) -> Option<&str> {
+        Some(&self.url)
     }
 }
 

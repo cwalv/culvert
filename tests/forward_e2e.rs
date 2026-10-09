@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use culvert::config::{Config, MuxConfig};
+use culvert::events::{Scope, Side};
 use culvert::forward::{self, DialPolicy, Endpoint, Forward};
 use culvert::keys;
 use culvert::mux::{Mux, Peer};
@@ -74,8 +75,15 @@ async fn run_test(allow_echo: bool) {
                 MuxConfig::DEFAULT,
                 Peer::like(&MuxConfig::DEFAULT),
             ));
-            let _ = forward::run_accept_side(mux, policy, Default::default(), &Default::default())
-                .await;
+            let scope = Scope::new(&Default::default(), Side::Server);
+            let _ = forward::run_accept_side(
+                mux,
+                policy,
+                Default::default(),
+                &Default::default(),
+                &scope,
+            )
+            .await;
         }
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -108,7 +116,8 @@ async fn run_test(allow_echo: bool) {
         dial_on_peer: Endpoint::Unix(echo_path.to_str().unwrap().to_string()),
     }];
     tokio::spawn(async move {
-        forward::run_listen_side(mux, forwards, &Config::DEFAULT, &Default::default()).await
+        let scope = Scope::new(&Default::default(), Side::Client);
+        forward::run_listen_side(mux, forwards, &Config::DEFAULT, &Default::default(), &scope).await
     });
 
     // Wait for the client-side listener socket to actually exist before dialing it.

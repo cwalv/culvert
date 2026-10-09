@@ -86,6 +86,18 @@
         "enabled": true,
         "interval_ms": 60000
       }
+    },
+    "events": {
+      "$ref": "#/$defs/EventsConfig",
+      "default": {
+        "otlp": {
+          "endpoint": "",
+          "timeout_ms": 5000,
+          "batch_interval_ms": 1000,
+          "batch_max_events": 100,
+          "queue_max_events": 1000
+        }
+      }
     }
   },
   "$defs": {
@@ -469,6 +481,63 @@
         }
       },
       "description": "The periodic per-forward telemetry log line."
+    },
+    "EventsConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "otlp": {
+          "$ref": "#/$defs/OtlpConfig",
+          "default": {
+            "endpoint": "",
+            "timeout_ms": 5000,
+            "batch_interval_ms": 1000,
+            "batch_max_events": 100,
+            "queue_max_events": 1000
+          }
+        }
+      },
+      "description": "Lifecycle events: each session, forward and stream transition is one JSON line on stderr, always, and with `events.otlp.endpoint` set also an OTLP log record."
+    },
+    "OtlpConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "endpoint": {
+          "type": "string",
+          "description": "OTLP/HTTP logs URL the events are POSTed to, e.g. `http://127.0.0.1:4318/v1/logs`; empty disables the export. Dialed directly, never through `https_proxy`/`http_proxy`. Through this side's own forward, each export can itself open a forwarded stream whose events are exported in turn. Default: \"\". Each side may set its own value.",
+          "default": ""
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Deadline for one POST, in milliseconds. A failed batch is kept and retried after `events.otlp.batch_interval_ms`. Default: 5000. Each side may set its own value.",
+          "default": 5000
+        },
+        "batch_interval_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "How long an event may wait for others to share its POST, in milliseconds; also the retry delay after a failed POST. Default: 1000. Each side may set its own value.",
+          "default": 1000
+        },
+        "batch_max_events": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "description": "Most events in one POST. Default: 100. Each side may set its own value.",
+          "default": 100
+        },
+        "queue_max_events": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "description": "Most events held for export, in the queue and awaiting a retry; beyond it new events are dropped and counted, so a collector that is slow or down never holds up a session. Default: 1000. Each side may set its own value.",
+          "default": 1000
+        }
+      },
+      "description": "Export of the events as OTLP/HTTP JSON log records. Diagnostic only: a slow or absent collector costs dropped events, never tunnel traffic."
     }
   }
 }

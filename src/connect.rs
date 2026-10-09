@@ -5,9 +5,10 @@ use anyhow::{anyhow, Result};
 
 use crate::cli::{ConnectArgs, TransportKind};
 use crate::config::{ms, Config};
+use crate::events::{Cause, Lifecycle, Side};
 use crate::forward::{DialPolicy, Forward};
 use crate::keys;
-use crate::proto::{Bye, Cause};
+use crate::proto::{Bye, Cause as ProtoCause};
 use crate::session::{self, Role, SessionConfig, Throttle};
 use crate::transport::http::HttpClientTransport;
 use crate::transport::ws::WsClientTransport;
@@ -60,9 +61,9 @@ pub async fn dial_loop(url: &str, kind: TransportKind, cfg: &SessionConfig) -> R
         let started = Instant::now();
         let res = run_session(url, kind, &cfg, &mut refusals).await;
         let bye = res.as_ref().err().and_then(|e| e.downcast_ref::<Bye>());
-        let refused = bye.is_some_and(|bye| bye.cause == Cause::Refused);
-        match (bye, &res) {
-            (Some(bye), _) if bye.cause == Cause::Refused => {
+        let refused = bye.is_some_and(|bye| bye.cause == ProtoCause::Refused);
+        match bye {
+            Some(bye) if bye.cause == ProtoCause::Refused => {
                 if let Some(held) = refusals.due() {
                     tracing::warn!(
                         cause = %bye.cause,
@@ -72,7 +73,7 @@ pub async fn dial_loop(url: &str, kind: TransportKind, cfg: &SessionConfig) -> R
                     );
                 }
             }
-            (Some(bye), _) if bye.cause == Cause::TakenOver => {
+            Some(bye) if bye.cause == ProtoCause::TakenOver => {
                 let wait = ms(reconnect.bumped_backoff_ms);
                 tracing::warn!(
                     cause = %bye.cause,
@@ -89,11 +90,7 @@ pub async fn dial_loop(url: &str, kind: TransportKind, cfg: &SessionConfig) -> R
                 backoff = min_backoff;
                 continue;
             }
-            (Some(bye), _) => {
-                tracing::warn!(cause = %bye.cause, "culvert connect: session ended: {}", bye.reason)
-            }
-            (None, Ok(())) => tracing::warn!("culvert connect: tunnel dropped"),
-            (None, Err(e)) => tracing::warn!("culvert connect: session failed: {e:#}"),
+            _ => {}
         }
         // A session that lived a while earns a fresh backoff; a flapping or
         // unreachable server keeps doubling toward the cap.
@@ -111,30 +108,71 @@ pub async fn dial_loop(url: &str, kind: TransportKind, cfg: &SessionConfig) -> R
 }
 
 /// Dial the transport, run the Noise handshake, and forward until the tunnel
-/// dies. Returns when the mux goes down (server gone or silent) or a side
-/// errors; a refusal or an end the server gave a reason for is an error
-/// holding its [`Bye`].
+/// dies; the error says why, a refusal or an end the server gave a reason
+/// for holding its [`Bye`]. Every end but those is logged here.
 async fn run_session(
     url: &str,
     kind: TransportKind,
     cfg: &SessionConfig,
     refusals: &mut Throttle,
 ) -> Result<()> {
-    let transport = dial(url, kind, &cfg.tuning).await?;
+    let transport = match dial(url, kind, &cfg.tuning).await {
+        Ok(t) => t,
+        Err(e) => {
+            let requested = match kind {
+                TransportKind::Ws => Some("ws"),
+                TransportKind::Sse => Some("sse"),
+                TransportKind::Auto => None,
+            };
+            let mut life = Lifecycle::new(&cfg.events, Side::Client, requested, Some(url));
+            life.set_instance(Some(cfg.instance.clone()));
+            life.set_role(cfg.role);
+            life.down(Cause::SetupFailed, Some(format!("{e:#}")), None, None);
+            tracing::warn!(cause = %Cause::SetupFailed, "culvert connect: session failed: {e:#}");
+            return Err(e);
+        }
+    };
     let selected = transport.name();
     tracing::debug!(transport = selected, "culvert connect: transport selected");
 
-    let mux = session::establish(transport, cfg, Role::Initiator).await?;
+    let session = match session::establish(transport, cfg, Role::Initiator).await {
+        Ok(session) => session,
+        Err(e) => {
+            if e.downcast_ref::<Bye>().is_none() {
+                tracing::warn!(
+                    cause = %Cause::of_error(&e, Cause::HandshakeFailed),
+                    transport = selected,
+                    "culvert connect: session failed: {e:#}"
+                );
+            }
+            return Err(e);
+        }
+    };
     refusals.reset();
-
+    let id = session.scope().session().unwrap_or_default().to_string();
     tracing::info!(
         url = %url,
         transport = selected,
         forwards = cfg.forwards.len(),
+        session = %id,
         "culvert connect: tunnel established"
     );
 
-    session::run(mux, cfg, cfg.role, std::future::pending()).await
+    let up = Instant::now();
+    let res = session::run(session, cfg, cfg.role, std::future::pending()).await;
+    if let Err(e) = &res {
+        let bye = e.downcast_ref::<Bye>();
+        if bye.is_none_or(|bye| bye.cause != ProtoCause::TakenOver) {
+            tracing::warn!(
+                cause = %Cause::of_error(e, Cause::ForwardFailed),
+                transport = selected,
+                session = %id,
+                "culvert connect: session ended after {:.1} s: {e:#}",
+                up.elapsed().as_secs_f64()
+            );
+        }
+    }
+    res
 }
 
 /// Set up the transport `kind` to `url`. `Auto` tries ws and falls back to

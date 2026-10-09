@@ -56,7 +56,11 @@ async fn establish_against(
 ) -> (anyhow::Result<Arc<Mux>>, anyhow::Result<SecureChannel>) {
     let p = pair();
     let (a, b) = mem::duplex();
-    let ours = session::establish(Box::new(a), &p.ours, role);
+    let ours = async {
+        session::establish(Box::new(a), &p.ours, role)
+            .await
+            .map(|s| s.mux)
+    };
     let theirs = async {
         match role {
             Role::Initiator => {

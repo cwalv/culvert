@@ -80,7 +80,10 @@ impl MemDialer {
 #[async_trait]
 impl Dialer for MemDialer {
     async fn dial(&self, ack: u64) -> Result<(Box<dyn LinkSink>, Box<dyn LinkSource>)> {
-        let attachment = self.registry.attach(&self.sid, ack, None).map_err(|_| SessionGone)?;
+        let attachment = self
+            .registry
+            .attach(&self.sid, ack, None)
+            .map_err(|_| SessionGone)?;
         let ctl = Arc::new(ConnCtl {
             severed: AtomicBool::new(false),
             notify: Notify::new(),
@@ -159,30 +162,39 @@ async fn secure_stream_survives_reconnect() {
 
     // Server session: Noise responder that echoes each message with a counter
     // prefix so duplicates or reordering would be detectable.
-    let registry = SessionRegistry::new(ReliableConfig::DEFAULT, MAX_UNAUTHENTICATED, move |t: ServerTransport| {
-        let server_priv = server_priv.clone();
-        let client_pub = client_pub.clone();
-        async move {
-            let mut chan = SecureChannel::responder(Box::new(t), &server_priv, &client_pub, &[])
-                .await
-                .expect("responder handshake");
-            while let Ok(Some(msg)) = chan.recv().await {
-                let mut reply = b"echo:".to_vec();
-                reply.extend_from_slice(&msg);
-                if chan.send(&reply).await.is_err() {
-                    break;
+    let registry = SessionRegistry::new(
+        ReliableConfig::DEFAULT,
+        MAX_UNAUTHENTICATED,
+        move |t: ServerTransport| {
+            let server_priv = server_priv.clone();
+            let client_pub = client_pub.clone();
+            async move {
+                let mut chan =
+                    SecureChannel::responder(Box::new(t), &server_priv, &client_pub, &[])
+                        .await
+                        .expect("responder handshake");
+                while let Ok(Some(msg)) = chan.recv().await {
+                    let mut reply = b"echo:".to_vec();
+                    reply.extend_from_slice(&msg);
+                    if chan.send(&reply).await.is_err() {
+                        break;
+                    }
                 }
             }
-        }
-    });
+        },
+    );
 
     let dialer = MemDialer::new(registry, "sess-secure");
     let severer = dialer.clone();
     let client_t = client_over(dialer).await;
-    let mut chan =
-        SecureChannel::initiator(Box::new(client_t), &client_kp.private, &server_kp.public, &[])
-            .await
-            .expect("initiator handshake");
+    let mut chan = SecureChannel::initiator(
+        Box::new(client_t),
+        &client_kp.private,
+        &server_kp.public,
+        &[],
+    )
+    .await
+    .expect("initiator handshake");
 
     // Sever the link a couple of times while the exchange is in flight.
     let severs = tokio::spawn(async move {
@@ -203,7 +215,10 @@ async fn secure_stream_survives_reconnect() {
 
     // Dedup: after the last expected reply, no stray/duplicate message arrives.
     let stray = tokio::time::timeout(Duration::from_millis(200), chan.recv()).await;
-    assert!(stray.is_err(), "no duplicate/extra message should be delivered");
+    assert!(
+        stray.is_err(),
+        "no duplicate/extra message should be delivered"
+    );
 
     severs.await.unwrap();
 }
@@ -225,29 +240,38 @@ async fn mux_byte_stream_survives_reconnect() {
     let client_pub = client_kp.public.clone();
 
     // Server: Noise responder + mux; echo every accepted stream.
-    let registry = SessionRegistry::new(ReliableConfig::DEFAULT, MAX_UNAUTHENTICATED, move |t: ServerTransport| {
-        let server_priv = server_priv.clone();
-        let client_pub = client_pub.clone();
-        async move {
-            let chan = SecureChannel::responder(Box::new(t), &server_priv, &client_pub, &[])
-                .await
-                .expect("responder handshake");
-            let mux = Arc::new(Mux::start(chan, false, sse_mux(), Peer::like(&sse_mux())));
-            while let Some((_dial, stream)) = mux.accept().await {
-                tokio::spawn(async move {
-                    let (mut r, mut w) = tokio::io::split(stream);
-                    let _ = tokio::io::copy(&mut r, &mut w).await;
-                });
+    let registry = SessionRegistry::new(
+        ReliableConfig::DEFAULT,
+        MAX_UNAUTHENTICATED,
+        move |t: ServerTransport| {
+            let server_priv = server_priv.clone();
+            let client_pub = client_pub.clone();
+            async move {
+                let chan = SecureChannel::responder(Box::new(t), &server_priv, &client_pub, &[])
+                    .await
+                    .expect("responder handshake");
+                let mux = Arc::new(Mux::start(chan, false, sse_mux(), Peer::like(&sse_mux())));
+                while let Some((_dial, stream)) = mux.accept().await {
+                    tokio::spawn(async move {
+                        let (mut r, mut w) = tokio::io::split(stream);
+                        let _ = tokio::io::copy(&mut r, &mut w).await;
+                    });
+                }
             }
-        }
-    });
+        },
+    );
 
     let dialer = MemDialer::new(registry, "sess-mux");
     let severer = dialer.clone();
     let client_t = client_over(dialer).await;
-    let chan = SecureChannel::initiator(Box::new(client_t), &client_kp.private, &server_kp.public, &[])
-        .await
-        .expect("initiator handshake");
+    let chan = SecureChannel::initiator(
+        Box::new(client_t),
+        &client_kp.private,
+        &server_kp.public,
+        &[],
+    )
+    .await
+    .expect("initiator handshake");
     let mux = Arc::new(Mux::start(chan, true, sse_mux(), Peer::like(&sse_mux())));
 
     let payload: Vec<u8> = (0..(sse_mux().receive_window_bytes as usize * 3 + 777))
@@ -278,7 +302,10 @@ async fn mux_byte_stream_survives_reconnect() {
         }
     }
 
-    assert_eq!(received, payload, "echoed byte stream survived intact and in order");
+    assert_eq!(
+        received, payload,
+        "echoed byte stream survived intact and in order"
+    );
     writer.await.unwrap();
 }
 
@@ -320,8 +347,14 @@ impl Dialer for SeverableDialer {
         });
         *self.current.lock().unwrap() = Some(ctl.clone());
         Ok((
-            Box::new(SeverableSink { inner: sink, ctl: ctl.clone() }),
-            Box::new(SeverableSource { inner: Some(source), ctl }),
+            Box::new(SeverableSink {
+                inner: sink,
+                ctl: ctl.clone(),
+            }),
+            Box::new(SeverableSource {
+                inner: Some(source),
+                ctl,
+            }),
         ))
     }
 }
@@ -396,11 +429,17 @@ async fn http_path_survives_reconnect() {
         current: Arc::new(Mutex::new(None)),
     });
     let severer = dialer.clone();
-    let client_t = HttpClientTransport::over_dialer(dialer, &Config::DEFAULT).await.unwrap();
-    let mut chan =
-        SecureChannel::initiator(Box::new(client_t), &client_kp.private, &server_kp.public, &[])
-            .await
-            .expect("initiator handshake");
+    let client_t = HttpClientTransport::over_dialer(dialer, &Config::DEFAULT)
+        .await
+        .unwrap();
+    let mut chan = SecureChannel::initiator(
+        Box::new(client_t),
+        &client_kp.private,
+        &server_kp.public,
+        &[],
+    )
+    .await
+    .expect("initiator handshake");
 
     let severs = tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(40)).await;
@@ -434,10 +473,14 @@ async fn idle_session_expires_after_grace() {
         session_grace_ms: 300,
         ..ReliableConfig::DEFAULT
     };
-    let registry = SessionRegistry::new(cfg, MAX_UNAUTHENTICATED, move |mut t: ServerTransport| async move {
-        // Keep the session alive until the pump signals EOF (expiry teardown).
-        while let Ok(Some(_)) = t.recv().await {}
-    });
+    let registry = SessionRegistry::new(
+        cfg,
+        MAX_UNAUTHENTICATED,
+        move |mut t: ServerTransport| async move {
+            // Keep the session alive until the pump signals EOF (expiry teardown).
+            while let Ok(Some(_)) = t.recv().await {}
+        },
+    );
 
     // Attach once, then drop the connection (guard + sink) to simulate the
     // client vanishing without a reconnect.
@@ -447,7 +490,10 @@ async fn idle_session_expires_after_grace() {
     // Before grace elapses the session still exists.
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(
-        matches!(registry.push("idle-sess", vec![0]), PushResult::Ok | PushResult::Full),
+        matches!(
+            registry.push("idle-sess", vec![0]),
+            PushResult::Ok | PushResult::Full
+        ),
         "session should still exist before grace elapses"
     );
 
@@ -465,28 +511,32 @@ async fn idle_session_expires_after_grace() {
 async fn stalled_sse_stream_does_not_wedge_the_server_session() {
     tokio::time::timeout(TEST_TIMEOUT, async {
         let (got_tx, mut got_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let registry = SessionRegistry::new(ReliableConfig::DEFAULT, MAX_UNAUTHENTICATED, move |t: ServerTransport| {
-            let got_tx = got_tx.clone();
-            async move {
-                let (mut sink, mut source) = Box::new(t).split();
-                let flood = async {
-                    for _ in 0..500 {
-                        if sink.send(vec![0u8; 64]).await.is_err() {
-                            return;
+        let registry = SessionRegistry::new(
+            ReliableConfig::DEFAULT,
+            MAX_UNAUTHENTICATED,
+            move |t: ServerTransport| {
+                let got_tx = got_tx.clone();
+                async move {
+                    let (mut sink, mut source) = Box::new(t).split();
+                    let flood = async {
+                        for _ in 0..500 {
+                            if sink.send(vec![0u8; 64]).await.is_err() {
+                                return;
+                            }
                         }
+                    };
+                    let recv = async {
+                        if let Ok(Some(msg)) = source.recv().await {
+                            let _ = got_tx.send(msg);
+                        }
+                    };
+                    tokio::select! {
+                        () = flood => {}
+                        () = recv => {}
                     }
-                };
-                let recv = async {
-                    if let Ok(Some(msg)) = source.recv().await {
-                        let _ = got_tx.send(msg);
-                    }
-                };
-                tokio::select! {
-                    () = flood => {}
-                    () = recv => {}
                 }
-            }
-        });
+            },
+        );
 
         let attachment = registry.attach("stalled", 0, None).unwrap();
         let data = culvert::transport::reliable::Segment::Data {

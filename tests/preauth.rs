@@ -184,7 +184,8 @@ async fn an_authenticated_session_frees_its_slot() {
     )
     .await
     .expect("handshake hung")
-    .expect("handshake failed");
+    .expect("handshake failed")
+    .mux;
 
     // The server authenticated us before it answers any frame: one refused
     // dial is a round trip past that point.

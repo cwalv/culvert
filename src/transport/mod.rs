@@ -12,7 +12,7 @@
 //! so the two halves are genuinely independent.
 
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
@@ -34,7 +34,8 @@ pub trait Transport: Send {
     /// The peer has proved its key: release what is held only for
     /// unauthenticated peers.
     fn authenticated(&mut self) {}
-    /// Server only: where the peer connected from, for the operator.
+    /// Where the peer is, for the operator: on the server where it connected
+    /// from, on the client the URL dialed.
     fn remote(&self) -> Option<&str> {
         None
     }
@@ -85,44 +86,113 @@ impl Drop for AbortOnDrop {
 /// shared by its halves and dropped with the last of them.
 pub type Owner = Arc<dyn Send + Sync>;
 
+/// Why a link ended, when it ended for a reason of its own rather than the
+/// peer hanging up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkEnd {
+    /// The server holds no session to resume: it restarted, or expired it.
+    SessionGone,
+    /// No `/poll` resumed the session within `reliable.session_grace_ms`.
+    Expired,
+    /// The peer left `reliable.max_unacked_bytes` unacked.
+    Overflow,
+}
+
+impl std::fmt::Display for LinkEnd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            LinkEnd::SessionGone => {
+                "the server holds no session to resume (it restarted or expired it)"
+            }
+            LinkEnd::Expired => "no /poll resumed the session within reliable.session_grace_ms",
+            LinkEnd::Overflow => "unacked bytes reached reliable.max_unacked_bytes",
+        })
+    }
+}
+
+impl std::error::Error for LinkEnd {}
+
+/// Where a transport's pump records why it ended, set before the pump lets
+/// go of its channels; the halves then fail with it.
+pub type EndSlot = Arc<OnceLock<LinkEnd>>;
+
+fn ended(slot: &Option<EndSlot>) -> Option<anyhow::Error> {
+    slot.as_ref()?.get().map(|end| anyhow::Error::new(*end))
+}
+
+/// A closed channel's send error: why the link ended, if it says.
+pub(crate) fn send_closed(slot: &EndSlot, otherwise: &str) -> anyhow::Error {
+    ended(&Some(slot.clone())).unwrap_or_else(|| anyhow!("{otherwise}"))
+}
+
+/// A closed channel's receive result: why the link ended, if it says.
+pub(crate) fn recv_closed(slot: &EndSlot) -> Result<Option<Vec<u8>>> {
+    ended(&Some(slot.clone())).map_or(Ok(None), Err)
+}
+
 /// Channel-backed send half shared by every concrete transport.
 pub struct ChannelSink {
     tx: mpsc::Sender<Vec<u8>>,
     _owner: Option<Owner>,
+    ended: Option<EndSlot>,
 }
 
 /// Channel-backed receive half shared by every concrete transport.
 pub struct ChannelSource {
     rx: mpsc::Receiver<Vec<u8>>,
     _owner: Option<Owner>,
+    ended: Option<EndSlot>,
 }
 
 impl ChannelSink {
     pub fn new(tx: mpsc::Sender<Vec<u8>>, owner: Option<Owner>) -> Self {
-        ChannelSink { tx, _owner: owner }
+        ChannelSink {
+            tx,
+            _owner: owner,
+            ended: None,
+        }
+    }
+
+    /// Fails with what `slot` holds once the channel closes.
+    pub fn ending(mut self, slot: EndSlot) -> Self {
+        self.ended = Some(slot);
+        self
     }
 }
 
 impl ChannelSource {
     pub fn new(rx: mpsc::Receiver<Vec<u8>>, owner: Option<Owner>) -> Self {
-        ChannelSource { rx, _owner: owner }
+        ChannelSource {
+            rx,
+            _owner: owner,
+            ended: None,
+        }
+    }
+
+    /// Fails with what `slot` holds once the channel closes.
+    pub fn ending(mut self, slot: EndSlot) -> Self {
+        self.ended = Some(slot);
+        self
     }
 }
 
 #[async_trait]
 impl TransportSink for ChannelSink {
     async fn send(&mut self, msg: Vec<u8>) -> Result<()> {
-        self.tx
-            .send(msg)
-            .await
-            .map_err(|_| anyhow!("transport sink closed"))
+        match self.tx.send(msg).await {
+            Ok(()) => Ok(()),
+            Err(_) => Err(ended(&self.ended).unwrap_or_else(|| anyhow!("transport sink closed"))),
+        }
     }
 }
 
 #[async_trait]
 impl TransportSource for ChannelSource {
     async fn recv(&mut self) -> Result<Option<Vec<u8>>> {
-        Ok(self.rx.recv().await)
+        match self.rx.recv().await {
+            Some(msg) => Ok(Some(msg)),
+            None => ended(&self.ended).map_or(Ok(None), Err),
+        }
     }
 }
 

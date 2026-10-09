@@ -83,7 +83,7 @@ async fn session_against(
     let (ours, theirs) = timeout(BOUND, async { tokio::join!(ours, theirs) })
         .await
         .expect("handshake hung");
-    (ours.unwrap(), theirs.unwrap())
+    (ours.unwrap().mux, theirs.unwrap())
 }
 
 fn record(window: Option<u32>) -> Vec<u8> {
@@ -440,7 +440,7 @@ async fn paced_pair() -> (Arc<Mux>, Arc<Mux>) {
         session::establish(Box::new(Paced(Box::new(ta))), &ca, Role::Initiator),
         session::establish(Box::new(Paced(Box::new(tb))), &cb, Role::Responder),
     );
-    (ma.unwrap(), mb.unwrap())
+    (ma.unwrap().mux, mb.unwrap().mux)
 }
 
 /// Saturated streams keep the link full, yet a new stream's round trip

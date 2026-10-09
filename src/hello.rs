@@ -195,12 +195,33 @@ impl Hello {
     }
 }
 
+/// The peer speaks another protocol.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProtocolMismatch {
+    pub theirs: u64,
+    pub build: String,
+}
+
+impl std::fmt::Display for ProtocolMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "protocol mismatch: the peer speaks protocol {} (build {}), \
+             this side speaks protocol {PROTOCOL} (build {BUILD}); upgrade the older side",
+            self.theirs, self.build
+        )
+    }
+}
+
+impl std::error::Error for ProtocolMismatch {}
+
 fn refuse_another(theirs: u64, build: &str) -> Result<()> {
     if theirs != u64::from(PROTOCOL) {
-        bail!(
-            "protocol mismatch: the peer speaks protocol {theirs} (build {build}), \
-             this side speaks protocol {PROTOCOL} (build {BUILD}); upgrade the older side"
-        );
+        return Err(ProtocolMismatch {
+            theirs,
+            build: build.to_string(),
+        }
+        .into());
     }
     Ok(())
 }

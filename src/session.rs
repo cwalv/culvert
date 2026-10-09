@@ -8,11 +8,12 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, Context, Result};
 
 use crate::config::{ms, Config};
+use crate::events::{Cause, Events, Lifecycle, Scope, Side};
 use crate::forward::{self, DialPolicy, Forward};
 use crate::hello::{Ask, Hello, PeerLog, SessionRole};
 use crate::metrics::Metrics;
 use crate::mux::Mux;
-use crate::proto::{Admitted, Cause};
+use crate::proto::{Admitted, Bye};
 use crate::secure::SecureChannel;
 use crate::transport::Transport;
 
@@ -25,6 +26,7 @@ pub struct SessionConfig {
     pub tuning: Config,
     pub metrics: Arc<Metrics>,
     pub peer_log: Arc<PeerLog>,
+    pub events: Arc<Events>,
     /// Client only: the kind of session this client asks for.
     pub role: SessionRole,
     /// Client only: names this client to the server, the same across its
@@ -49,6 +51,7 @@ impl SessionConfig {
             tuning,
             metrics: Arc::default(),
             peer_log: Arc::default(),
+            events: Arc::default(),
             role: SessionRole::Main,
             instance: uuid::Uuid::new_v4().simple().to_string(),
         }
@@ -69,14 +72,80 @@ pub enum Role {
     Responder,
 }
 
+/// The peer did not finish the Noise handshake in time.
+#[derive(Debug)]
+pub struct HandshakeTimeout(pub Duration);
+
+impl std::fmt::Display for HandshakeTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "noise handshake timed out after {:?}", self.0)
+    }
+}
+
+impl std::error::Error for HandshakeTimeout {}
+
+/// The server gave no verdict on the session in time.
+#[derive(Debug)]
+pub struct NoVerdict(pub Duration);
+
+impl std::fmt::Display for NoVerdict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the server gave no verdict on the session within {:?}",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for NoVerdict {}
+
+/// An authenticated session: its mux, what the peer said about itself, and
+/// its lifecycle events.
+pub struct Session {
+    pub mux: Arc<Mux>,
+    pub peer: Hello,
+    life: Lifecycle,
+}
+
+impl Session {
+    /// The fields this session's events share.
+    pub fn scope(&self) -> &Scope {
+        self.life.scope()
+    }
+
+    /// Since the session's transport was set up.
+    pub fn elapsed(&self) -> Duration {
+        self.life.elapsed()
+    }
+
+    /// The session is admitted and runs.
+    pub fn up(&mut self) {
+        self.life.up();
+    }
+
+    /// Ends a session that never ran, for `bye`.
+    pub fn refuse(self, bye: &Bye) {
+        self.mux.close();
+        let moved = self.mux.moved();
+        self.life.down(
+            Cause::of_bye(bye.cause),
+            Some(bye.reason.clone()),
+            Some(moved),
+            None,
+        );
+    }
+}
+
 /// [`open`], the responder admitting the session at once: a session ready
 /// to [`run`].
-pub async fn establish(t: Box<dyn Transport>, cfg: &SessionConfig, role: Role) -> Result<Arc<Mux>> {
-    let (mux, peer) = open(t, cfg, role).await?;
-    if role == Role::Responder && peer.admission() {
-        mux.admit(Admitted { replaced: None });
+pub async fn establish(t: Box<dyn Transport>, cfg: &SessionConfig, role: Role) -> Result<Session> {
+    let mut session = open(t, cfg, role).await?;
+    if role == Role::Responder && session.peer.admission() {
+        session.mux.admit(Admitted { replaced: None });
     }
-    Ok(mux)
+    session.up();
+    Ok(session)
 }
 
 /// Authenticate the peer over `t`, refuse it if it speaks another protocol,
@@ -85,11 +154,33 @@ pub async fn establish(t: Box<dyn Transport>, cfg: &SessionConfig, role: Role) -
 /// that takes part in admission, returns only once admitted, waiting as long
 /// again for the verdict; a refusal is an
 /// error holding the server's [`crate::proto::Bye`]. The responder owes a
-/// peer that takes part in admission its verdict.
-pub async fn open(
+/// peer that takes part in admission its verdict. An attempt that fails
+/// emits its `session_down`.
+pub async fn open(t: Box<dyn Transport>, cfg: &SessionConfig, role: Role) -> Result<Session> {
+    let side = match role {
+        Role::Initiator => Side::Client,
+        Role::Responder => Side::Server,
+    };
+    let mut life = Lifecycle::new(&cfg.events, side, Some(t.name()), t.remote());
+    if role == Role::Initiator {
+        life.set_instance(Some(cfg.instance.clone()));
+        life.set_role(cfg.role);
+    }
+    match handshake(t, cfg, role, &mut life).await {
+        Ok((mux, peer)) => Ok(Session { mux, peer, life }),
+        Err(e) => {
+            let cause = Cause::of_error(&e, Cause::HandshakeFailed);
+            life.down(cause, Some(format!("{e:#}")), None, None);
+            Err(e)
+        }
+    }
+}
+
+async fn handshake(
     t: Box<dyn Transport>,
     cfg: &SessionConfig,
     role: Role,
+    life: &mut Lifecycle,
 ) -> Result<(Arc<Mux>, Hello)> {
     let mux_cfg = cfg.tuning.mux_for(t.name());
     let ask = (role == Role::Initiator).then(|| cfg.ask());
@@ -123,8 +214,9 @@ pub async fn open(
     let limit = ms(cfg.tuning.session.handshake_timeout_ms);
     let mut chan = tokio::time::timeout(limit, handshake)
         .await
-        .map_err(|_| anyhow!("noise handshake timed out after {limit:?}"))?
+        .map_err(|_| HandshakeTimeout(limit))?
         .context("noise handshake")?;
+    life.authenticated(chan.session_id(), &cfg.peer_pub);
     let peer = match Hello::decode(chan.peer_hello()) {
         Ok(peer) => peer,
         Err(refusal) => {
@@ -136,6 +228,7 @@ pub async fn open(
             return Err(refusal);
         }
     };
+    life.peer(&peer);
     cfg.peer_log.note(&peer);
     let mux = Arc::new(Mux::start(
         chan,
@@ -146,17 +239,17 @@ pub async fn open(
     if role == Role::Initiator && peer.admission() {
         let verdict = tokio::time::timeout(limit, mux.admission()).await;
         let Ok(Some(admitted)) = verdict else {
+            let down = mux.down();
             mux.close();
-            return Err(match (mux.bye(), verdict) {
-                (Some(bye), _) => bye.into(),
-                (None, Err(_)) => {
-                    anyhow!("the server gave no verdict on the session within {limit:?}")
-                }
-                (None, Ok(_)) => anyhow!("the server hung up before admitting the session"),
+            return Err(match (mux.bye(), verdict, down) {
+                (Some(bye), _, _) => bye.into(),
+                (None, Err(_), _) => NoVerdict(limit).into(),
+                (None, Ok(_), down) => anyhow::Error::new(down.unwrap_or(crate::mux::Down::Closed))
+                    .context("the server hung up before admitting the session"),
             });
         };
         match admitted.replaced {
-            Some(bye) if bye.cause == Cause::TakenOver => {
+            Some(bye) if bye.cause == crate::proto::Cause::TakenOver => {
                 tracing::warn!(cause = %bye.cause, "this session took over the live one: {}", bye.reason)
             }
             Some(bye) => {
@@ -170,42 +263,66 @@ pub async fn open(
 
 /// Forward in both directions until the mux goes down, a forwarder side
 /// fails, or `stop` resolves. Only a main session binds `cfg.forwards`. On
-/// return the local listeners are closed and the mux is down, so every relay
-/// still using it fails. A session the peer ended with a reason returns that
-/// [`crate::proto::Bye`] as its error.
+/// return the local listeners are closed, the mux is down, so every relay
+/// still using it fails, and the session's `session_down` is emitted. Every
+/// end but `stop` is an error: the peer's [`crate::proto::Bye`] if it gave a
+/// reason, else why the mux went down ([`crate::mux::Down`]) or the
+/// forwarder failed.
 pub async fn run(
-    mux: Arc<Mux>,
+    session: Session,
     cfg: &SessionConfig,
     role: SessionRole,
     stop: impl Future<Output = ()>,
 ) -> Result<()> {
-    let res = forward(&mux, cfg, role, stop).await;
-    end(&mux, res)
+    let res = forward(&session, cfg, role, stop).await;
+    end(session, res, None)
 }
 
 /// [`run`] without taking the mux down: on return the local listeners are
-/// closed, but the mux may still be up for the caller to [`end`].
-pub(crate) async fn forward(
-    mux: &Arc<Mux>,
+/// closed, but the mux may still be up for the caller to [`end`]. `Ok` only
+/// when `stop` resolved.
+pub async fn forward(
+    session: &Session,
     cfg: &SessionConfig,
     role: SessionRole,
     stop: impl Future<Output = ()>,
 ) -> Result<()> {
+    let mux = &session.mux;
     let forwards = match role {
         SessionRole::Main => cfg.forwards.clone(),
         SessionRole::Side => Vec::new(),
     };
-    tokio::select! {
-        r = forward::run_listen_side(mux.clone(), forwards, &cfg.tuning, &cfg.metrics) => r.context("forward listen side"),
-        r = forward::run_accept_side(mux.clone(), cfg.policy.clone(), cfg.metrics.clone(), &cfg.tuning.forward) => r.context("forward accept side"),
-        () = stop => Ok(()),
+    let scope = session.scope();
+    let res = tokio::select! {
+        r = forward::run_listen_side(mux.clone(), forwards, &cfg.tuning, &cfg.metrics, scope) => r.context("forward listen side"),
+        r = forward::run_accept_side(mux.clone(), cfg.policy.clone(), cfg.metrics.clone(), &cfg.tuning.forward, scope) => r.context("forward accept side"),
+        () = stop => return Ok(()),
+    };
+    // The accept side returns `Ok` only once the mux is down.
+    match (res, mux.down()) {
+        (Ok(()), Some(down)) => Err(down.into()),
+        (res, _) => res,
     }
 }
 
-/// Take the mux down after [`forward`] returned `res`.
-pub(crate) fn end(mux: &Mux, res: Result<()>) -> Result<()> {
+/// Take the session down after [`forward`] returned `res`, having told the
+/// peer `said` if anything, and emit its `session_down`.
+pub fn end(session: Session, res: Result<()>, said: Option<Bye>) -> Result<()> {
+    let Session { mux, life, .. } = session;
     mux.close();
-    match mux.bye() {
+    let theirs = mux.bye();
+    let (cause, reason) = match (&said, &theirs, &res) {
+        (Some(bye), _, _) | (None, Some(bye), _) => {
+            (Cause::of_bye(bye.cause), Some(bye.reason.clone()))
+        }
+        (None, None, Err(e)) => (
+            Cause::of_error(e, Cause::ForwardFailed),
+            Some(format!("{e:#}")),
+        ),
+        (None, None, Ok(())) => (Cause::Closed, None),
+    };
+    life.down(cause, reason, Some(mux.moved()), None);
+    match theirs {
         Some(bye) => Err(bye.into()),
         None => res,
     }

@@ -30,7 +30,32 @@ pub struct SecureChannel {
     transport: Box<dyn Transport>,
     noise: TransportState,
     peer_hello: Vec<u8>,
+    session_id: String,
 }
+
+/// Bytes of the handshake hash that name a session.
+const SESSION_ID_BYTES: usize = 8;
+
+/// The session's name, the same on both ends: the start of the Noise
+/// handshake hash, which the spec makes unique per session and not secret.
+fn session_id(hs: &HandshakeState) -> String {
+    hs.get_handshake_hash()[..SESSION_ID_BYTES]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// A message from the peer that does not authenticate under the session key.
+#[derive(Debug)]
+pub struct DecryptError(snow::Error);
+
+impl std::fmt::Display for DecryptError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "decrypt failed: {}", self.0)
+    }
+}
+
+impl std::error::Error for DecryptError {}
 
 impl SecureChannel {
     /// Client side of the handshake. Pins `remote_public` (the server's static
@@ -120,17 +145,24 @@ impl SecureChannel {
         }
         transport.authenticated();
 
+        let session_id = session_id(&hs);
         let noise = hs.into_transport_mode().context("enter transport mode")?;
         Ok(Self {
             transport,
             noise,
             peer_hello,
+            session_id,
         })
     }
 
     /// The handshake payload the peer sent; empty from builds that send none.
     pub fn peer_hello(&self) -> &[u8] {
         &self.peer_hello
+    }
+
+    /// This session's name, the same on both ends.
+    pub fn session_id(&self) -> &str {
+        &self.session_id
     }
 
     pub async fn send(&mut self, plaintext: &[u8]) -> Result<()> {
@@ -151,7 +183,10 @@ impl SecureChannel {
             return Ok(None);
         };
         let mut buf = vec![0u8; ciphertext.len()];
-        let n = self.noise.read_message(&ciphertext, &mut buf)?;
+        let n = self
+            .noise
+            .read_message(&ciphertext, &mut buf)
+            .map_err(DecryptError)?;
         buf.truncate(n);
         Ok(Some(buf))
     }
@@ -194,6 +229,7 @@ impl Initiating {
         // -> s, se
         let n = self.hs.write_message(hello, &mut buf)?;
         self.transport.send(buf[..n].to_vec()).await?;
+        let session_id = session_id(&self.hs);
         let noise = self
             .hs
             .into_transport_mode()
@@ -202,6 +238,7 @@ impl Initiating {
             transport: self.transport,
             noise,
             peer_hello: self.peer_hello,
+            session_id,
         })
     }
 }
@@ -247,7 +284,9 @@ impl SecureReader {
         // Lock only for the decrypt; the transport read already happened above.
         let mut noise = self.noise.lock().unwrap();
         let mut buf = vec![0u8; ciphertext.len()];
-        let n = noise.read_message(&ciphertext, &mut buf)?;
+        let n = noise
+            .read_message(&ciphertext, &mut buf)
+            .map_err(DecryptError)?;
         buf.truncate(n);
         Ok(Some(buf))
     }

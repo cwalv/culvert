@@ -43,6 +43,7 @@ pub struct Config {
     pub reconnect: ReconnectConfig,
     pub forward: ForwardConfig,
     pub telemetry: TelemetryConfig,
+    pub events: EventsConfig,
 }
 
 /// The two link transports between client and server.
@@ -339,6 +340,56 @@ impl TelemetryConfig {
     };
 }
 
+/// Lifecycle events: each session, forward and stream transition is one
+/// JSON line on stderr, always, and with `events.otlp.endpoint` set also an
+/// OTLP log record.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct EventsConfig {
+    pub otlp: OtlpConfig,
+}
+
+impl EventsConfig {
+    pub const DEFAULT: EventsConfig = EventsConfig {
+        otlp: OtlpConfig::DEFAULT,
+    };
+}
+
+/// Export of the events as OTLP/HTTP JSON log records. Diagnostic only: a
+/// slow or absent collector costs dropped events, never tunnel traffic.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct OtlpConfig {
+    /// OTLP/HTTP logs URL the events are POSTed to, e.g.
+    /// `http://127.0.0.1:4318/v1/logs`; empty disables the export. Dialed
+    /// directly, never through `https_proxy`/`http_proxy`. Through this
+    /// side's own forward, each export can itself open a forwarded stream
+    /// whose events are exported in turn.
+    pub endpoint: String,
+    /// Deadline for one POST, in milliseconds. A failed batch is kept and
+    /// retried after `events.otlp.batch_interval_ms`.
+    pub timeout_ms: u64,
+    /// How long an event may wait for others to share its POST, in
+    /// milliseconds; also the retry delay after a failed POST.
+    pub batch_interval_ms: u64,
+    /// Most events in one POST.
+    pub batch_max_events: u32,
+    /// Most events held for export, in the queue and awaiting a retry;
+    /// beyond it new events are dropped and counted, so a collector that is
+    /// slow or down never holds up a session.
+    pub queue_max_events: u32,
+}
+
+impl OtlpConfig {
+    pub const DEFAULT: OtlpConfig = OtlpConfig {
+        endpoint: String::new(),
+        timeout_ms: 5_000,
+        batch_interval_ms: 1_000,
+        batch_max_events: 100,
+        queue_max_events: 1_000,
+    };
+}
+
 macro_rules! default_from_const {
     ($($t:ty),*) => {$(
         impl Default for $t {
@@ -360,7 +411,9 @@ default_from_const!(
     ReconnectConfig,
     ForwardConfig,
     ProbeConfig,
-    TelemetryConfig
+    TelemetryConfig,
+    EventsConfig,
+    OtlpConfig
 );
 
 impl TransportConfig {
@@ -390,6 +443,7 @@ impl Config {
         reconnect: ReconnectConfig::DEFAULT,
         forward: ForwardConfig::DEFAULT,
         telemetry: TelemetryConfig::DEFAULT,
+        events: EventsConfig::DEFAULT,
     };
 
     /// The defaults, or `path` layered over them, validated. Warnings are
@@ -486,6 +540,26 @@ impl Config {
         positive("forward.probe.interval_ms", probe.interval_ms);
         positive("forward.probe.timeout_ms", probe.timeout_ms);
         positive("telemetry.interval_ms", self.telemetry.interval_ms);
+        let otlp = &self.events.otlp;
+        positive("events.otlp.timeout_ms", otlp.timeout_ms);
+        positive("events.otlp.batch_interval_ms", otlp.batch_interval_ms);
+        positive("events.otlp.batch_max_events", otlp.batch_max_events.into());
+        positive("events.otlp.queue_max_events", otlp.queue_max_events.into());
+        if otlp.batch_max_events > otlp.queue_max_events {
+            errors.push(format!(
+                "events.otlp.batch_max_events ({}) must be at most events.otlp.queue_max_events ({})",
+                otlp.batch_max_events, otlp.queue_max_events
+            ));
+        }
+        if !otlp.endpoint.is_empty() {
+            match url::Url::parse(&otlp.endpoint) {
+                Ok(u) if matches!(u.scheme(), "http" | "https") => {}
+                _ => errors.push(format!(
+                    "events.otlp.endpoint ({:?}) must be an http:// or https:// URL",
+                    otlp.endpoint
+                )),
+            }
+        }
 
         if (tr.max_message_bytes as usize) < MIN_MESSAGE_BYTES {
             errors.push(format!(

@@ -359,15 +359,12 @@ async fn a_refused_newcomer_never_binds_its_forwards() {
 }
 
 /// The server's verdict on one client session.
-async fn verdict(
-    url: &str,
-    cfg: &SessionConfig,
-) -> anyhow::Result<std::sync::Arc<culvert::mux::Mux>> {
+async fn verdict(url: &str, cfg: &SessionConfig) -> anyhow::Result<session::Session> {
     let t = WsClientTransport::connect(url, &cfg.tuning).await?;
     session::establish(Box::new(t), cfg, Role::Initiator).await
 }
 
-fn bye_of(res: anyhow::Result<std::sync::Arc<culvert::mux::Mux>>) -> Bye {
+fn bye_of(res: anyhow::Result<session::Session>) -> Bye {
     match res {
         Ok(_) => panic!("the session was admitted"),
         Err(e) => e
@@ -565,10 +562,15 @@ async fn side_sessions_coexist_and_own_no_forwards() {
             cfg.tuning = tuning();
             cfg.role = SessionRole::Side;
             cfg.tuning.session.take_over = take_over;
-            let mux = verdict(&url, &cfg).await.expect("a side session was refused");
+            let session = verdict(&url, &cfg)
+                .await
+                .expect("a side session was refused");
+            let mux = session.mux.clone();
             let run = tokio::spawn({
-                let (mux, cfg) = (mux.clone(), cfg.clone());
-                async move { session::run(mux, &cfg, SessionRole::Side, std::future::pending()).await }
+                let cfg = cfg.clone();
+                async move {
+                    session::run(session, &cfg, SessionRole::Side, std::future::pending()).await
+                }
             });
             sides.push((listen, mux, run));
         }
@@ -580,21 +582,36 @@ async fn side_sessions_coexist_and_own_no_forwards() {
             let mut stream = mux.open(format!("unix:{}", echo_s.display())).await;
             stream.write_all(b"side stream").await.unwrap();
             let mut got = [0u8; 11];
-            timeout(BOUND, stream.read_exact(&mut got)).await.unwrap().unwrap();
+            timeout(BOUND, stream.read_exact(&mut got))
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(&got, b"side stream");
             let mut refused = mux.open(format!("unix:{}", echo_c.display())).await;
             let mut buf = [0u8; 1];
             let read = timeout(BOUND, refused.read(&mut buf)).await.unwrap();
-            assert!(matches!(read, Ok(0) | Err(_)), "dialed a non-allowed endpoint");
+            assert!(
+                matches!(read, Ok(0) | Err(_)),
+                "dialed a non-allowed endpoint"
+            );
         }
         for _ in 0..3 {
             let _through_main = forwarded(&srv_sock).await;
         }
         assert_echo(&mut via_m, b"the main session is untouched").await;
         assert!(!m.is_finished());
-        assert!(logs.matching(&["taken over"]).is_empty(), "{:#?}", logs.lines());
-        assert!(logs.matching(&["refusing a second main session"]).is_empty());
-        assert_eq!(logs.matching(&["side session from", "established"]).len(), 2);
+        assert!(
+            logs.matching(&["taken over"]).is_empty(),
+            "{:#?}",
+            logs.lines()
+        );
+        assert!(logs
+            .matching(&["refusing a second main session"])
+            .is_empty());
+        assert_eq!(
+            logs.matching(&["side session from", "established"]).len(),
+            2
+        );
         m.abort();
     })
     .await

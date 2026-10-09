@@ -44,7 +44,10 @@ use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use super::{AbortOnDrop, ChannelSink, ChannelSource, Transport, TransportSink, TransportSource};
+use super::{
+    recv_closed, send_closed, AbortOnDrop, ChannelSink, ChannelSource, EndSlot, LinkEnd, Transport,
+    TransportSink, TransportSource,
+};
 use crate::config::{ms, ReliableConfig};
 
 // ---------------------------------------------------------------------------
@@ -252,6 +255,7 @@ pub struct ClientTransport {
     /// The reconnect pump, aborted once neither this handle nor any split half
     /// remains.
     pump: Arc<AbortOnDrop>,
+    ended: EndSlot,
 }
 
 #[async_trait]
@@ -261,11 +265,14 @@ impl Transport for ClientTransport {
         self.outbound_tx
             .send(msg)
             .await
-            .map_err(|_| anyhow!("reliable client pump stopped"))
+            .map_err(|_| send_closed(&self.ended, "reliable client pump stopped"))
     }
 
     async fn recv(&mut self) -> Result<Option<Vec<u8>>> {
-        Ok(self.deliver_rx.recv().await)
+        match self.deliver_rx.recv().await {
+            Some(msg) => Ok(Some(msg)),
+            None => recv_closed(&self.ended),
+        }
     }
 
     fn split(self: Box<Self>) -> (Box<dyn TransportSink>, Box<dyn TransportSource>) {
@@ -273,10 +280,11 @@ impl Transport for ClientTransport {
             outbound_tx,
             deliver_rx,
             pump,
+            ended,
         } = *self;
         (
-            Box::new(ChannelSink::new(outbound_tx, Some(pump.clone()))),
-            Box::new(ChannelSource::new(deliver_rx, Some(pump))),
+            Box::new(ChannelSink::new(outbound_tx, Some(pump.clone())).ending(ended.clone())),
+            Box::new(ChannelSource::new(deliver_rx, Some(pump)).ending(ended)),
         )
     }
 
@@ -296,17 +304,20 @@ impl ClientTransport {
         let cap = cfg.channel_capacity as usize;
         let (outbound_tx, outbound_rx) = mpsc::channel::<Vec<u8>>(cap);
         let (deliver_tx, deliver_rx) = mpsc::channel::<Vec<u8>>(cap);
+        let ended = EndSlot::default();
         let pump = tokio::spawn(client_pump(
             dialer,
             first,
             outbound_rx,
             deliver_tx,
             cfg.clone(),
+            ended.clone(),
         ));
         ClientTransport {
             outbound_tx,
             deliver_rx,
             pump: Arc::new(AbortOnDrop(pump)),
+            ended,
         }
     }
 }
@@ -353,6 +364,7 @@ async fn client_pump(
     mut outbound_rx: mpsc::Receiver<Vec<u8>>,
     deliver_tx: mpsc::Sender<Vec<u8>>,
     cfg: ReliableConfig,
+    ended: EndSlot,
 ) {
     let mut endpoint = Endpoint::new(cfg.max_unacked_bytes as usize);
     let ack_flush = ms(cfg.ack_flush_ms);
@@ -367,7 +379,10 @@ async fn client_pump(
                 loop {
                     match dialer.dial(endpoint.highest_delivered()).await {
                         Ok(c) => break c,
-                        Err(e) if e.is::<SessionGone>() => return,
+                        Err(e) if e.is::<SessionGone>() => {
+                            let _ = ended.set(LinkEnd::SessionGone);
+                            return;
+                        }
                         Err(_) => {
                             tokio::time::sleep(backoff).await;
                             backoff = (backoff * 2).min(backoff_max);
@@ -410,6 +425,7 @@ async fn client_pump(
                         Ok(segment) => backlog.push_back(segment),
                         Err(Overflow) => {
                             tracing::warn!("closing: unacked bytes reached reliable.max_unacked_bytes ({})", cfg.max_unacked_bytes);
+                            let _ = ended.set(LinkEnd::Overflow);
                             return;
                         }
                     },
@@ -441,6 +457,7 @@ pub struct ServerTransport {
     unauthenticated: Option<OwnedSemaphorePermit>,
     /// Where the `/poll` that started the session came from.
     remote: Option<String>,
+    ended: EndSlot,
 }
 
 #[async_trait]
@@ -449,11 +466,14 @@ impl Transport for ServerTransport {
         self.outbound_tx
             .send(msg)
             .await
-            .map_err(|_| anyhow!("server session pump stopped"))
+            .map_err(|_| send_closed(&self.ended, "server session pump stopped"))
     }
 
     async fn recv(&mut self) -> Result<Option<Vec<u8>>> {
-        Ok(self.deliver_rx.recv().await)
+        match self.deliver_rx.recv().await {
+            Some(msg) => Ok(Some(msg)),
+            None => recv_closed(&self.ended),
+        }
     }
 
     fn split(self: Box<Self>) -> (Box<dyn TransportSink>, Box<dyn TransportSource>) {
@@ -462,11 +482,12 @@ impl Transport for ServerTransport {
             deliver_rx,
             unauthenticated,
             remote: _,
+            ended,
         } = *self;
         let owner = unauthenticated.map(|permit| Arc::new(permit) as super::Owner);
         (
-            Box::new(ChannelSink::new(outbound_tx, owner.clone())),
-            Box::new(ChannelSource::new(deliver_rx, owner)),
+            Box::new(ChannelSink::new(outbound_tx, owner.clone()).ending(ended.clone())),
+            Box::new(ChannelSource::new(deliver_rx, owner).ending(ended)),
         )
     }
 
@@ -655,11 +676,13 @@ impl SessionRegistry {
         let (outbound_tx, outbound_rx) = mpsc::channel::<Vec<u8>>(cap);
         let (deliver_tx, deliver_rx) = mpsc::channel::<Vec<u8>>(cap);
 
+        let ended = EndSlot::default();
         let transport = ServerTransport {
             outbound_tx,
             deliver_rx,
             unauthenticated: Some(permit),
             remote,
+            ended: ended.clone(),
         };
         let handler = (self.handler)(transport);
         let handler = tokio::spawn(handler);
@@ -673,6 +696,7 @@ impl SessionRegistry {
             deliver_tx,
             sessions,
             sid,
+            ended,
         ));
 
         SessionHandle {
@@ -704,6 +728,7 @@ async fn server_pump(
     deliver_tx: mpsc::Sender<Vec<u8>>,
     sessions: Arc<StdMutex<HashMap<String, SessionHandle>>>,
     sid: String,
+    ended: EndSlot,
 ) {
     let grace = ms(cfg.session_grace_ms);
     let ack_flush = ms(cfg.ack_flush_ms);
@@ -731,7 +756,12 @@ async fn server_pump(
 
         tokio::select! {
             biased;
-            () = sleep_until_some(expiry) => break, // idle past the grace period
+            () = sleep_until_some(expiry) => {
+                if !drained {
+                    let _ = ended.set(LinkEnd::Expired);
+                }
+                break;
+            }
             () = deliver_tx.closed(), if !handler_done => handler_done = true,
             permit = room(sink.clone().filter(|_| !backlog.is_empty())) => match permit {
                 Some(permit) => {
@@ -779,6 +809,7 @@ async fn server_pump(
                     Ok(segment) => if attached { backlog.push_back(segment) },
                     Err(Overflow) => {
                         tracing::warn!("closing: unacked bytes reached reliable.max_unacked_bytes ({})", cfg.max_unacked_bytes);
+                        let _ = ended.set(LinkEnd::Overflow);
                         break;
                     }
                 },

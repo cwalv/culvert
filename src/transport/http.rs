@@ -49,6 +49,7 @@ pub use super::reliable::ServerTransport;
 /// pump; a dropped `/poll` stream reconnects transparently under the covers.
 pub struct HttpClientTransport {
     inner: ClientTransport,
+    url: Option<String>,
 }
 
 impl HttpClientTransport {
@@ -71,7 +72,9 @@ impl HttpClientTransport {
     }
 
     pub async fn connect(base_url: &str, cfg: &Config) -> Result<Self> {
-        Self::over_dialer(Arc::new(HttpDialer::new(base_url, cfg)?), cfg).await
+        let mut t = Self::over_dialer(Arc::new(HttpDialer::new(base_url, cfg)?), cfg).await?;
+        t.url = Some(base_url.to_string());
+        Ok(t)
     }
 
     /// Build a client over an arbitrary [`Dialer`] (the HTTP one, or a test
@@ -80,7 +83,7 @@ impl HttpClientTransport {
     pub async fn over_dialer(dialer: Arc<dyn Dialer>, cfg: &Config) -> Result<Self> {
         let first = dialer.dial(0).await.context("open initial /poll")?;
         let inner = ClientTransport::spawn(dialer, first, &cfg.reliable);
-        Ok(HttpClientTransport { inner })
+        Ok(HttpClientTransport { inner, url: None })
     }
 }
 
@@ -97,6 +100,9 @@ impl Transport for HttpClientTransport {
     }
     fn name(&self) -> &'static str {
         self.inner.name()
+    }
+    fn remote(&self) -> Option<&str> {
+        self.url.as_deref()
     }
 }
 

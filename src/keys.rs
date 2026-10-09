@@ -50,3 +50,13 @@ pub fn load_secret(path: &Path) -> Result<Vec<u8>> {
 pub fn load_public(path: &Path) -> Result<Vec<u8>> {
     load_key(path)
 }
+
+/// Characters of a public key's base64 that name it in logs and events.
+const FINGERPRINT_CHARS: usize = 16;
+
+/// Names a public key: the start of its base64, as in its `.pub` file.
+pub fn fingerprint(public: &[u8]) -> String {
+    let mut text = STANDARD.encode(public);
+    text.truncate(FINGERPRINT_CHARS);
+    text
+}

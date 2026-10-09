@@ -3,7 +3,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use anyhow::{Context, Result};
 use axum::routing::get;
@@ -14,10 +14,11 @@ use tokio::sync::{oneshot, Mutex as AsyncMutex};
 
 use crate::cli::ServeArgs;
 use crate::config::{ms, Config, TransportConfig};
+use crate::events::Cause;
 use crate::forward::{DialPolicy, Forward};
 use crate::hello::{Ask, SessionRole};
 use crate::mux::Mux;
-use crate::proto::{Admitted, Bye, Cause};
+use crate::proto::{Admitted, Bye, Cause as ProtoCause};
 use crate::session::{self, Role, SessionConfig, Throttle};
 use crate::transport::http::{transport_router, ServerTransport};
 use crate::transport::ws::{ws_router, WsServerTransport};
@@ -158,13 +159,13 @@ fn judge(
     let bye = |cause, reason| Bye { cause, reason };
     if ask.instance.is_some() && ask.instance == inc.instance {
         return Ok(Some(bye(
-            Cause::Superseded,
+            ProtoCause::Superseded,
             format!("superseded by a reconnect of the same client from {from}"),
         )));
     }
     if heard >= ms(cfg.mux.dead_peer_timeout_ms) {
         return Ok(Some(bye(
-            Cause::Superseded,
+            ProtoCause::Superseded,
             format!(
                 "not heard from for {} s; superseded by {from}",
                 heard.as_secs()
@@ -172,10 +173,13 @@ fn judge(
         )));
     }
     if ask.take_over {
-        return Ok(Some(bye(Cause::TakenOver, format!("taken over by {from}"))));
+        return Ok(Some(bye(
+            ProtoCause::TakenOver,
+            format!("taken over by {from}"),
+        )));
     }
     Err(bye(
-        Cause::Refused,
+        ProtoCause::Refused,
         format!(
             "a session for this key is live from {} since {}, last heard {} s ago; \
              not taking over (use --take-over)",
@@ -190,22 +194,36 @@ fn judge(
 /// `/poll`+`/push` or `/ws`.
 async fn handle_session(t: Box<dyn Transport>, cfg: &SessionConfig, slot: &Slot) {
     let from = t.remote().unwrap_or("an unknown address").to_string();
-    let (mux, peer) = match session::open(t, cfg, Role::Responder).await {
-        Ok(opened) => opened,
+    let transport = t.name();
+    let mut session = match session::open(t, cfg, Role::Responder).await {
+        Ok(session) => session,
         Err(e) => {
-            tracing::warn!("session from {from} rejected: {e:#}");
+            tracing::warn!(
+                cause = %Cause::of_error(&e, Cause::HandshakeFailed),
+                transport,
+                "session from {from} rejected: {e:#}"
+            );
             return;
         }
     };
-    let ask = peer.ask();
+    let mux = session.mux.clone();
+    let id = session.scope().session().unwrap_or_default().to_string();
+    let ask = session.peer.ask();
+    let admission = session.peer.admission();
     if ask.role == SessionRole::Side {
-        if peer.admission() {
+        if admission {
             mux.admit(Admitted { replaced: None });
         }
-        tracing::info!("side session from {from} established");
+        session.up();
+        tracing::info!(session = %id, transport, "side session from {from} established");
+        let up = Instant::now();
+        let res = session::run(session, cfg, SessionRole::Side, std::future::pending()).await;
         log_end(
             &format!("side session from {from}"),
-            session::run(mux, cfg, SessionRole::Side, std::future::pending()).await,
+            &id,
+            transport,
+            up,
+            res,
         );
         return;
     }
@@ -225,17 +243,17 @@ async fn handle_session(t: Box<dyn Transport>, cfg: &SessionConfig, slot: &Slot)
                     );
                 }
                 drop(slot);
-                if peer.admission() {
-                    say_bye(&mux, bye, cfg).await;
+                if admission {
+                    say_bye(&mux, bye.clone(), cfg).await;
                 }
-                mux.close();
+                session.refuse(&bye);
                 return;
             }
             Ok(replaced) => {
                 if let Some(prev) = slot.take() {
                     if let Some(bye) = &replaced {
                         match bye.cause {
-                            Cause::TakenOver => tracing::warn!(
+                            ProtoCause::TakenOver => tracing::warn!(
                                 cause = %bye.cause,
                                 "the session from {} is {}",
                                 prev.from,
@@ -268,19 +286,26 @@ async fn handle_session(t: Box<dyn Transport>, cfg: &SessionConfig, slot: &Slot)
             }
         }
     };
-    if peer.admission() {
+    if admission {
         mux.admit(Admitted { replaced });
     }
-    tracing::info!("session from {from} established");
+    session.up();
+    tracing::info!(session = %id, transport, "session from {from} established");
+    let up = Instant::now();
     let mut ended_by = None;
     let stop = async { ended_by = end_rx.await.ok() };
-    let res = session::forward(&mux, cfg, SessionRole::Main, stop).await;
+    let res = session::forward(&session, cfg, SessionRole::Main, stop).await;
     // The session replacing this one waits for its listeners, not its Bye.
     drop(released_tx);
-    if let (Some(bye), true) = (ended_by, peer.admission()) {
-        say_bye(&mux, bye, cfg).await;
+    if let (Some(bye), true) = (&ended_by, admission) {
+        say_bye(&mux, bye.clone(), cfg).await;
     }
-    log_end(&format!("session from {from}"), session::end(&mux, res));
+    let res = session::end(session, res, ended_by.clone());
+    let res = match ended_by {
+        Some(bye) => Err(bye.into()),
+        None => res,
+    };
+    log_end(&format!("session from {from}"), &id, transport, up, res);
 }
 
 /// Tells the peer why its session ends, waiting at most
@@ -291,10 +316,18 @@ async fn say_bye(mux: &Mux, bye: Bye, cfg: &SessionConfig) {
     let _ = tokio::time::timeout(limit, mux.closed()).await;
 }
 
-fn log_end(what: &str, res: Result<()>) {
-    match res {
-        Ok(()) => tracing::info!("{what} ended"),
-        Err(e) => tracing::warn!("{what} ended: {e:#}"),
+/// The operator's line for a session that ran: how long, and why it ended.
+fn log_end(what: &str, id: &str, transport: &str, up: Instant, res: Result<()>) {
+    let Err(e) = res else {
+        tracing::info!(session = %id, transport, "{what} ended");
+        return;
+    };
+    let cause = Cause::of_error(&e, Cause::ForwardFailed);
+    let lived = up.elapsed().as_secs_f64();
+    if cause.is_clean() {
+        tracing::info!(session = %id, transport, %cause, "{what} ended after {lived:.1} s: {e:#}");
+    } else {
+        tracing::warn!(session = %id, transport, %cause, "{what} ended after {lived:.1} s: {e:#}");
     }
 }
 
