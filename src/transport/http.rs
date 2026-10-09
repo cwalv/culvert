@@ -20,7 +20,7 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
 use axum::body::Bytes;
 use axum::extract::DefaultBodyLimit;
@@ -35,7 +35,7 @@ use base64::Engine;
 use futures::stream::StreamExt;
 
 use super::reliable::{
-    ClientTransport, Dialer, LinkSink, LinkSource, PushResult, Refusal, SessionGone,
+    ClientTransport, Dialer, LinkSink, LinkSource, PushResult, Refusal, Segment, SessionGone,
     SessionRegistry,
 };
 use super::{LinkEnd, Transport, TransportSink, TransportSource};
@@ -178,16 +178,11 @@ struct PushSink {
     batch: Option<usize>,
 }
 
-#[async_trait]
-impl LinkSink for PushSink {
-    fn batch_bytes(&self) -> Option<usize> {
-        self.batch
-    }
-
-    /// A `503` is the server's inbound queue for the session being full:
-    /// backpressure, so the same body goes again on the same link.
-    async fn send(&mut self, body: Vec<u8>) -> Result<()> {
-        let body = Bytes::from(body);
+impl PushSink {
+    /// Posts `body`, again after `retry` while the server answers `503` (its
+    /// inbound queue for the session is full: backpressure, not a dead
+    /// link). `false` when a hop refuses it as too large.
+    async fn post(&self, body: Bytes) -> Result<bool> {
         loop {
             let resp = self
                 .http
@@ -196,12 +191,43 @@ impl LinkSink for PushSink {
                 .send()
                 .await
                 .context("POST /push")?;
-            if resp.status() != StatusCode::SERVICE_UNAVAILABLE {
-                resp.error_for_status().context("/push status")?;
-                return Ok(());
+            match resp.status() {
+                StatusCode::SERVICE_UNAVAILABLE => tokio::time::sleep(self.retry).await,
+                StatusCode::PAYLOAD_TOO_LARGE => return Ok(false),
+                _ => {
+                    resp.error_for_status().context("/push status")?;
+                    return Ok(true);
+                }
             }
-            tokio::time::sleep(self.retry).await;
         }
+    }
+}
+
+#[async_trait]
+impl LinkSink for PushSink {
+    fn batch_bytes(&self) -> Option<usize> {
+        self.batch
+    }
+
+    /// A batch a hop refuses as too large goes again one segment per body,
+    /// as does everything after it on this link.
+    async fn send(&mut self, body: Vec<u8>) -> Result<()> {
+        let body = Bytes::from(body);
+        if self.post(body.clone()).await? {
+            return Ok(());
+        }
+        if self.batch.take().is_none() {
+            bail!("/push refused a single segment as too large (413)");
+        }
+        let mut rest = body.clone();
+        while !rest.is_empty() {
+            let (_, more) = Segment::take(&rest)?;
+            let segment = rest.split_to(rest.len() - more.len());
+            if !self.post(segment).await? {
+                bail!("/push refused a single segment as too large (413)");
+            }
+        }
+        Ok(())
     }
 }
 
@@ -528,15 +554,36 @@ mod tests {
         server.abort();
     }
 
+    /// One `/push` the test server answered.
+    struct Pushed {
+        at: tokio::time::Instant,
+        body: Bytes,
+        status: StatusCode,
+    }
+
+    impl Pushed {
+        fn segments(&self) -> usize {
+            let mut rest = &self.body[..];
+            let mut n = 0;
+            while !rest.is_empty() {
+                rest = Segment::take(rest).unwrap().1;
+                n += 1;
+            }
+            n
+        }
+    }
+
     /// A server that holds `/poll` open, sending nothing, with `batch` as
-    /// its batch header, and answers each `/push` after `delay`, recording
-    /// how many segments each body held.
+    /// its batch header, and answers the `n`th `/push` after `delay` with
+    /// `answer(n, body)`, recording each one.
     async fn recording_server(
         batch: Option<usize>,
         delay: Duration,
-    ) -> (String, tokio::sync::mpsc::UnboundedReceiver<usize>) {
+        answer: impl Fn(usize, &Bytes) -> StatusCode + Clone + Send + Sync + 'static,
+    ) -> (String, tokio::sync::mpsc::UnboundedReceiver<Pushed>) {
         use axum::http::HeaderValue;
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let pushes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let router = Router::new()
             .route(
                 "/poll",
@@ -553,17 +600,14 @@ mod tests {
             .route(
                 "/push",
                 post(move |body: Bytes| {
-                    let tx = tx.clone();
+                    let (tx, answer) = (tx.clone(), answer.clone());
+                    let n = pushes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     async move {
+                        let at = tokio::time::Instant::now();
                         tokio::time::sleep(delay).await;
-                        let mut rest = &body[..];
-                        let mut n = 0;
-                        while !rest.is_empty() {
-                            rest = super::super::reliable::Segment::take(rest).unwrap().1;
-                            n += 1;
-                        }
-                        let _ = tx.send(n);
-                        StatusCode::OK
+                        let status = answer(n, &body);
+                        let _ = tx.send(Pushed { at, body, status });
+                        status
                     }
                 }),
             );
@@ -573,24 +617,72 @@ mod tests {
         (format!("http://{addr}"), rx)
     }
 
-    /// Posts `n` messages and returns the segments each body carried.
-    async fn bodies_for(batch: Option<usize>, n: usize) -> Vec<usize> {
-        let (url, mut bodies) = recording_server(batch, Duration::from_millis(20)).await;
-        let mut t = HttpClientTransport::connect(&url, &Config::DEFAULT)
+    /// Counts the links the client pump opens.
+    struct Counting {
+        inner: HttpDialer,
+        dials: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Dialer for Counting {
+        async fn dial(&self, ack: u64) -> Result<(Box<dyn LinkSink>, Box<dyn LinkSource>)> {
+            self.dials
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.inner.dial(ack).await
+        }
+    }
+
+    /// A client of `cfg` toward `url`, and how many links it has opened.
+    async fn counted_client(
+        url: &str,
+        cfg: &Config,
+    ) -> (HttpClientTransport, Arc<std::sync::atomic::AtomicUsize>) {
+        let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dialer = Counting {
+            inner: HttpDialer::new(url, cfg).unwrap(),
+            dials: dials.clone(),
+        };
+        let t = HttpClientTransport::over_dialer(Arc::new(dialer), cfg)
             .await
             .unwrap();
+        (t, dials)
+    }
+
+    /// Posts `n` messages of `size` and returns every `/push` until the
+    /// server has taken all of them.
+    async fn pushes_for(
+        batch: Option<usize>,
+        n: usize,
+        size: usize,
+        cfg: &Config,
+        answer: impl Fn(usize, &Bytes) -> StatusCode + Clone + Send + Sync + 'static,
+    ) -> (Vec<Pushed>, usize) {
+        let (url, mut pushed) = recording_server(batch, Duration::from_millis(20), answer).await;
+        let (mut t, dials) = counted_client(&url, cfg).await;
         for _ in 0..n {
-            t.send(vec![1; 1024]).await.unwrap();
+            t.send(vec![1; size]).await.unwrap();
         }
-        let mut got = vec![];
-        while got.iter().sum::<usize>() < n {
-            let body = tokio::time::timeout(Duration::from_secs(10), bodies.recv())
-                .await
-                .expect("the segments never all arrived")
-                .unwrap();
-            got.push(body);
-        }
-        got
+        let taken = |got: &[Pushed]| {
+            got.iter()
+                .filter(|p| p.status == StatusCode::OK)
+                .map(Pushed::segments)
+                .sum::<usize>()
+        };
+        let mut got: Vec<Pushed> = vec![];
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while taken(&got) < n {
+                got.push(pushed.recv().await.unwrap());
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the segments never all arrived: {} pushes", got.len()));
+        (got, dials.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Posts `n` messages and returns the segments each body carried.
+    async fn bodies_for(batch: Option<usize>, n: usize) -> Vec<usize> {
+        let (pushes, _) = pushes_for(batch, n, 1024, &Config::DEFAULT, |_, _| StatusCode::OK).await;
+        pushes.iter().map(Pushed::segments).collect()
     }
 
     /// A server that does not say it takes batches (every build before
@@ -613,7 +705,7 @@ mod tests {
     /// one body, within the size it named.
     #[tokio::test]
     async fn a_server_with_the_batch_header_gets_queued_segments_together() {
-        let segment = super::super::reliable::Segment::Data {
+        let segment = Segment::Data {
             seq: 1,
             ack: 0,
             payload: vec![1; 1024],
@@ -644,5 +736,104 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(sink.batch_bytes(), Some(LIMIT as usize / 2));
+    }
+
+    /// A `/push` the server refuses as full (`503`) goes again on the same
+    /// link, the same bytes, `transport.sse.push_retry_ms` apart.
+    #[tokio::test]
+    async fn a_push_refused_as_full_is_posted_again_on_the_same_link() {
+        const FULL: usize = 3;
+        let mut cfg = Config::default();
+        cfg.transport.sse.push_retry_ms = 50;
+        let (pushes, dials) = pushes_for(None, 1, 1024, &cfg, |n, _| {
+            if n < FULL {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::OK
+            }
+        })
+        .await;
+        assert_eq!(dials, 1, "the link was redialed");
+        assert_eq!(pushes.len(), FULL + 1);
+        assert!(pushes.iter().all(|p| p.body == pushes[0].body));
+        let retry = ms(cfg.transport.sse.push_retry_ms);
+        for pair in pushes.windows(2) {
+            let gap = pair[1].at - pair[0].at;
+            assert!(gap >= retry, "posted again after {gap:?}");
+        }
+    }
+
+    /// A batch a hop refuses as too large (`413`) goes again one segment per
+    /// body on the same link, and so does everything after it.
+    #[tokio::test]
+    async fn a_batch_a_hop_refuses_goes_one_segment_per_body() {
+        let one = Segment::Data {
+            seq: 1,
+            ack: 0,
+            payload: vec![1; 1024],
+        }
+        .encode()
+        .len();
+        let (pushes, dials) = pushes_for(
+            Some(LIMIT as usize),
+            40,
+            1024,
+            &Config::DEFAULT,
+            move |_, body| {
+                if body.len() > one {
+                    StatusCode::PAYLOAD_TOO_LARGE
+                } else {
+                    StatusCode::OK
+                }
+            },
+        )
+        .await;
+        assert_eq!(dials, 1, "the link was redialed");
+        let refused: Vec<usize> = pushes
+            .iter()
+            .filter(|p| p.status == StatusCode::PAYLOAD_TOO_LARGE)
+            .map(Pushed::segments)
+            .collect();
+        assert!(refused.len() == 1 && refused[0] > 1, "{refused:?}");
+        assert!(pushes
+            .iter()
+            .filter(|p| p.status == StatusCode::OK)
+            .all(|p| p.segments() == 1));
+    }
+
+    /// The client's cap on one sse event follows its own
+    /// `transport.max_message_bytes`, not the default.
+    #[tokio::test]
+    async fn the_sse_event_cap_follows_max_message_bytes() {
+        let mut small = Config::default();
+        small.transport.max_message_bytes = LIMIT * 3 / 4;
+        let wire = event(&vec![7; LIMIT as usize * 7 / 8]);
+        assert!(wire.len() > max_event_bytes(small.transport.max_message_bytes));
+        assert!(wire.len() < max_event_bytes(LIMIT));
+        let router = Router::new().route(
+            "/poll",
+            get(move || {
+                let wire = Bytes::from(wire.clone());
+                async move {
+                    let held = futures::stream::once(async move { Ok::<_, Infallible>(wire) })
+                        .chain(futures::stream::pending());
+                    axum::body::Body::from_stream(held)
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let ended = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut t = HttpClientTransport::connect(&format!("http://{addr}"), &small)
+                .await
+                .unwrap();
+            t.recv().await
+        })
+        .await
+        .expect("an event over the configured cap was taken");
+        let err = ended.expect_err("an event over the cap ended cleanly");
+        assert_eq!(err.downcast_ref::<LinkEnd>(), Some(&LinkEnd::Oversized));
+        server.abort();
     }
 }

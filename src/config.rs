@@ -60,7 +60,11 @@ pub struct TransportConfig {
     /// Largest message accepted from the peer, in bytes: one WebSocket
     /// message, one `/push` body, or the segment one sse event carries
     /// (base64, so the event may be a third longer). Enforced before the
-    /// peer authenticates. Must hold one Noise message and its framing.
+    /// peer authenticates. Must hold one Noise message and its framing. A
+    /// client also posts `/push` bodies up to the smaller of its own and
+    /// the server's value, so every proxy between must accept bodies that
+    /// large (nginx: `client_max_body_size`, 1m by default); a body a
+    /// proxy refuses with `413` makes the link post one segment per body.
     pub max_message_bytes: u32,
     /// Set `TCP_NODELAY` on the link's sockets: the ws client's socket (and
     /// its proxy `CONNECT`), the sse client's HTTP connections and every

@@ -133,7 +133,7 @@
           "type": "integer",
           "format": "uint32",
           "minimum": 0,
-          "description": "Largest message accepted from the peer, in bytes: one WebSocket message, one `/push` body, or the segment one sse event carries (base64, so the event may be a third longer). Enforced before the peer authenticates. Must hold one Noise message and its framing. Default: 131072. Each side may set its own value.",
+          "description": "Largest message accepted from the peer, in bytes: one WebSocket message, one `/push` body, or the segment one sse event carries (base64, so the event may be a third longer). Enforced before the peer authenticates. Must hold one Noise message and its framing. A client also posts `/push` bodies up to the smaller of its own and the server's value, so every proxy between must accept bodies that large (nginx: `client_max_body_size`, 1m by default); a body a proxy refuses with `413` makes the link post one segment per body. Default: 131072. Each side may set its own value.",
           "default": 131072
         },
         "tcp_nodelay": {

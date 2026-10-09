@@ -219,7 +219,7 @@ pub trait LinkSink: Send {
     /// [`LinkSink::batch_bytes`] allows. `Err` means this connection is dead.
     async fn send(&mut self, body: Vec<u8>) -> Result<()>;
     /// The most bytes of segments one body may carry, if the peer takes more
-    /// than one per body.
+    /// than one per body; read again after every send.
     fn batch_bytes(&self) -> Option<usize> {
         None
     }
@@ -453,7 +453,7 @@ async fn client_pump(
             }
         };
 
-        let batch = sink.batch_bytes();
+        let mut batch = sink.batch_bytes();
         let mut backlog = Backlog::default();
         for segment in endpoint.replay() {
             backlog.push(&segment);
@@ -482,6 +482,7 @@ async fn client_pump(
                     if sent.is_err() {
                         break; // reconnect
                     }
+                    batch = sink.batch_bytes();
                     idle = Some(sink);
                 }
                 () = sleep_until_some(ack_at) => {

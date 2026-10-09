@@ -251,7 +251,9 @@ Baseline at 211caf6 (24-core host, 5 reps), the numbers a change should move:
    without the header, one segment per body, as every build before read
    only the first). A `/push` answered `503` (the session's inbound queue is
    full) is posted again on the same link after `transport.sse.push_retry_ms`;
-   any other failure redials. The client reads one sse event of at most
+   a batch a hop answers `413` (a proxy's body limit) goes again one segment
+   per body, as does everything after it on that link; any other failure
+   redials. The client reads one sse event of at most
    the base64 of a `transport.max_message_bytes` message: a longer one, even
    before the server is authenticated, ends the transport (`Oversized`). The server
    (`SessionRegistry`) keeps each session — its `SecureChannel` + `Mux` +
@@ -769,7 +771,13 @@ pairings. A client from before still redials on every `503`, which a server
 of this build gives only once 64 bodies are queued. A server's memory grows
 with the window it advertises: under 16 parallel uploads serve peaked at
 73 MB (36 MB at 256 KiB). `transport.sse.push_retry_ms` is rejected by
-older builds in a config file: take it out on a rollback.
+older builds in a config file: take it out on a rollback. `/push` bodies
+now grow up to `transport.max_message_bytes` (128 KiB by default; one
+segment, ~64 KiB, before), so every proxy in front of serve must accept
+bodies that large: `deploy/nginx-culvert.conf` sets `client_max_body_size
+1m` (nginx's default) and raising `transport.max_message_bytes` past it
+needs the proxy raised too; a client whose batch a proxy refuses with `413`
+posts one segment per body on that link instead of failing.
 On an sse client whose key the server does not pin, the `session_down`
 cause is now `peer_closed` (was `session_gone`). A side whose resend buffer
 reaches `reliable.max_unacked_bytes` now waits for acks instead of closing
