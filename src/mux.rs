@@ -562,6 +562,7 @@ impl Mux {
                 timed: peer.pongs,
             },
             deadline,
+            ms(cfg.dead_peer_timeout_ms),
             max_chunk,
             gauges.clone(),
         ));
@@ -788,13 +789,25 @@ async fn drive(
     accept_tx: mpsc::UnboundedSender<(String, Stream)>,
     pinging: Pinging,
     deadline: Option<Duration>,
+    dead_peer: Duration,
     max_chunk: usize,
     gauges: Arc<Gauges>,
 ) {
     let (mut writer, reader) = secure.into_split();
+    let reading = read_loop(
+        reader, &table, &accept_tx, &write_tx, deadline, max_chunk, &gauges,
+    );
+    tokio::pin!(reading);
     let down = tokio::select! {
-        down = write_loop(&mut writer, write_rx, &gauges) => down,
-        down = read_loop(reader, &table, &accept_tx, &write_tx, deadline, max_chunk, &gauges) => down,
+        down = write_loop(&mut writer, write_rx, &gauges) => match down {
+            // A peer that hung up may have sent frames this side has not
+            // read yet; they are delivered before the streams fail.
+            Down::Transport(_) | Down::Link(_) => {
+                tokio::time::timeout(dead_peer, &mut reading).await.unwrap_or(down)
+            }
+            down => down,
+        },
+        down = &mut reading => down,
         down = ping_loop(&write_tx, pinging, &gauges) => down,
     };
     match &down {
@@ -956,6 +969,7 @@ async fn read_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
     use std::time::Duration;
 
     use anyhow::anyhow;
@@ -1290,6 +1304,132 @@ mod tests {
 
     /// What a stream queued before [`Mux::finish`] reaches the peer over a
     /// slow link before the mux goes down; [`Mux::close`] would drop it.
+    /// One end of an in-memory link whose sends can be made to fail and
+    /// whose receives can be held back.
+    struct HangingUp {
+        tx: tokio_mpsc::Sender<Vec<u8>>,
+        rx: tokio_mpsc::Receiver<Vec<u8>>,
+        hung_up: Arc<AtomicBool>,
+        failed: Arc<tokio::sync::Notify>,
+        gate: watch::Receiver<bool>,
+    }
+
+    struct HangingUpSink {
+        tx: tokio_mpsc::Sender<Vec<u8>>,
+        hung_up: Arc<AtomicBool>,
+        failed: Arc<tokio::sync::Notify>,
+    }
+
+    struct GatedSource {
+        rx: tokio_mpsc::Receiver<Vec<u8>>,
+        gate: watch::Receiver<bool>,
+    }
+
+    #[async_trait]
+    impl Transport for HangingUp {
+        async fn send(&mut self, msg: Vec<u8>) -> anyhow::Result<()> {
+            self.tx.send(msg).await.map_err(|_| anyhow!("peer dropped"))
+        }
+        async fn recv(&mut self) -> anyhow::Result<Option<Vec<u8>>> {
+            Ok(self.rx.recv().await)
+        }
+        fn split(self: Box<Self>) -> (Box<dyn TransportSink>, Box<dyn TransportSource>) {
+            let HangingUp {
+                tx,
+                rx,
+                hung_up,
+                failed,
+                gate,
+            } = *self;
+            (
+                Box::new(HangingUpSink {
+                    tx,
+                    hung_up,
+                    failed,
+                }),
+                Box::new(GatedSource { rx, gate }),
+            )
+        }
+        fn name(&self) -> &'static str {
+            "mem"
+        }
+    }
+
+    #[async_trait]
+    impl TransportSink for HangingUpSink {
+        async fn send(&mut self, msg: Vec<u8>) -> anyhow::Result<()> {
+            if self.hung_up.load(Ordering::Relaxed) {
+                self.failed.notify_one();
+                return Err(anyhow!("transport sink closed"));
+            }
+            self.tx.send(msg).await.map_err(|_| anyhow!("peer dropped"))
+        }
+    }
+
+    #[async_trait]
+    impl TransportSource for GatedSource {
+        async fn recv(&mut self) -> anyhow::Result<Option<Vec<u8>>> {
+            let _ = self.gate.wait_for(|open| *open).await;
+            Ok(self.rx.recv().await)
+        }
+    }
+
+    /// A peer that hangs up right behind what it sent: this side's next send
+    /// fails before it has read those frames, and its streams still get them
+    /// before they fail.
+    #[tokio::test]
+    async fn frames_received_before_a_failed_send_are_delivered() {
+        let server = crate::keys::generate().unwrap();
+        let client = crate::keys::generate().unwrap();
+        let (to_server, from_client) = tokio_mpsc::channel(1024);
+        let (to_client, from_server) = tokio_mpsc::channel(1024);
+        let hung_up = Arc::new(AtomicBool::new(false));
+        let failed = Arc::new(tokio::sync::Notify::new());
+        let (gate_tx, gate) = watch::channel(true);
+        let server_end = HangingUp {
+            tx: to_client,
+            rx: from_client,
+            hung_up: hung_up.clone(),
+            failed: failed.clone(),
+            gate,
+        };
+        let client_end = LatencyTransport {
+            tx: to_server,
+            rx: from_server,
+            delay: Duration::ZERO,
+        };
+        let (c, s) = tokio::join!(
+            SecureChannel::initiator(Box::new(client_end), &client.private, &server.public, &[]),
+            SecureChannel::responder(Box::new(server_end), &server.private, &client.public, &[]),
+        );
+        let peer = Peer::like(&MuxConfig::DEFAULT);
+        let client_mux = Mux::start(c.unwrap(), true, MuxConfig::DEFAULT, peer.clone());
+        let server_mux = Mux::start(s.unwrap(), false, MuxConfig::DEFAULT, peer);
+        let mut out = client_mux.open("bulk").await;
+        let (_, mut inbound) = tokio::time::timeout(Duration::from_secs(5), server_mux.accept())
+            .await
+            .unwrap()
+            .unwrap();
+
+        gate_tx.send_replace(false);
+        let payload: Vec<u8> = (0..100_000).map(|i| (i % 251) as u8).collect();
+        out.write_all(&payload).await.unwrap();
+        drop(out);
+        hung_up.store(true, Ordering::Relaxed);
+        let _ = server_mux.open("after the hang-up").await;
+        // The driver handles the failed send in the same poll as the send.
+        tokio::time::timeout(Duration::from_secs(5), failed.notified())
+            .await
+            .expect("the send never failed");
+        gate_tx.send_replace(true);
+        let mut got = Vec::new();
+        let read = tokio::time::timeout(Duration::from_secs(5), inbound.read_to_end(&mut got))
+            .await
+            .expect("the stream neither ended nor failed");
+        assert_eq!(got.len(), payload.len(), "{read:?}");
+        assert_eq!(got, payload);
+    }
+
     #[tokio::test]
     async fn finish_sends_everything_queued_before_it() {
         let (client_mux, server_mux) = mux_pair_latency(4, Duration::from_millis(2)).await;
