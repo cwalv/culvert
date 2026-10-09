@@ -36,6 +36,7 @@ pub async fn run(args: ServeArgs) -> Result<()> {
         .map(|s| Forward::parse(s))
         .collect::<Result<_>>()?;
     let policy = Arc::new(DialPolicy::parse(&args.allow_dial)?);
+    keys::log_keys("serve", &our_key, &peer_pub);
 
     let base = normalize_base(&args.base_path);
     let telemetry = tuning.telemetry.clone();

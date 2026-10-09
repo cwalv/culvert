@@ -17,6 +17,7 @@ use crate::transport::Transport;
 
 pub async fn run(args: ConnectArgs) -> Result<()> {
     let cfg = session_config(&args)?;
+    keys::log_keys("connect", &cfg.our_key, &cfg.peer_pub);
     crate::serve::log_dial_policy(&cfg.policy);
     let telemetry = cfg.tuning.telemetry.clone();
     let otlp = cfg.tuning.events.otlp.clone();

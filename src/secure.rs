@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{anyhow, bail, Context, Result};
 use snow::{Builder, HandshakeState, TransportState};
 
+use crate::keys;
 use crate::transport::{Transport, TransportSink, TransportSource};
 
 pub const NOISE_PARAMS: &str = "Noise_XK_25519_ChaChaPoly_BLAKE2s";
@@ -92,10 +93,14 @@ impl SecureChannel {
         let n = hs.write_message(&[], &mut buf)?;
         transport.send(buf[..n].to_vec()).await?;
         // <- e, ee
-        let msg = transport
-            .recv()
-            .await?
-            .ok_or_else(|| anyhow!("handshake closed before message 2"))?;
+        let msg = transport.recv().await?.ok_or_else(|| {
+            anyhow!(
+                "the server hung up before handshake message 2: check that --peer-pub ({}) is the \
+                 server's public key, and that the server's --peer-pub is this client's ({})",
+                keys::encode(remote_public),
+                keys::encode(&keys::public_of(local_private))
+            )
+        })?;
         let n = hs.read_message(&msg, &mut buf)?;
         let peer_hello = buf[..n].to_vec();
         Ok(Initiating {
@@ -125,7 +130,13 @@ impl SecureChannel {
             .recv()
             .await?
             .ok_or_else(|| anyhow!("handshake closed before message 1"))?;
-        hs.read_message(&msg, &mut buf)?;
+        hs.read_message(&msg, &mut buf).with_context(|| {
+            format!(
+                "handshake message 1 does not decrypt: the client's --peer-pub is not this \
+                 server's public key ({})",
+                keys::encode(&keys::public_of(local_private))
+            )
+        })?;
         // <- e, ee
         let n = hs.write_message(hello, &mut buf)?;
         transport.send(buf[..n].to_vec()).await?;
@@ -141,7 +152,12 @@ impl SecureChannel {
             .get_remote_static()
             .ok_or_else(|| anyhow!("no client static key after handshake"))?;
         if remote != expected_peer_public {
-            bail!("peer key mismatch: connecting client is not the pinned peer");
+            bail!(
+                "peer key mismatch: the client presented {}, but --peer-pub pins {}; \
+                 check --peer-pub",
+                keys::encode(remote),
+                keys::encode(expected_peer_public)
+            );
         }
         transport.authenticated();
 
@@ -335,9 +351,9 @@ mod tests {
         let server_fut =
             SecureChannel::responder(Box::new(b), &server.private, &attacker.public, &[]);
         let (_c, s) = tokio::join!(client_fut, server_fut);
-        assert!(
-            s.is_err(),
-            "server must reject a client whose key is not pinned"
-        );
+        let err = format!("{:#}", s.err().expect("an unpinned client was accepted"));
+        assert!(err.contains(&keys::encode(&client.public)), "{err}");
+        assert!(err.contains(&keys::encode(&attacker.public)), "{err}");
+        assert!(err.contains("--peer-pub"), "{err}");
     }
 }
