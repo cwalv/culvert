@@ -18,6 +18,9 @@ use culvert::serve;
 use culvert::session::{self, Role, SessionConfig};
 use culvert::transport::http::HttpClientTransport;
 
+mod stack;
+use stack::quiet;
+
 const BOUND: Duration = Duration::from_secs(5);
 const SETUP: Duration = Duration::from_millis(500);
 
@@ -30,18 +33,24 @@ async fn fixture() -> Fixture {
     let server_kp = keys::generate().unwrap();
     let client_kp = keys::generate().unwrap();
     let policy = Arc::new(DialPolicy::parse(&[]).unwrap());
-    let server_cfg = SessionConfig::new(
+    let server_cfg = quiet(SessionConfig::new(
         server_kp.private.clone(),
         client_kp.public.clone(),
         vec![],
         policy.clone(),
         Config::default(),
-    );
+    ));
     let mut tuning = Config::default();
     tuning.transport.setup_timeout_ms = SETUP.as_millis() as u64;
     tuning.reliable.redial_backoff_initial_ms = 50;
     tuning.reliable.redial_backoff_max_ms = 100;
-    let client = SessionConfig::new(client_kp.private, server_kp.public, vec![], policy, tuning);
+    let client = quiet(SessionConfig::new(
+        client_kp.private,
+        server_kp.public,
+        vec![],
+        policy,
+        tuning,
+    ));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let server = listener.local_addr().unwrap();
     let link = server_cfg.tuning.transport.clone();

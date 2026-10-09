@@ -23,6 +23,9 @@ use culvert::secure::SecureChannel;
 use culvert::session::{self, Role, SessionConfig};
 use culvert::transport::{mem, Transport, TransportSink, TransportSource};
 
+mod stack;
+use stack::quiet;
+
 const BOUND: Duration = Duration::from_secs(10);
 
 /// Pings every 100 ms, so two in a row mark a quiet sender; the peer here
@@ -63,7 +66,7 @@ async fn session_against(
 ) -> (Arc<Mux>, SecureChannel) {
     let us = keys::generate().unwrap();
     let peer = keys::generate().unwrap();
-    let cfg = SessionConfig::new(
+    let cfg = quiet(SessionConfig::new(
         us.private.clone(),
         peer.public.clone(),
         vec![],
@@ -72,7 +75,7 @@ async fn session_against(
             mux,
             ..Config::default()
         },
-    );
+    ));
     let (a, b) = mem::duplex();
     let ours = session::establish(
         Box::new(Named(Box::new(a), transport)),
@@ -427,13 +430,13 @@ async fn paced_pair() -> (Arc<Mux>, Arc<Mux>) {
     let b = keys::generate().unwrap();
     let policy = Arc::new(DialPolicy::parse(&[]).unwrap());
     let cfg = |ours: &[u8], theirs: &[u8]| {
-        SessionConfig::new(
+        quiet(SessionConfig::new(
             ours.to_vec(),
             theirs.to_vec(),
             vec![],
             policy.clone(),
             Config::default(),
-        )
+        ))
     };
     let (ca, cb) = (cfg(&a.private, &b.public), cfg(&b.private, &a.public));
     let (ta, tb) = mem::duplex();

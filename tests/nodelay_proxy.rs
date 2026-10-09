@@ -22,6 +22,9 @@ mod sockets;
 
 use sockets::sockets;
 
+mod stack;
+use stack::quiet;
+
 const BOUND: Duration = Duration::from_secs(10);
 
 /// A proxy that answers every `CONNECT` with `200` and splices; reports each
@@ -76,13 +79,13 @@ async fn proxied_link(
     let server_keys = keys::generate().unwrap();
     let client_keys = keys::generate().unwrap();
     let policy = Arc::new(DialPolicy::parse(&[]).unwrap());
-    let server_cfg = SessionConfig::new(
+    let server_cfg = quiet(SessionConfig::new(
         server_keys.private.clone(),
         client_keys.public.clone(),
         vec![],
         policy.clone(),
         tuning.clone(),
-    );
+    ));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let server = listener.local_addr().unwrap();
     let link = tuning.transport.clone();
@@ -90,13 +93,13 @@ async fn proxied_link(
         tokio::spawn(
             async move { serve::listen(listener, serve::router("", server_cfg), &link).await },
         );
-    let client_cfg = SessionConfig::new(
+    let client_cfg = quiet(SessionConfig::new(
         client_keys.private,
         server_keys.public,
         vec![],
         policy,
         tuning,
-    );
+    ));
 
     let t = WsClientTransport::connect(&format!("http://{server}"), &client_cfg.tuning)
         .await

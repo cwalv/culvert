@@ -18,6 +18,9 @@ use culvert::session::{self, Role, SessionConfig};
 use culvert::transport::http::{transport_router, HttpClientTransport, ServerTransport};
 use culvert::transport::mem;
 
+mod stack;
+use stack::quiet;
+
 const BOUND: Duration = Duration::from_secs(5);
 const FAST: MuxConfig = MuxConfig {
     keepalive_interval_ms: 200,
@@ -38,13 +41,13 @@ fn pair() -> Pair {
         mux: FAST,
         ..Config::default()
     };
-    let ours = SessionConfig::new(
+    let ours = quiet(SessionConfig::new(
         us.private.clone(),
         peer.public.clone(),
         vec![],
         Arc::new(DialPolicy::parse(&[]).unwrap()),
         tuning,
-    );
+    ));
     Pair { ours, peer, us }
 }
 

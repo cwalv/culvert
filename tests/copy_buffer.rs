@@ -19,6 +19,9 @@ use culvert::secure::SecureChannel;
 use culvert::session::{self, Role, SessionConfig};
 use culvert::transport::mem;
 
+mod stack;
+use stack::quiet;
+
 const BOUND: Duration = Duration::from_secs(10);
 const SENT: usize = 256 * 1024;
 
@@ -55,13 +58,13 @@ async fn session(copy_buffer: u32, forwards: Vec<Forward>, target: SocketAddr) -
     let mut tuning = Config::default();
     tuning.forward.copy_buffer_bytes = copy_buffer;
     tuning.forward.probe.enabled = false;
-    let cfg = SessionConfig::new(
+    let cfg = quiet(SessionConfig::new(
         us.private.clone(),
         peer.public.clone(),
         forwards,
         Arc::new(DialPolicy::parse(&[format!("tcp:{target}")]).unwrap()),
         tuning,
-    );
+    ));
     let hello = Hello {
         liveness: true,
         record: Some(Record {

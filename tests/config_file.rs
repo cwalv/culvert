@@ -22,6 +22,9 @@ use culvert::session::SessionConfig;
 use culvert::transport::ws::WsClientTransport;
 use culvert::{connect, keys, serve};
 
+mod stack;
+use stack::quiet;
+
 const BOUND: Duration = Duration::from_secs(5);
 
 struct TempDir(PathBuf);
@@ -263,13 +266,13 @@ async fn spawn_server(
         listen: Endpoint::Unix(listen.to_str().unwrap().to_string()),
         dial_on_peer: Endpoint::Unix("/nonexistent/culvert-cfg.sock".into()),
     };
-    let cfg = SessionConfig::new(
+    let cfg = quiet(SessionConfig::new(
         server.private.clone(),
         client.public.clone(),
         vec![forward],
         Arc::new(DialPolicy::default()),
         tuning,
-    );
+    ));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let link = cfg.tuning.transport.clone();

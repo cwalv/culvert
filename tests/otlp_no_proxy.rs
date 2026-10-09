@@ -59,7 +59,7 @@ async fn the_export_ignores_the_proxy_variables() {
     let collector = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await });
 
-    let events = Arc::new(Events::default());
+    let events = Arc::new(Events::to(std::io::sink()));
     let cfg = OtlpConfig {
         endpoint: format!("http://{collector}/v1/logs"),
         batch_interval_ms: 20,
@@ -68,7 +68,7 @@ async fn the_export_ignores_the_proxy_variables() {
     };
     let export = tokio::spawn({
         let events = events.clone();
-        async move { events.export(&cfg).await }
+        async move { events.exporting(&cfg, std::future::pending::<()>()).await }
     });
     tokio::task::yield_now().await;
 

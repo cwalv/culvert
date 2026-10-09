@@ -17,6 +17,9 @@ use culvert::serve;
 use culvert::session::{self, Role, SessionConfig};
 use culvert::transport::http::HttpClientTransport;
 
+mod stack;
+use stack::quiet;
+
 const BOUND: Duration = Duration::from_secs(5);
 
 struct Keys {
@@ -32,13 +35,13 @@ fn keys() -> Keys {
 }
 
 fn session_cfg(ours: &snow::Keypair, peer: &snow::Keypair, tuning: Config) -> SessionConfig {
-    SessionConfig::new(
+    quiet(SessionConfig::new(
         ours.private.clone(),
         peer.public.clone(),
         vec![],
         Arc::new(DialPolicy::parse(&[]).unwrap()),
         tuning,
-    )
+    ))
 }
 
 async fn spawn_server(k: &Keys, tuning: Config) -> SocketAddr {

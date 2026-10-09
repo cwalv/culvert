@@ -21,6 +21,8 @@ use culvert::hello::{Hello, Record, SessionRole, BUILD, PROTOCOL};
 use culvert::keys;
 use culvert::secure::SecureChannel;
 use culvert::session::{self, Role, SessionConfig};
+use culvert::transport::http::{HttpClientTransport, HttpDialer};
+use culvert::transport::reliable::{Dialer, LinkSink, LinkSource};
 use culvert::transport::ws::WsClientTransport;
 use culvert::transport::{mem, Transport, TransportSink, TransportSource};
 
@@ -56,6 +58,24 @@ async fn next(rx: &mut UnboundedReceiver<Event>, kind: Kind) -> Event {
     })
     .await
     .unwrap_or_else(|_| panic!("no {kind:?} within {BOUND:?}"))
+}
+
+/// Every event up to and including the first that `last` matches.
+async fn until(rx: &mut UnboundedReceiver<Event>, last: impl Fn(&Event) -> bool) -> Vec<Event> {
+    let mut seen = Vec::new();
+    timeout(BOUND, async {
+        loop {
+            let e = rx.recv().await.expect("the events sink is gone");
+            let done = last(&e);
+            seen.push(e);
+            if done {
+                return;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no matching event within {BOUND:?}: {seen:#?}"));
+    seen
 }
 
 /// The next `session_down`, which must carry `cause`.
@@ -225,10 +245,21 @@ async fn admission_ends_report_refused_taken_over_and_superseded() {
         b.tuning.mux = slow;
         let mut b_rx = b.events.subscribe();
         assert!(ws(b.clone()).await.is_err());
-        let refused = down(&mut b_rx, Cause::Refused).await;
-        assert!(refused.reason.unwrap().contains("use --take-over"));
-        let s_refused = down(&mut s, Cause::Refused).await;
+        let is_down = |e: &Event| e.event == Kind::SessionDown;
+        let on_b = until(&mut b_rx, is_down).await;
+        let refused = on_b.last().unwrap().clone();
+        assert_eq!(refused.cause, Some(Cause::Refused), "{refused:#?}");
+        assert!(refused.reason.clone().unwrap().contains("use --take-over"));
+        let on_s = until(&mut s, is_down).await;
+        let s_refused = on_s.last().unwrap();
+        assert_eq!(s_refused.cause, Some(Cause::Refused), "{s_refused:#?}");
         assert_eq!(s_refused.session, refused.session);
+        for e in on_b.iter().chain(&on_s) {
+            assert!(
+                !(e.event == Kind::SessionUp && e.session == refused.session),
+                "a refused session reported up: {e:#?}"
+            );
+        }
 
         let a_run = tokio::spawn({
             let a = a.clone();
@@ -330,15 +361,25 @@ async fn a_mute_peer_ends_as_handshake_timeout_on_either_end() {
     .expect("test timed out");
 }
 
-/// Passes messages through until armed, then corrupts every one it reads.
+/// What [`Tamper`] does to every message it reads once armed.
+#[derive(Clone, Copy)]
+enum Fault {
+    Corrupt,
+    Fail,
+}
+
+/// Passes messages through until armed, then applies its fault to every
+/// one it reads.
 struct Tamper {
     inner: Box<dyn Transport>,
     armed: Arc<AtomicBool>,
+    fault: Fault,
 }
 
 struct TamperSource {
     inner: Box<dyn TransportSource>,
     armed: Arc<AtomicBool>,
+    fault: Fault,
 }
 
 #[async_trait]
@@ -351,8 +392,15 @@ impl Transport for Tamper {
     }
     fn split(self: Box<Self>) -> (Box<dyn TransportSink>, Box<dyn TransportSource>) {
         let (sink, inner) = self.inner.split();
-        let armed = self.armed;
-        (sink, Box::new(TamperSource { inner, armed }))
+        let (armed, fault) = (self.armed, self.fault);
+        (
+            sink,
+            Box::new(TamperSource {
+                inner,
+                armed,
+                fault,
+            }),
+        )
     }
     fn name(&self) -> &'static str {
         "mem"
@@ -363,40 +411,329 @@ impl Transport for Tamper {
 impl TransportSource for TamperSource {
     async fn recv(&mut self) -> anyhow::Result<Option<Vec<u8>>> {
         let mut msg = self.inner.recv().await?;
-        if let Some(bytes) = msg.as_mut().filter(|_| self.armed.load(Ordering::Relaxed)) {
-            bytes[0] ^= 0xff;
+        if self.armed.load(Ordering::Relaxed) {
+            match self.fault {
+                Fault::Corrupt => {
+                    if let Some(bytes) = msg.as_mut() {
+                        bytes[0] ^= 0xff;
+                    }
+                }
+                Fault::Fail => anyhow::bail!("the link broke"),
+            }
         }
         Ok(msg)
     }
+}
+
+/// The client's session over a mem link that `fault`s once armed, run
+/// until it ends: returns its `session_down`.
+async fn a_faulty_link(fx: &Fixture, fault: Fault) -> Event {
+    let mut client = fx.client_cfg(vec![], &[]);
+    client.tuning = fast();
+    let mut server = fx.server_cfg(vec![], &[]);
+    server.tuning = fast();
+    let mut c = client.events.subscribe();
+    let (a, b) = mem::duplex();
+    let armed = Arc::new(AtomicBool::new(false));
+    let tamper = Tamper {
+        inner: Box::new(a),
+        armed: armed.clone(),
+        fault,
+    };
+    let (ours, theirs) = tokio::join!(
+        session::establish(Box::new(tamper), &client, Role::Initiator),
+        session::establish(Box::new(b), &server, Role::Responder),
+    );
+    let (ours, _theirs) = (ours.unwrap(), theirs.unwrap());
+    armed.store(true, Ordering::Relaxed);
+    let run = tokio::spawn(async move {
+        session::run(ours, &client, SessionRole::Main, std::future::pending()).await
+    });
+    let e = next(&mut c, Kind::SessionDown).await;
+    assert!(run.await.unwrap().is_err());
+    e
 }
 
 #[tokio::test]
 async fn a_message_that_fails_to_decrypt_ends_the_session_as_decrypt_error() {
     timeout(TEST_TIMEOUT, async {
         let fx = Fixture::new("ev-decrypt");
+        let e = a_faulty_link(&fx, Fault::Corrupt).await;
+        assert_eq!(e.cause, Some(Cause::DecryptError), "{e:#?}");
+        assert!(e.reason.unwrap().contains("decrypt"));
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn a_link_that_fails_to_receive_ends_the_session_as_transport_error() {
+    timeout(TEST_TIMEOUT, async {
+        let fx = Fixture::new("ev-transport");
+        let e = a_faulty_link(&fx, Fault::Fail).await;
+        assert_eq!(e.cause, Some(Cause::TransportError), "{e:#?}");
+        assert!(e.reason.unwrap().contains("the link broke"));
+    })
+    .await
+    .expect("test timed out");
+}
+
+/// A client holding a wrong server key fails the handshake, and both ends
+/// say so as `handshake_failed`.
+#[tokio::test]
+async fn a_wrong_server_key_ends_as_handshake_failed_on_both_ends() {
+    timeout(TEST_TIMEOUT, async {
+        let fx = Fixture::new("ev-wrongkey");
         let mut client = fx.client_cfg(vec![], &[]);
-        client.tuning = fast();
-        let mut server = fx.server_cfg(vec![], &[]);
-        server.tuning = fast();
+        client.peer_pub = keys::generate().unwrap().public;
+        let server = fx.server_cfg(vec![], &[]);
+        let (mut c, mut s) = (client.events.subscribe(), server.events.subscribe());
+        let (a, b) = mem::duplex();
+        let (ours, theirs) = tokio::join!(
+            session::establish(Box::new(a), &client, Role::Initiator),
+            session::open(Box::new(b), &server, Role::Responder),
+        );
+        assert!(ours.is_err() && theirs.is_err());
+        down(&mut c, Cause::HandshakeFailed).await;
+        down(&mut s, Cause::HandshakeFailed).await;
+    })
+    .await
+    .expect("test timed out");
+}
+
+/// A session this side ends ends as `closed`.
+#[tokio::test]
+async fn a_session_stopped_here_ends_as_closed() {
+    timeout(TEST_TIMEOUT, async {
+        let fx = Fixture::new("ev-closed");
+        let client = fx.client_cfg(vec![], &[]);
+        let server = fx.server_cfg(vec![], &[]);
         let mut c = client.events.subscribe();
         let (a, b) = mem::duplex();
-        let armed = Arc::new(AtomicBool::new(false));
-        let tamper = Tamper {
-            inner: Box::new(a),
-            armed: armed.clone(),
-        };
-        let (ours, theirs) = tokio::join!(
-            session::establish(Box::new(tamper), &client, Role::Initiator),
+        let (ours, _theirs) = tokio::join!(
+            session::establish(Box::new(a), &client, Role::Initiator),
             session::establish(Box::new(b), &server, Role::Responder),
         );
-        let (ours, _theirs) = (ours.unwrap(), theirs.unwrap());
-        armed.store(true, Ordering::Relaxed);
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let run = tokio::spawn(async move {
-            session::run(ours, &client, SessionRole::Main, std::future::pending()).await
+            let stopped = async {
+                let _ = stopped.await;
+            };
+            session::run(ours.unwrap(), &client, SessionRole::Main, stopped).await
         });
-        let e = down(&mut c, Cause::DecryptError).await;
-        assert!(e.reason.unwrap().contains("decrypt"));
+        next(&mut c, Kind::SessionUp).await;
+        stop.send(()).unwrap();
+        down(&mut c, Cause::Closed).await;
+        assert!(run.await.unwrap().is_ok());
+    })
+    .await
+    .expect("test timed out");
+}
+
+/// Swallows every segment sent once armed, so the server acks nothing more.
+struct BlackHole {
+    inner: HttpDialer,
+    armed: Arc<AtomicBool>,
+}
+
+struct BlackHoleSink {
+    inner: Box<dyn LinkSink>,
+    armed: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl Dialer for BlackHole {
+    async fn dial(&self, ack: u64) -> anyhow::Result<(Box<dyn LinkSink>, Box<dyn LinkSource>)> {
+        let (inner, source) = self.inner.dial(ack).await?;
+        let armed = self.armed.clone();
+        Ok((Box::new(BlackHoleSink { inner, armed }), source))
+    }
+}
+
+#[async_trait]
+impl LinkSink for BlackHoleSink {
+    async fn send(&mut self, segment: Vec<u8>) -> anyhow::Result<()> {
+        if self.armed.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        self.inner.send(segment).await
+    }
+}
+
+/// An sse client whose sends stop being acked gives up once
+/// `reliable.max_unacked_bytes` is held, as `resend_overflow`.
+#[tokio::test]
+async fn a_peer_that_stops_acking_ends_as_resend_overflow() {
+    timeout(TEST_TIMEOUT, async {
+        let fx = Fixture::new("ev-overflow");
+        let addr = spawn_server(fx.server_cfg(vec![], &[])).await;
+        let mut client = fx.client_cfg(vec![], &[]);
+        client.tuning.mux.dead_peer_timeout_ms = 30_000;
+        client.tuning.reliable.max_unacked_bytes = 64 * 1024;
+        let mut c = client.events.subscribe();
+        let armed = Arc::new(AtomicBool::new(false));
+        let dialer = BlackHole {
+            inner: HttpDialer::new(&format!("http://{addr}"), &client.tuning).unwrap(),
+            armed: armed.clone(),
+        };
+        let t = HttpClientTransport::over_dialer(Arc::new(dialer), &client.tuning)
+            .await
+            .unwrap();
+        let session = session::establish(Box::new(t), &client, Role::Initiator)
+            .await
+            .unwrap();
+        let mux = session.mux.clone();
+        let run = tokio::spawn(async move {
+            session::run(session, &client, SessionRole::Main, std::future::pending()).await
+        });
+        armed.store(true, Ordering::Relaxed);
+        let mut stream = mux.open("unix:/nonexistent.sock").await;
+        let _ = stream.write_all(&vec![7u8; 192 * 1024]).await;
+        let e = down(&mut c, Cause::ResendOverflow).await;
+        assert!(e.reason.unwrap().contains("max_unacked_bytes"));
         assert!(run.await.unwrap().is_err());
+    })
+    .await
+    .expect("test timed out");
+}
+
+/// A forwarded connection whose local socket fails mid-relay ends as
+/// `io_error`: its peer closed it before the echo came back.
+#[tokio::test]
+async fn a_local_socket_that_fails_mid_relay_ends_as_io_error() {
+    timeout(TEST_TIMEOUT, async {
+        let fx = Fixture::new("ev-io");
+        let echo = fx.path("echo.sock");
+        let local = fx.path("local.sock");
+        let _echo = echo_server(&echo);
+        let addr = spawn_server(server_cfg(&fx, &[&echo])).await;
+        let client = client_cfg(&fx, &local, &echo);
+        let mut c = client.events.subscribe();
+        let task = spawn_client(format!("http://{addr}"), stack::Kind::Ws, client);
+        let mut sock = connect_unix(&local).await;
+        sock.write_all(b"echoed to a closed socket").await.unwrap();
+        drop(sock);
+        let closed = next(&mut c, Kind::StreamClosed).await;
+        assert_eq!(closed.cause, Some(Cause::IoError), "{closed:#?}");
+        task.abort();
+    })
+    .await
+    .expect("test timed out");
+}
+
+/// Idle forward probes emit no stream events on either end.
+#[tokio::test]
+async fn idle_probes_emit_no_events() {
+    timeout(TEST_TIMEOUT, async {
+        let fx = Fixture::new("ev-probe");
+        let echo = fx.path("echo.sock");
+        let local = fx.path("local.sock");
+        let mut dialed = echo_server(&echo);
+        let server = server_cfg(&fx, &[&echo]);
+        let mut s = server.events.subscribe();
+        let addr = spawn_server(server).await;
+        let mut client = client_cfg(&fx, &local, &echo);
+        client.tuning.forward.probe.idle_ms = 20;
+        client.tuning.forward.probe.interval_ms = 20;
+        let mut c = client.events.subscribe();
+        let task = spawn_client(format!("http://{addr}"), stack::Kind::Ws, client);
+        for _ in 0..2 {
+            assert_ended(&mut dialed, BOUND, "a probe's dial").await;
+        }
+        for rx in [&mut c, &mut s] {
+            while let Ok(e) = rx.try_recv() {
+                assert!(
+                    !matches!(e.event, Kind::StreamOpen | Kind::StreamClosed),
+                    "a probe emitted {e:#?}"
+                );
+            }
+        }
+        task.abort();
+    })
+    .await
+    .expect("test timed out");
+}
+
+/// Dropping a running session takes its tunnel down even while a forwarded
+/// connection is open: the server sees the link go, and the connection
+/// fails as `tunnel_down`.
+#[tokio::test]
+async fn a_dropped_session_takes_its_open_relays_down() {
+    timeout(TEST_TIMEOUT, async {
+        let fx = Fixture::new("ev-dropped");
+        let echo = fx.path("echo.sock");
+        let local = fx.path("local.sock");
+        let _echo = echo_server(&echo);
+        let server = server_cfg(&fx, &[&echo]);
+        let mut s = server.events.subscribe();
+        let addr = spawn_server(server).await;
+        let client = client_cfg(&fx, &local, &echo);
+        let mut c = client.events.subscribe();
+        let task = spawn_client(format!("http://{addr}"), stack::Kind::Ws, client);
+        let mut sock = connect_unix(&local).await;
+        assert_echo(&mut sock, b"before").await;
+        task.abort();
+        down(&mut c, Cause::Stopped).await;
+        let closed = next(&mut c, Kind::StreamClosed).await;
+        assert_eq!(closed.cause, Some(Cause::TunnelDown), "{closed:#?}");
+        down(&mut s, Cause::PeerClosed).await;
+        assert_closed(&mut sock, BOUND).await;
+    })
+    .await
+    .expect("test timed out");
+}
+
+/// The operator's log lines for a session that ends: on the server at INFO
+/// for a client that went away, on the client the `tunnel dropped` line
+/// older readers match, each with the cause, transport and session.
+#[tokio::test]
+async fn a_dropped_tunnel_is_logged_on_both_ends_with_its_cause() {
+    let logs = Logs::capture();
+    timeout(TEST_TIMEOUT, async {
+        let fx = Fixture::new("ev-logs");
+        let echo = fx.path("echo.sock");
+        let _echo = echo_server(&echo);
+        let server = server_cfg(&fx, &[&echo]);
+        let mut s = server.events.subscribe();
+        let proxy = FaultProxy::start(spawn_server(server).await).await.unwrap();
+        let mut client = client_cfg(&fx, &fx.path("local.sock"), &echo);
+        client.tuning.reconnect.enabled = false;
+        let mut c = client.events.subscribe();
+        let url = proxy.url();
+        let dial =
+            tokio::spawn(async move { connect::dial_loop(&url, TransportKind::Ws, &client).await });
+        let id = next(&mut c, Kind::SessionUp).await.session.unwrap();
+        next(&mut s, Kind::SessionUp).await;
+        proxy.cut();
+        down(&mut s, Cause::PeerClosed).await;
+        assert!(dial.await.unwrap().is_err());
+        let fields = [
+            "cause=peer_closed",
+            "transport=\"ws\"",
+            &format!("session={id}"),
+        ];
+        let server_line = timeout(BOUND, async {
+            loop {
+                let lines = logs.matching(&["session from", "ended: transport closed"]);
+                if let Some(line) = lines.into_iter().next() {
+                    return line;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("no server line for the session's end");
+        assert!(server_line.contains(" INFO "), "{server_line}");
+        let client_line = logs
+            .matching(&["culvert connect: tunnel dropped"])
+            .pop()
+            .expect("no client line for the drop");
+        for line in [&server_line, &client_line] {
+            for field in &fields {
+                assert!(line.contains(field), "{field} missing: {line}");
+            }
+            assert!(line.contains("lived_s="), "{line}");
+        }
     })
     .await
     .expect("test timed out");

@@ -24,6 +24,9 @@ mod sockets;
 
 use sockets::sockets;
 
+mod stack;
+use stack::quiet;
+
 const BOUND: Duration = Duration::from_secs(10);
 
 fn free_port() -> String {
@@ -88,13 +91,13 @@ async fn session_sockets(kind: Kind, tuning: Config) -> Vec<(SocketAddr, SocketA
     };
     let (rev, fwd) = (free_port(), free_port());
 
-    let server_cfg = SessionConfig::new(
+    let server_cfg = quiet(SessionConfig::new(
         server_keys.private.clone(),
         client_keys.public.clone(),
         vec![forward(&rev)],
         policy.clone(),
         tuning.clone(),
-    );
+    ));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let server = listener.local_addr().unwrap();
     let link = tuning.transport.clone();
@@ -103,13 +106,13 @@ async fn session_sockets(kind: Kind, tuning: Config) -> Vec<(SocketAddr, SocketA
             async move { serve::listen(listener, serve::router("", server_cfg), &link).await },
         );
 
-    let client_cfg = SessionConfig::new(
+    let client_cfg = quiet(SessionConfig::new(
         client_keys.private,
         server_keys.public,
         vec![forward(&fwd)],
         policy,
         tuning,
-    );
+    ));
     let url = format!("http://{server}");
     let client = tokio::spawn(async move {
         let t: Box<dyn Transport> = match kind {

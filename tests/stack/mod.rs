@@ -16,6 +16,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{timeout, Instant};
 
 use culvert::config::Config;
+use culvert::events::Events;
 use culvert::forward::{DialPolicy, Endpoint, Forward};
 use culvert::keys;
 use culvert::serve;
@@ -50,23 +51,23 @@ impl Fixture {
     }
 
     pub fn server_cfg(&self, forwards: Vec<Forward>, allow: &[&Path]) -> SessionConfig {
-        SessionConfig::new(
+        quiet(SessionConfig::new(
             self.server.private.clone(),
             self.client.public.clone(),
             forwards,
             policy(allow),
             Config::default(),
-        )
+        ))
     }
 
     pub fn client_cfg(&self, forwards: Vec<Forward>, allow: &[&Path]) -> SessionConfig {
-        SessionConfig::new(
+        quiet(SessionConfig::new(
             self.client.private.clone(),
             self.server.public.clone(),
             forwards,
             policy(allow),
             Config::default(),
-        )
+        ))
     }
 }
 
@@ -74,6 +75,13 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+/// `cfg` with its event lines discarded rather than written to the test
+/// output; subscribers still see every event.
+pub fn quiet(mut cfg: SessionConfig) -> SessionConfig {
+    cfg.events = Arc::new(Events::to(std::io::sink()));
+    cfg
 }
 
 pub fn policy(allow: &[&Path]) -> Arc<DialPolicy> {

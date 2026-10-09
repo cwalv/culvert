@@ -11,10 +11,10 @@ use axum::routing::post;
 use axum::Router;
 use serde_json::Value;
 use tokio::sync::mpsc;
-use tokio::time::timeout;
+use tokio::time::{timeout, Instant};
 
 use culvert::config::OtlpConfig;
-use culvert::events::Events;
+use culvert::events::{Cause, Events, Kind, Scope, Side};
 use culvert::session::{self, Role};
 use culvert::transport::mem;
 
@@ -110,7 +110,11 @@ async fn events_reach_the_collector_and_survive_a_refused_post() {
         let server = fx.server_cfg(vec![], &[]);
         let export = tokio::spawn({
             let events = client.events.clone();
-            async move { events.export(&otlp(addr)).await }
+            async move {
+                events
+                    .exporting(&otlp(addr), std::future::pending::<()>())
+                    .await
+            }
         });
         tokio::task::yield_now().await;
         let (a, b) = mem::duplex();
@@ -143,8 +147,8 @@ async fn events_reach_the_collector_and_survive_a_refused_post() {
 }
 
 /// Export never holds events without bound: against a collector that
-/// never answers, events beyond `events.otlp.queue_max_events` are
-/// dropped and counted, and emitting stays immediate.
+/// never answers, events beyond `events.otlp.queue_max_events` and the one
+/// batch being sent are dropped and counted, and emitting stays immediate.
 #[tokio::test]
 async fn a_stalled_collector_costs_dropped_events_not_memory_or_time() {
     timeout(TEST_TIMEOUT, async {
@@ -156,16 +160,21 @@ async fn a_stalled_collector_costs_dropped_events_not_memory_or_time() {
                 conns.push(sock);
             }
         });
-        let cfg = OtlpConfig {
+        let otlp_cfg = OtlpConfig {
             timeout_ms: 20_000,
             batch_max_events: 2,
             queue_max_events: 4,
             ..otlp(addr)
         };
-        let events = Arc::new(Events::default());
+        let held_at_most = otlp_cfg.queue_max_events + otlp_cfg.batch_max_events;
+        let events = Arc::new(Events::to(std::io::sink()));
         let export = tokio::spawn({
             let events = events.clone();
-            async move { events.export(&cfg).await }
+            async move {
+                events
+                    .exporting(&otlp_cfg, std::future::pending::<()>())
+                    .await
+            }
         });
         tokio::task::yield_now().await;
         let fx = Fixture::new("otlp-stall");
@@ -182,14 +191,90 @@ async fn a_stalled_collector_costs_dropped_events_not_memory_or_time() {
             tokio::task::yield_now().await;
         }
         assert!(started.elapsed() < Duration::from_secs(5));
-        let held_at_most = 2 * 4 + 2;
         assert!(
-            events.dropped() >= emitted - held_at_most,
+            events.dropped() >= emitted - u64::from(held_at_most),
             "{} of {emitted} dropped",
             events.dropped()
         );
         export.abort();
         held.abort();
+    })
+    .await
+    .expect("test timed out");
+}
+
+/// Arrival times of the requests a collector that refuses them all gets.
+async fn refusing_collector() -> (SocketAddr, mpsc::UnboundedReceiver<Instant>) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let app = Router::new().route(
+        "/v1/logs",
+        post(move || {
+            let tx = tx.clone();
+            async move {
+                let _ = tx.send(Instant::now());
+                StatusCode::SERVICE_UNAVAILABLE
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    (addr, rx)
+}
+
+/// A collector that keeps failing is retried ever less often: each retry
+/// waits twice as long as the one before.
+#[tokio::test]
+async fn retries_of_a_failing_collector_back_off() {
+    timeout(TEST_TIMEOUT, async {
+        let (addr, mut posts) = refusing_collector().await;
+        let cfg = OtlpConfig {
+            batch_interval_ms: 20,
+            retry_max_ms: 10_000,
+            ..otlp(addr)
+        };
+        let events = Arc::new(Events::to(std::io::sink()));
+        let export = tokio::spawn({
+            let events = events.clone();
+            async move { events.exporting(&cfg, std::future::pending::<()>()).await }
+        });
+        tokio::task::yield_now().await;
+        Scope::new(&events, Side::Client).emit(Kind::SessionUp, |_| {});
+        let mut at = Vec::new();
+        for _ in 0..5 {
+            at.push(timeout(BOUND, posts.recv()).await.unwrap().unwrap());
+        }
+        let gaps: Vec<Duration> = at.windows(2).map(|w| w[1] - w[0]).collect();
+        assert!(gaps[3] >= gaps[0] * 3, "{gaps:?}");
+        export.abort();
+    })
+    .await
+    .expect("test timed out");
+}
+
+/// Events still held when the work they come from ends are sent before
+/// `exporting` returns, without waiting out the batch interval.
+#[tokio::test]
+async fn the_last_events_are_sent_when_the_work_ends() {
+    timeout(TEST_TIMEOUT, async {
+        let (addr, mut bodies) = collector(0).await;
+        let cfg = OtlpConfig {
+            batch_interval_ms: 60_000,
+            ..otlp(addr)
+        };
+        let events = Arc::new(Events::to(std::io::sink()));
+        let scope = Scope::new(&events, Side::Client);
+        let work = async {
+            scope.emit(Kind::SessionUp, |_| {});
+            tokio::task::yield_now().await;
+            scope.emit(Kind::SessionDown, |e| e.cause = Some(Cause::SetupFailed));
+        };
+        let started = Instant::now();
+        events.exporting(&cfg, work).await;
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let records = records_until(&mut bodies, "session_down").await;
+        let down = records.last().unwrap();
+        assert_eq!(attr(down, "cause").unwrap()["stringValue"], "setup_failed");
     })
     .await
     .expect("test timed out");
