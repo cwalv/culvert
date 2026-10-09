@@ -115,7 +115,9 @@ forward (the session and the other forwards run, and the next session tries
 it again); either way the error names the path, who owns the file in the
 way and who culvert runs as. A dial the peer cannot make, including one
 that misses `forward.dial_timeout_ms`, closes the stream on both sides with
-the cause.
+the cause. When a session goes down, what the peer had sent before it is
+still handed to each forwarded socket (for up to `forward.down_drain_ms`),
+then the socket is closed.
 
 On SIGTERM or SIGINT a side stops taking local connections and removes its
 unix socket files, gives open connections up to `session.shutdown_drain_ms`
@@ -123,6 +125,58 @@ to finish, flushes what it has queued and tells the peer it is shutting
 down (both ends record cause `shutdown`), then exits 0. Both sides log their
 own public key and the pinned `--peer-pub` at start; a server refusing a
 client key names the key it was presented.
+
+## One stream on stdin and stdout
+
+`culvert stdio` pipes its stdin and stdout through one new stream to an
+endpoint on the peer, over the tunnel of the `serve` or `connect` already
+running on this host. Nothing is declared per target: the peer's
+`--allow-dial` alone decides what it will dial, in either direction (host to
+cell through `serve`, cell to host through `connect`). The running culvert
+opens a control socket when its config names one:
+
+```toml
+[control]
+socket = "/run/culvert/control.sock"
+group = "culvert"        # empty: the process's own group
+```
+
+```sh
+culvert stdio --socket /run/culvert/control.sock peer:unix:/run/app.sock
+culvert stdio --config /etc/culvert/serve.toml peer:tcp:127.0.0.1:3000
+```
+
+The socket is mode 0770 and owned by `control.group` from the moment it
+exists, whatever the umask, so only culvert's user and that group can reach
+it, and it is removed when culvert stops. Whoever can connect to it reaches
+every endpoint the peer allows. A stream waits up to
+`forward.session_wait_ms` for a session, like a forwarded connection; many
+can run at once, each a new stream on the live session: no setup round
+trip of its own (on loopback a 1-byte echo takes 0.3 ms over the control
+socket, 3.5 ms for a whole `culvert stdio` process).
+
+`culvert connect URL --our-key ... --peer-pub ... --stdio peer:unix:/run/app.sock`
+needs no culvert running: it sets up a **side** session of its own (it binds
+no forwards, never bumps the main session and is never refused by it), opens
+one stream, and ends the session with a `Bye` once both directions have
+ended. It pays the whole setup (TCP, `CONNECT`, TLS, Noise) each time:
+hundreds of milliseconds through the egress proxy.
+
+Either way EOF on stdin half-closes the stream toward the peer, the peer's
+EOF closes stdout while stdin still flows, and the exit code says how the
+stream ended (stderr names the cause):
+
+| code | meaning |
+|---|---|
+| 0 | both directions ended cleanly |
+| 1 | anything else: a config or key file, stdin or stdout failing, an interrupt |
+| 2 | bad command line, or no control socket named |
+| 3 | `not_allowed`: the peer's `--allow-dial` does not list the endpoint |
+| 4 | `dial_failed` / `dial_timeout`: the peer could not reach the endpoint |
+| 5 | no tunnel: none came up within `forward.session_wait_ms`, the daemon is not the main session, or the one-off session could not be set up |
+| 6 | the tunnel went down, or the peer or the daemon stopped, while the stream was open |
+| 7 | the control socket is missing, refuses connections (no culvert running) or denies this user |
+| 8 | control protocol error |
 
 ## Configuration
 
@@ -193,7 +247,9 @@ URL dialed on the client. A session's end, or a stream's failure, carries a
 streams `tunnel_down`, `io_error`, `dial_failed`, `dial_timeout`,
 `not_allowed`, `bad_spec`, `shutdown`, on both sides of the stream. Every
 refused attempt is an event, though the log line about refusals is
-throttled. Idle forward probes emit none.
+throttled. Idle forward probes emit none. A stdio stream's events have
+`listen` `stdio`; a `connect --stdio` session's have `role` `side` and end
+with cause `closed`.
 
 With `[events.otlp] endpoint = "http://127.0.0.1:4318/v1/logs"` the same
 events also go as OTLP/HTTP JSON log records to that collector, batched, and
@@ -204,7 +260,8 @@ still holds first. The export never uses `http_proxy`/`https_proxy`.
 Diagnostic only: an event line stderr cannot take is lost, and costs the
 tunnel nothing.
 
-The human log lines on stdout say when a session opens and closes, with its
+The human log lines on stdout (stderr for `stdio` and `connect --stdio`,
+whose stdout carries the stream) say when a session opens and closes, with its
 transport, peer address, session, duration (`lived_s=`) and cause, after the
 same words as before (`culvert connect: tunnel dropped`, `session from …
 ended`). The once-a-minute
@@ -249,6 +306,9 @@ yourself, never at a deployed one. See `AGENTS.md` for both.
   This uses the sanctioned egress path — it does not hide from it.
 - Forwarding privileged sockets (e.g. a cell's control-plane sockets) makes them
   reachable from wherever `serve` runs. Scope `--forward` targets accordingly.
+- A control socket reaches every endpoint the peer's `--allow-dial` lists,
+  chosen per call: anyone in `control.group` can use them all. Keep the
+  peer's allowlist to what the tunnel is for.
 
 ## Status
 

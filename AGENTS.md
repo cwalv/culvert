@@ -252,9 +252,9 @@ Baseline at 211caf6 (24-core host, 5 reps), the numbers a change should move:
 3. **Mux** (`src/proto.rs` frames; `src/mux.rs`) — many logical streams over one
    secure channel. Frames: `Open{id,dial}`, `Data{id,bytes}`, `Credit{id,bytes}`,
    `Close{id,error}`, `Ping`, the server's session verdict `Admitted`, and
-   `Bye{cause,reason}` (the server's refusals and replacements, and either
-   side's `shutdown`; sent only to a peer whose record carries
-   `admission`); `postcard`-encoded (payloads as byte strings,
+   `Bye{cause,reason}` (the server's refusals and replacements, either
+   side's `shutdown`, and a one-off client's `done`; sent only to a peer
+   whose record carries `admission`); `postcard`-encoded (payloads as byte strings,
    which encode exactly as a sequence of `u8`), one frame per Noise message.
    `mux.max_chunk_bytes` = 16 KiB per Data payload, a limit the sender sets
    for itself: the receiver accepts any `Data` that fits one Noise message.
@@ -301,6 +301,10 @@ Baseline at 211caf6 (24-core host, 5 reps), the numbers a change should move:
    resolves. Relays race their copy against `Mux::closed()`, so a forwarded
    local socket sees EOF (and refuses further writes) within the dead-peer
    bound of any drop, even one whose peer side had already half-closed.
+   Once the mux is down a relay still hands its local socket what the peer
+   sent before (a `Bye` goes out behind the last bytes) up to the peer's
+   EOF, for at most `forward.down_drain_ms`, and ends at once when its
+   local side's direction can no longer finish.
    `Mux::finish(bye)` sends its last frame (the `Bye`, or a `Ping` toward a
    peer without admission) behind everything already queued; after the mux
    goes down its driver closes the transport sink (`TransportSink::close`),
@@ -394,6 +398,35 @@ server restart from `peer_closed`). `serve` waits for its sessions (bounded
 by the drain plus twice the flush), `connect` stops redialing, and both exit
 0.
 
+**Stdio streams** (`src/control.rs`, `src/stdio.rs`). A running `serve`
+or `connect` whose config sets `control.socket` opens a control socket
+(`ControlSocket::bind`): bound in a fresh 0700 directory beside the path,
+given `control.group` and mode 0770 there, and renamed into place, so it is
+never reachable with looser permissions whatever the umask; a path holding
+a non-socket, or a socket a connect probe reaches, is refused; it is
+removed when the shutdown begins, only while it is still the socket bound
+there. `culvert stdio <peer:ENDPOINT>` connects, sends one JSON line
+`{"dial": ...}`, then its stdin raw, shutting its write half at EOF. The
+daemon (`control::run`) carries the connection exactly as a forwarded one
+(`Listeners::carry`: the live main session, `forward.session_wait_ms`,
+replay on a draining peer, stream events with `listen` `stdio`, one shared
+`stdio` stat so callers cannot grow the registry) and answers in frames,
+`[tag u8][len u32 BE][payload]`: `DATA`, `EOF` (the peer's EOF: the client
+closes stdout, which it owns as fd 1, while stdin still flows) and last
+`END`, JSON `{cause, reason}`. The answer is framed so a tunnel lost after
+bytes flowed is told from a clean end. `culvert connect --stdio
+<peer:ENDPOINT>` (`stdio::one_off`) runs one `SessionRole::Side` session
+with no reconnect and no forwards, relays stdin/stdout over one stream
+(`forward::carry_on`), then sends `Bye{Done}` (event cause `closed`) and
+waits up to `session.shutdown_flush_ms` for it to leave. Both exit with
+`stdio::Exit`: 0 clean, 1 other, 2 usage, 3 `not_allowed`, 4
+`dial_failed`/`dial_timeout`, 5 no tunnel (no session within the wait, or
+the one-off's setup failed), 6 tunnel down mid-stream, 7 no control socket
+or permission denied, 8 control protocol error; stderr names the cause, and
+logs go to stderr for both. `tests/stdio.rs` runs the binary on real pipes
+against the in-process stack (and the serve/connect binaries once);
+`tests/control_umask.rs` checks the mode under umasks 0, 022 and 077.
+
 **Lifecycle events** (`src/events.rs`). Every session attempt emits
 `session_up` once admitted and exactly one `session_down` (a `Lifecycle`
 dropped unended emits `stopped`); forward listeners emit `forward_bound` /
@@ -465,10 +498,13 @@ add a key.
   TOML file that overrides any subset of keys; with no file the compiled-in
   defaults apply, and they equal the shipped behaviour. Sections follow the
   layers: `[transport]`, `[transport.ws]`, `[transport.sse]`, `[reliable]`, `[mux]`,
-  `[session]`, `[reconnect]`, `[forward.probe]`, `[telemetry]`. Values are
+  `[session]`, `[reconnect]`, `[forward]`, `[forward.probe]`, `[telemetry]`,
+  `[events.otlp]`, `[control]`. Values are
   plain numbers whose unit is in the key name (`keepalive_interval_ms`,
   `max_chunk_bytes`); there is no duration or size syntax. Forward specs,
-  `--allow-dial`, keys, `--listen` and `--transport` stay CLI flags.
+  `--allow-dial`, keys, `--listen` and `--transport` stay CLI flags; the
+  control socket's path and group are keys, so `culvert stdio --config`
+  finds the socket in the daemon's own file.
 - **Checks.** Unknown keys and wrongly typed values are rejected with the
   dotted key path (`serde(deny_unknown_fields)` +
   `serde_path_to_error`). `Config::validate` holds the semantic checks, each
@@ -645,6 +681,25 @@ owner-only over it, and a key file that does not decode to
 `forward.session_wait_ms`, `forward.bind_retry_ms`, `forward.replay_bytes`,
 `session.shutdown_drain_ms` and `session.shutdown_flush_ms` keys are rejected by older builds in a config
 file.
+
+**Stdio streams.** `culvert stdio` replaces a declared forward plus `nc -U`
+for per-call streams such as the ACP proxy's redials: on chost, give the
+serve units a `[control]` section (`socket` under `/tmp` or a
+`RuntimeDirectory=`, the only writable places for those units, and `group =
+"culvert"`, which `cwa` is in), and the proxy runs `culvert stdio --socket
+<path> peer:unix:<acp-cell socket>`; the cell's `connect` must list that
+socket in `--allow-dial`. The control socket reaches every endpoint the
+peer allows, so keep the cell's allowlist to what the tunnel is for.
+`connect --stdio` refuses a server from before admission. The `Bye` cause
+`done` that ends a one-off reaches only servers with admission; one from
+before this build drops the frame (warned once) and records `peer_closed`.
+Whenever a session ends, a forwarded socket whose local reader is slow now
+gets up to `forward.down_drain_ms` (2 s) for the peer's last bytes before it
+closes. Event readers: a stdio stream's events carry `listen: "stdio"`, and
+a process with a control socket logs one more `telemetry:` line, `forward=stdio`, for all its
+stdio streams together. The
+`[control]` keys and `forward.down_drain_ms` are rejected by older builds in
+a config file: take them out on a rollback.
 
 **`--config`** exists only from this build on; an older binary exits with
 "unexpected argument '--config'". Add it to a unit in the same change that
