@@ -179,12 +179,15 @@ impl FaultProxy {
             .send_modify(|f| f.silence_cutoff = cutoff);
     }
 
-    /// Close every live connection with a FIN to both ends.
+    /// Close every live connection with a FIN to both ends. A connection is
+    /// live from its [`Event::Opened`]; one still in the listen backlog is
+    /// not, so await `Opened` before faulting a connection just dialed.
     pub fn cut(&self) {
         self.shared.abort.send_replace(Abort::Cut);
     }
 
-    /// Reset every live connection: both ends see an RST.
+    /// Reset every live connection (see [`FaultProxy::cut`]): both ends see
+    /// an RST.
     pub fn reset(&self) {
         self.shared.abort.send_replace(Abort::Reset);
     }
@@ -211,7 +214,9 @@ async fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
             accepted = listener.accept() => {
                 let Ok((inbound, _)) = accepted else { continue };
                 next_id += 1;
-                conns.spawn(connection(next_id, inbound, shared.clone()));
+                let aborts = shared.abort.subscribe();
+                shared.opened(next_id);
+                conns.spawn(connection(next_id, inbound, aborts, shared.clone()));
             }
             Some(_) = conns.join_next() => {}
         }
@@ -231,10 +236,13 @@ impl Activity {
     }
 }
 
-async fn connection(id: u64, mut inbound: TcpStream, shared: Arc<Shared>) {
-    shared.opened(id);
+async fn connection(
+    id: u64,
+    mut inbound: TcpStream,
+    mut aborts: watch::Receiver<Abort>,
+    shared: Arc<Shared>,
+) {
     let _ = inbound.set_nodelay(true);
-    let mut aborts = shared.abort.subscribe();
     let activity = Activity(Mutex::new(Instant::now()));
 
     let dialed = tokio::select! {
@@ -622,6 +630,32 @@ mod tests {
             assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset);
         }
         assert_eq!(next_close(&mut events).await, CloseReason::Reset);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn reset_right_after_opened_reaches_every_connection() {
+        let (target, _up) = upstream().await;
+        let proxy = FaultProxy::start(target).await.unwrap();
+        let mut events = proxy.events();
+        let mut clients = Vec::new();
+        for _ in 0..16 {
+            clients.push(TcpStream::connect(proxy.addr()).await.unwrap());
+        }
+        let mut opened = 0;
+        while opened < clients.len() {
+            if let Event::Opened(_) = timeout(BOUND, events.recv()).await.unwrap().unwrap() {
+                opened += 1;
+            }
+        }
+
+        proxy.reset();
+        for c in &mut clients {
+            let err = read_end(c).await.expect_err("an RST reads as an error");
+            assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset);
+        }
+        for _ in 0..clients.len() {
+            assert_eq!(next_close(&mut events).await, CloseReason::Reset);
+        }
     }
 
     #[tokio::test]
