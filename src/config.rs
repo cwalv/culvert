@@ -228,13 +228,9 @@ impl MuxConfig {
 pub struct SessionConfig {
     /// Deadline for the Noise handshake, in milliseconds; a client then
     /// waits as long again for the server's verdict on the session.
-    #[schemars(extend("x-culvert-peer-coupled" = "a client's must exceed the server's session.takeover_timeout_ms (5000 on a server with defaults), or the client gives up on its verdict while the server replaces a session"))]
     pub handshake_timeout_ms: u64,
-    /// Server only: how long a new main session waits for the one it replaces
-    /// to release its listeners before binding its own, and how long a
-    /// replaced or refused session then gets to tell its client why, in
-    /// milliseconds.
-    #[schemars(extend("x-culvert-peer-coupled" = "must stay below the client's session.handshake_timeout_ms (10000 on a client with defaults), or the client gives up on its verdict while this side replaces a session"))]
+    /// Server only: how long a replaced or refused session gets to tell its
+    /// client why, in milliseconds.
     pub takeover_timeout_ms: u64,
     /// Client only: when another main session for the key is live, end it
     /// rather than be refused (`connect --take-over`). A client that is
@@ -244,6 +240,13 @@ pub struct SessionConfig {
     /// on the server per live session, on a client across its retries. The
     /// first is always logged.
     pub refusal_log_interval_ms: u64,
+    /// On SIGTERM or SIGINT, how long forwarded connections still open get
+    /// to finish before each session ends, in milliseconds. New local
+    /// connections are refused from the signal on.
+    pub shutdown_drain_ms: u64,
+    /// On SIGTERM or SIGINT, how long each session then gets to put what it
+    /// has queued and its `Bye` on the wire, in milliseconds.
+    pub shutdown_flush_ms: u64,
 }
 
 impl SessionConfig {
@@ -252,6 +255,8 @@ impl SessionConfig {
         takeover_timeout_ms: 5_000,
         take_over: false,
         refusal_log_interval_ms: 60_000,
+        shutdown_drain_ms: 5_000,
+        shutdown_flush_ms: 2_000,
     };
 }
 
@@ -553,6 +558,7 @@ impl Config {
             "session.refusal_log_interval_ms",
             self.session.refusal_log_interval_ms,
         );
+        positive("session.shutdown_flush_ms", self.session.shutdown_flush_ms);
         positive("reconnect.backoff_initial_ms", rc.backoff_initial_ms);
         positive("reconnect.bumped_backoff_ms", rc.bumped_backoff_ms);
         positive("forward.dial_timeout_ms", self.forward.dial_timeout_ms);
@@ -664,21 +670,6 @@ impl Config {
                 "mux.dead_peer_timeout_ms ({}) does not exceed twice mux.keepalive_interval_ms on a peer \
                  with defaults ({}); such a peer is declared dead while idle",
                 mux.dead_peer_timeout_ms, peer.keepalive_interval_ms
-            ));
-        }
-        let peer = SessionConfig::DEFAULT;
-        if self.session.takeover_timeout_ms >= peer.handshake_timeout_ms {
-            warnings.push(format!(
-                "session.takeover_timeout_ms ({}) is not below session.handshake_timeout_ms on a client \
-                 with defaults ({}); it can give up on its verdict while a session is replaced",
-                self.session.takeover_timeout_ms, peer.handshake_timeout_ms
-            ));
-        }
-        if self.session.handshake_timeout_ms <= peer.takeover_timeout_ms {
-            warnings.push(format!(
-                "session.handshake_timeout_ms ({}) does not exceed session.takeover_timeout_ms on a server \
-                 with defaults ({}); this client can give up on its verdict while a session is replaced",
-                self.session.handshake_timeout_ms, peer.takeover_timeout_ms
             ));
         }
         let peer = ReliableConfig::DEFAULT;

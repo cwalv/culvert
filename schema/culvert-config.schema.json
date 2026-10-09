@@ -54,7 +54,9 @@
         "handshake_timeout_ms": 10000,
         "takeover_timeout_ms": 5000,
         "take_over": false,
-        "refusal_log_interval_ms": 60000
+        "refusal_log_interval_ms": 60000,
+        "shutdown_drain_ms": 5000,
+        "shutdown_flush_ms": 2000
       }
     },
     "reconnect": {
@@ -338,17 +340,15 @@
           "type": "integer",
           "format": "uint64",
           "minimum": 0,
-          "description": "Deadline for the Noise handshake, in milliseconds; a client then waits as long again for the server's verdict on the session. Default: 10000. Coupled to the peer: a client's must exceed the server's session.takeover_timeout_ms (5000 on a server with defaults), or the client gives up on its verdict while the server replaces a session.",
-          "default": 10000,
-          "x-culvert-peer-coupled": "a client's must exceed the server's session.takeover_timeout_ms (5000 on a server with defaults), or the client gives up on its verdict while the server replaces a session"
+          "description": "Deadline for the Noise handshake, in milliseconds; a client then waits as long again for the server's verdict on the session. Default: 10000. Each side may set its own value.",
+          "default": 10000
         },
         "takeover_timeout_ms": {
           "type": "integer",
           "format": "uint64",
           "minimum": 0,
-          "description": "Server only: how long a new main session waits for the one it replaces to release its listeners before binding its own, and how long a replaced or refused session then gets to tell its client why, in milliseconds. Default: 5000. Coupled to the peer: must stay below the client's session.handshake_timeout_ms (10000 on a client with defaults), or the client gives up on its verdict while this side replaces a session.",
-          "default": 5000,
-          "x-culvert-peer-coupled": "must stay below the client's session.handshake_timeout_ms (10000 on a client with defaults), or the client gives up on its verdict while this side replaces a session"
+          "description": "Server only: how long a replaced or refused session gets to tell its client why, in milliseconds. Default: 5000. Each side may set its own value.",
+          "default": 5000
         },
         "take_over": {
           "type": "boolean",
@@ -361,6 +361,20 @@
           "minimum": 0,
           "description": "How often a refusal is logged while refusals repeat, in milliseconds: on the server per live session, on a client across its retries. The first is always logged. Default: 60000. Each side may set its own value.",
           "default": 60000
+        },
+        "shutdown_drain_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "On SIGTERM or SIGINT, how long forwarded connections still open get to finish before each session ends, in milliseconds. New local connections are refused from the signal on. Default: 5000. Each side may set its own value.",
+          "default": 5000
+        },
+        "shutdown_flush_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "On SIGTERM or SIGINT, how long each session then gets to put what it has queued and its `Bye` on the wire, in milliseconds. Default: 2000. Each side may set its own value.",
+          "default": 2000
         }
       },
       "description": "One authenticated session."

@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
+use crate::session::Shutdown;
 use crate::{config, connect, keys, serve};
 
 #[derive(Parser, Debug)]
@@ -19,8 +20,8 @@ pub struct Cli {
 impl Cli {
     pub async fn run(self) -> Result<()> {
         match self.command {
-            Command::Serve(args) => serve::run(args).await,
-            Command::Connect(args) => connect::run(args).await,
+            Command::Serve(args) => serve::run(args, Shutdown::on_signals()?).await,
+            Command::Connect(args) => connect::run(args, Shutdown::on_signals()?).await,
             Command::Keygen(args) => keys::keygen(args),
             Command::Config(ConfigCommand::Schema) => {
                 print!("{}", config::schema_json());

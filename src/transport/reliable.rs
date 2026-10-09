@@ -368,7 +368,8 @@ async fn sleep_until_some(at: Option<Instant>) {
 
 /// One send at a time keeps segments in order on the wire; the in-flight send
 /// runs beside `source.recv()`, so a slow upload never stalls the down stream.
-/// Once the outbound channel closes, the pump posts what it holds and
+/// The next message is taken only once everything before it is posted, so
+/// when the outbound channel closes everything sent is posted, and the pump
 /// returns, dropping `_flushed`.
 async fn client_pump(
     dialer: Arc<dyn Dialer>,
@@ -379,7 +380,6 @@ async fn client_pump(
     ended: EndSlot,
     _flushed: oneshot::Sender<()>,
 ) {
-    let mut closing = false;
     let mut endpoint = Endpoint::new(cfg.max_unacked_bytes as usize);
     let ack_flush = ms(cfg.ack_flush_ms);
     let backoff_max = ms(cfg.redial_backoff_max_ms);
@@ -415,7 +415,6 @@ async fn client_pump(
             if let Some(sink) = idle.take() {
                 match backlog.pop_front() {
                     Some(segment) => posting = Some(post(sink, segment)),
-                    None if closing => return,
                     None => idle = Some(sink),
                 }
             }
@@ -434,8 +433,8 @@ async fn client_pump(
                         backlog.push_back(segment);
                     }
                 }
-                outbound = outbound_rx.recv(), if idle.is_some() && !closing => match outbound {
-                    None => closing = true,
+                outbound = outbound_rx.recv(), if idle.is_some() => match outbound {
+                    None => return, // transport handle closed or dropped
                     Some(payload) => match endpoint.queue_outbound(payload) {
                         Ok(segment) => backlog.push_back(segment),
                         Err(Overflow) => {
@@ -447,10 +446,10 @@ async fn client_pump(
                 },
                 incoming = source.recv() => match incoming {
                     None => break, // reconnect
+                    // With the receive half gone, what arrives still acks
+                    // what this side posts while its sink flushes.
                     Some(bytes) => {
-                        if !handle_incoming(&mut endpoint, &bytes, &deliver_tx).await {
-                            return; // upper layer gone
-                        }
+                        handle_incoming(&mut endpoint, &bytes, &deliver_tx).await;
                     }
                 },
             }

@@ -167,10 +167,13 @@ async fn connect_runs_with_its_config_file() {
     let Command::Connect(args) = cli.command else {
         panic!("not connect")
     };
-    let err = timeout(Duration::from_secs(3), connect::run(args))
-        .await
-        .expect("connect ignored the file's setup deadline or reconnect.enabled")
-        .unwrap_err();
+    let err = timeout(
+        Duration::from_secs(3),
+        connect::run(args, Default::default()),
+    )
+    .await
+    .expect("connect ignored the file's setup deadline or reconnect.enabled")
+    .unwrap_err();
     assert!(
         format!("{err:#}").contains("timed out after 200ms"),
         "{err:#}"
@@ -234,7 +237,7 @@ async fn serve_rejects_a_bad_config_file_by_key() {
     let Command::Serve(args) = cli.command else {
         panic!("not serve")
     };
-    let err = timeout(BOUND, serve::run(args))
+    let err = timeout(BOUND, serve::run(args, Default::default()))
         .await
         .expect("serve ran despite a bad config file")
         .unwrap_err();

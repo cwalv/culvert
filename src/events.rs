@@ -101,6 +101,8 @@ pub enum Cause {
     Closed,
     /// The task running the session was dropped.
     Stopped,
+    /// This side or the peer shut down (SIGTERM or SIGINT).
+    Shutdown,
     /// A stream's session went down under it.
     TunnelDown,
     /// A stream's local socket failed.
@@ -116,7 +118,7 @@ pub enum Cause {
 }
 
 impl Cause {
-    pub const ALL: [Cause; 24] = [
+    pub const ALL: [Cause; 25] = [
         Cause::PeerClosed,
         Cause::PingTimeout,
         Cause::DecryptError,
@@ -135,6 +137,7 @@ impl Cause {
         Cause::ForwardFailed,
         Cause::Closed,
         Cause::Stopped,
+        Cause::Shutdown,
         Cause::TunnelDown,
         Cause::IoError,
         Cause::DialFailed,
@@ -163,6 +166,7 @@ impl Cause {
             Cause::ForwardFailed => "forward_failed",
             Cause::Closed => "closed",
             Cause::Stopped => "stopped",
+            Cause::Shutdown => "shutdown",
             Cause::TunnelDown => "tunnel_down",
             Cause::IoError => "io_error",
             Cause::DialFailed => "dial_failed",
@@ -182,6 +186,7 @@ impl Cause {
             proto::Cause::Refused => Cause::Refused,
             proto::Cause::TakenOver => Cause::TakenOver,
             proto::Cause::Superseded => Cause::Superseded,
+            proto::Cause::Shutdown => Cause::Shutdown,
         }
     }
 
@@ -230,9 +235,9 @@ impl Cause {
         )
     }
 
-    /// An end nobody needs to look at: this side chose it.
+    /// An end nobody needs to look at: one side chose it.
     pub fn is_clean(self) -> bool {
-        matches!(self, Cause::Closed | Cause::Stopped)
+        matches!(self, Cause::Closed | Cause::Stopped | Cause::Shutdown)
     }
 
     /// An end that points at a fault rather than at a link or a peer going

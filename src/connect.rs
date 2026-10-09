@@ -10,22 +10,27 @@ use crate::forward::{BindFailed, DialPolicy, Forward};
 use crate::keys;
 use crate::mux::Down;
 use crate::proto::{Bye, Cause as ProtoCause};
-use crate::session::{self, Role, SessionConfig, Throttle};
+use crate::session::{self, Role, SessionConfig, Shutdown, Throttle};
 use crate::transport::http::HttpClientTransport;
 use crate::transport::ws::WsClientTransport;
 use crate::transport::Transport;
 
-pub async fn run(args: ConnectArgs) -> Result<()> {
-    let cfg = session_config(&args)?;
+/// Run sessions until the dial loop ends or `shutdown` has ended the live
+/// one (see [`session::shut_down`]).
+pub async fn run(args: ConnectArgs, shutdown: Shutdown) -> Result<()> {
+    let mut cfg = session_config(&args)?;
+    cfg.shutdown = shutdown;
     keys::log_keys("connect", &cfg.our_key, &cfg.peer_pub);
     crate::serve::log_dial_policy(&cfg.policy);
     let telemetry = cfg.tuning.telemetry.clone();
     let otlp = cfg.tuning.events.otlp.clone();
     let work = async {
-        tokio::select! {
+        let res = tokio::select! {
             r = dial_loop(&args.url, args.transport, &cfg) => r,
             never = cfg.metrics.log_periodically(&telemetry) => match never {},
-        }
+        };
+        cfg.listeners.release().await;
+        res
     };
     cfg.events.exporting(&otlp, work).await
 }
@@ -67,6 +72,9 @@ pub async fn dial_loop(url: &str, kind: TransportKind, cfg: &SessionConfig) -> R
     loop {
         let started = Instant::now();
         let res = run_session(url, kind, &cfg, &mut refusals).await;
+        if cfg.shutdown.is_begun() {
+            return Ok(());
+        }
         if let Err(e) = &res {
             if e.chain().any(|c| c.is::<BindFailed>()) {
                 return res;
@@ -100,7 +108,9 @@ pub async fn dial_loop(url: &str, kind: TransportKind, cfg: &SessionConfig) -> R
                 }
                 // The main client is elsewhere now: its forwards are its own.
                 cfg.listeners.release().await;
-                tokio::time::sleep(wait).await;
+                if !pause(wait, &cfg).await {
+                    return Ok(());
+                }
                 backoff = min_backoff;
                 continue;
             }
@@ -116,21 +126,36 @@ pub async fn dial_loop(url: &str, kind: TransportKind, cfg: &SessionConfig) -> R
         } else {
             tracing::info!("culvert connect: reconnecting in {backoff:?}");
         }
-        tokio::time::sleep(backoff).await;
+        if !pause(backoff, &cfg).await {
+            return Ok(());
+        }
         backoff = (backoff * 2).min(max_backoff);
+    }
+}
+
+/// Waits `wait`; `false` if the shutdown began first.
+async fn pause(wait: std::time::Duration, cfg: &SessionConfig) -> bool {
+    tokio::select! {
+        () = tokio::time::sleep(wait) => true,
+        () = cfg.shutdown.begun() => false,
     }
 }
 
 /// Dial the transport, run the Noise handshake, and forward until the tunnel
 /// dies; the error says why, a refusal or an end the server gave a reason
-/// for holding its [`Bye`]. Every end but those is logged here.
+/// for holding its [`Bye`]. Every end but those is logged here. `Ok` once
+/// the shutdown began.
 async fn run_session(
     url: &str,
     kind: TransportKind,
     cfg: &SessionConfig,
     refusals: &mut Throttle,
 ) -> Result<()> {
-    let transport = match dial(url, kind, &cfg.tuning).await {
+    let dialed = tokio::select! {
+        dialed = dial(url, kind, &cfg.tuning) => dialed,
+        () = cfg.shutdown.begun() => return Ok(()),
+    };
+    let transport = match dialed {
         Ok(t) => t,
         Err(e) => {
             let requested = match kind {
@@ -149,7 +174,11 @@ async fn run_session(
     let selected = transport.name();
     tracing::debug!(transport = selected, "culvert connect: transport selected");
 
-    let session = match session::establish(transport, cfg, Role::Initiator).await {
+    let established = tokio::select! {
+        established = session::establish(transport, cfg, Role::Initiator) => established,
+        () = cfg.shutdown.begun() => return Ok(()),
+    };
+    let session = match established {
         Ok(session) => session,
         Err(e) => {
             if e.downcast_ref::<Bye>().is_none() {

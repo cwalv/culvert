@@ -67,6 +67,8 @@ pub enum Cause {
     /// The session was already lost: its own client reconnected, or it went
     /// unheard for the dead-peer bound.
     Superseded,
+    /// The sender is shutting down (SIGTERM or SIGINT); either side sends it.
+    Shutdown,
 }
 
 impl std::fmt::Display for Cause {
@@ -75,6 +77,7 @@ impl std::fmt::Display for Cause {
             Cause::Refused => "refused",
             Cause::TakenOver => "taken over",
             Cause::Superseded => "superseded",
+            Cause::Shutdown => "shutting down",
         })
     }
 }
@@ -173,7 +176,12 @@ mod tests {
     #[test]
     fn roundtrips_admission() {
         roundtrip(Frame::Admitted(Admitted { replaced: None }));
-        for cause in [Cause::Refused, Cause::TakenOver, Cause::Superseded] {
+        for cause in [
+            Cause::Refused,
+            Cause::TakenOver,
+            Cause::Superseded,
+            Cause::Shutdown,
+        ] {
             let bye = Bye {
                 cause,
                 reason: "why".into(),

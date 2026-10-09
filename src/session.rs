@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
+use tokio::sync::watch;
 
 use crate::config::{ms, Config};
 use crate::events::{Cause, Events, Lifecycle, Scope, Side};
@@ -13,7 +14,7 @@ use crate::forward::{self, DialPolicy, Forward, Listeners};
 use crate::hello::{Ask, Hello, PeerLog, SessionRole};
 use crate::metrics::Metrics;
 use crate::mux::Mux;
-use crate::proto::{Admitted, Bye};
+use crate::proto::{Admitted, Bye, Cause as ProtoCause};
 use crate::secure::SecureChannel;
 use crate::transport::Transport;
 
@@ -30,6 +31,8 @@ pub struct SessionConfig {
     /// The `forwards` listeners, shared by every clone of this config: one
     /// set per process, across its sessions.
     pub listeners: Arc<Listeners>,
+    /// The process's graceful stop, shared by every clone of this config.
+    pub shutdown: Shutdown,
     /// Client only: the kind of session this client asks for.
     pub role: SessionRole,
     /// Client only: names this client to the server, the same across its
@@ -56,6 +59,7 @@ impl SessionConfig {
             peer_log: Arc::default(),
             events: Arc::default(),
             listeners: Arc::default(),
+            shutdown: Shutdown::default(),
             role: SessionRole::Main,
             instance: uuid::Uuid::new_v4().simple().to_string(),
         }
@@ -74,6 +78,81 @@ impl SessionConfig {
 pub enum Role {
     Initiator,
     Responder,
+}
+
+/// A process's graceful stop: begun once, by SIGTERM or SIGINT. Every
+/// session running then drains, says why to its peer and ends.
+#[derive(Clone)]
+pub struct Shutdown(Arc<Stopping>);
+
+struct Stopping {
+    begun: watch::Sender<bool>,
+    /// Sessions that have not ended yet.
+    running: watch::Sender<usize>,
+}
+
+impl Default for Shutdown {
+    fn default() -> Shutdown {
+        Shutdown(Arc::new(Stopping {
+            begun: watch::Sender::new(false),
+            running: watch::Sender::new(0),
+        }))
+    }
+}
+
+impl Shutdown {
+    /// A shutdown begun by the first SIGTERM or SIGINT this process gets.
+    pub fn on_signals() -> Result<Shutdown> {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut term = signal(SignalKind::terminate()).context("listen for SIGTERM")?;
+        let mut int = signal(SignalKind::interrupt()).context("listen for SIGINT")?;
+        let shutdown = Shutdown::default();
+        let begin = shutdown.clone();
+        tokio::spawn(async move {
+            let name = tokio::select! {
+                _ = term.recv() => "SIGTERM",
+                _ = int.recv() => "SIGINT",
+            };
+            tracing::info!("culvert: {name}: shutting down");
+            begin.begin();
+        });
+        Ok(shutdown)
+    }
+
+    pub fn begin(&self) {
+        self.0.begun.send_replace(true);
+    }
+
+    pub fn is_begun(&self) -> bool {
+        *self.0.begun.borrow()
+    }
+
+    /// Resolves once the shutdown has begun.
+    pub async fn begun(&self) {
+        let mut begun = self.0.begun.subscribe();
+        let _ = begun.wait_for(|b| *b).await;
+    }
+
+    /// Counts a session as running until the guard drops.
+    pub fn running(&self) -> Running {
+        self.0.running.send_modify(|n| *n += 1);
+        Running(self.clone())
+    }
+
+    /// Resolves once no session is running.
+    pub async fn finished(&self) {
+        let mut running = self.0.running.subscribe();
+        let _ = running.wait_for(|n| *n == 0).await;
+    }
+}
+
+/// See [`Shutdown::running`].
+pub struct Running(Shutdown);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0 .0.running.send_modify(|n| *n -= 1);
+    }
 }
 
 /// The peer did not finish the Noise handshake in time.
@@ -278,8 +357,54 @@ pub async fn run(
     role: SessionRole,
     stop: impl Future<Output = ()>,
 ) -> Result<()> {
+    let _running = cfg.shutdown.running();
+    let mut shutting_down = false;
+    let stop = async {
+        tokio::select! {
+            () = stop => {}
+            () = cfg.shutdown.begun() => shutting_down = true,
+        }
+    };
     let res = forward(&session, cfg, role, stop).await;
+    if shutting_down {
+        shut_down(session, cfg).await;
+        return Ok(());
+    }
     end(session, res, None)
+}
+
+/// End `session` as this process stops: the listeners close (unlinking
+/// their unix paths), streams still open get `session.shutdown_drain_ms` to
+/// finish while new ones from the peer are refused, then a `Bye` with cause
+/// [`ProtoCause::Shutdown`] goes out behind everything queued, within
+/// `session.shutdown_flush_ms`, and `session_down` says `shutdown`. Returns
+/// what the peer was told.
+pub async fn shut_down(session: Session, cfg: &SessionConfig) -> Bye {
+    cfg.listeners.release().await;
+    let bye = Bye {
+        cause: ProtoCause::Shutdown,
+        reason: format!(
+            "the {} is shutting down",
+            match session.scope().side() {
+                Side::Server => "server",
+                Side::Client => "client",
+            }
+        ),
+    };
+    let mux = &session.mux;
+    let refuse_new = async {
+        while let Some((_, stream)) = mux.accept().await {
+            stream.refuse(format!("{}: {}", Cause::Shutdown, bye.reason));
+        }
+    };
+    tokio::select! {
+        _ = tokio::time::timeout(ms(cfg.tuning.session.shutdown_drain_ms), mux.idle()) => {}
+        () = refuse_new => {}
+    }
+    mux.finish(session.peer.admission().then(|| bye.clone()));
+    let _ = tokio::time::timeout(ms(cfg.tuning.session.shutdown_flush_ms), mux.flushed()).await;
+    let _ = end(session, Ok(()), Some(bye.clone()));
+    bye
 }
 
 /// [`run`] without taking the mux down: on return the session no longer

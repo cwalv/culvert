@@ -58,19 +58,17 @@ use super::{ChannelSink, ChannelSource, Owner, Transport, TransportSink, Transpo
 use crate::config::{ms, Config, TransportConfig, WsConfig};
 
 /// Runs a socket's writer and reader until both finish, or until
-/// `close_grace` after `released` fires, then drops the socket. `flushed`
-/// fires once the writer is done.
+/// `close_grace` after `released` fires, then drops the socket and
+/// `_flushed`. Both finish once the peer has answered the writer's Close,
+/// so every byte written before it was read: a socket closed with unread
+/// input would be reset, losing what it had not sent yet.
 async fn run_socket(
     writing: impl Future<Output = ()>,
     reading: impl Future<Output = ()>,
     released: oneshot::Receiver<()>,
     close_grace: Duration,
-    flushed: oneshot::Sender<()>,
+    _flushed: oneshot::Sender<()>,
 ) {
-    let writing = async {
-        writing.await;
-        let _ = flushed.send(());
-    };
     let cutoff = async {
         let _ = released.await;
         tokio::time::sleep(close_grace).await;
@@ -81,8 +79,10 @@ async fn run_socket(
     }
 }
 
-/// Forwards inbound binary frames upward until the socket ends or the
-/// transport handle is gone. Other frame types are not transport messages.
+/// Forwards inbound binary frames upward until the socket ends. Once the
+/// transport handle is gone it reads on and discards until the peer closes,
+/// so the socket is not closed with unread input, which would reset it.
+/// Other frame types are not transport messages.
 async fn read_frames<S, M, E>(
     mut read: S,
     deliver_tx: mpsc::Sender<Vec<u8>>,
@@ -93,19 +93,20 @@ async fn read_frames<S, M, E>(
     loop {
         let msg = tokio::select! {
             msg = read.next() => msg,
-            () = deliver_tx.closed() => return,
+            () = deliver_tx.closed() => break,
         };
         match msg {
             Some(Ok(msg)) => {
                 if let Some(bytes) = binary(msg) {
                     if deliver_tx.send(bytes).await.is_err() {
-                        return;
+                        break;
                     }
                 }
             }
             Some(Err(_)) | None => return,
         }
     }
+    while let Some(Ok(_)) = read.next().await {}
 }
 
 /// A type-erased async byte stream: either a bare TCP socket (`ws://`, tests

@@ -19,13 +19,15 @@ use crate::forward::{DialPolicy, Forward};
 use crate::hello::{Ask, SessionRole};
 use crate::mux::Mux;
 use crate::proto::{Admitted, Bye, Cause as ProtoCause};
-use crate::session::{self, Role, SessionConfig, Throttle};
+use crate::session::{self, Role, SessionConfig, Shutdown, Throttle};
 use crate::transport::http::{transport_router, ServerTransport};
 use crate::transport::ws::{ws_router, WsServerTransport};
 use crate::transport::Transport;
 use crate::{hello, keys};
 
-pub async fn run(args: ServeArgs) -> Result<()> {
+/// Serve until `shutdown` begins, then end every session (see
+/// [`session::shut_down`]) and return.
+pub async fn run(args: ServeArgs, shutdown: Shutdown) -> Result<()> {
     // Validate config, keys and forwards up front so misconfiguration fails fast.
     let tuning = Config::load(args.config.as_deref())?;
     let our_key = keys::load_secret(&args.our_key)?;
@@ -42,9 +44,12 @@ pub async fn run(args: ServeArgs) -> Result<()> {
     let telemetry = tuning.telemetry.clone();
     let otlp = tuning.events.otlp.clone();
     let link = tuning.transport.clone();
-    let cfg = SessionConfig::new(our_key, peer_pub, forwards.clone(), policy.clone(), tuning);
+    let mut cfg = SessionConfig::new(our_key, peer_pub, forwards.clone(), policy.clone(), tuning);
+    cfg.shutdown = shutdown.clone();
     let metrics = cfg.metrics.clone();
     let events = cfg.events.clone();
+    let listeners = cfg.listeners.clone();
+    let stopping = cfg.tuning.session.clone();
     let app = router(&base, cfg);
 
     let listener = TcpListener::bind(&args.listen)
@@ -71,6 +76,16 @@ pub async fn run(args: ServeArgs) -> Result<()> {
         tokio::select! {
             r = listen(listener, app, &link) => r.context("axum serve"),
             never = metrics.log_periodically(&telemetry) => match never {},
+            () = shutdown.begun() => {
+                // Each session bounds its own drain and flush; this bounds a
+                // session still in its handshake.
+                let bound = ms(stopping.shutdown_drain_ms + 2 * stopping.shutdown_flush_ms);
+                if tokio::time::timeout(bound, shutdown.finished()).await.is_err() {
+                    tracing::warn!("culvert serve: sessions still running after {bound:?}; exiting");
+                }
+                listeners.release().await;
+                Ok(())
+            }
         }
     };
     events.exporting(&otlp, work).await
@@ -198,6 +213,7 @@ fn judge(
 /// One client session; runs identically whether the transport underneath is
 /// `/poll`+`/push` or `/ws`.
 async fn handle_session(t: Box<dyn Transport>, cfg: &SessionConfig, slot: &Slot) {
+    let _running = cfg.shutdown.running();
     let from = t.remote().unwrap_or("an unknown address").to_string();
     let transport = t.name();
     let mut session = match session::open(t, cfg, Role::Responder).await {
@@ -292,8 +308,25 @@ async fn handle_session(t: Box<dyn Transport>, cfg: &SessionConfig, slot: &Slot)
     tracing::info!(session = %id, transport, "session from {from} established");
     let up = Instant::now();
     let mut ended_by = None;
-    let stop = async { ended_by = end_rx.await.ok() };
+    let mut shutting_down = false;
+    let stop = async {
+        tokio::select! {
+            ended = end_rx => ended_by = ended.ok(),
+            () = cfg.shutdown.begun() => shutting_down = true,
+        }
+    };
     let res = session::forward(&session, cfg, SessionRole::Main, stop).await;
+    if shutting_down {
+        let bye = session::shut_down(session, cfg).await;
+        log_end(
+            &format!("session from {from}"),
+            &id,
+            transport,
+            up,
+            Err(bye.into()),
+        );
+        return;
+    }
     if let (Some(bye), true) = (&ended_by, admission) {
         say_bye(&mux, bye.clone(), cfg).await;
     }

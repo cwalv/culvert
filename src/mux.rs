@@ -185,6 +185,8 @@ fn write_failed(refusal: &OnceLock<Refused>) -> io::Error {
 /// reads error after draining what already arrived, writes error.
 struct Table {
     streams: HashMap<StreamId, StreamHandle>,
+    /// How many streams are open, for [`Mux::idle`].
+    open: watch::Sender<usize>,
     down: watch::Sender<bool>,
     send_window: usize,
     send_queue: usize,
@@ -194,8 +196,6 @@ struct Table {
     bye: Option<Bye>,
     /// Why the mux went down, first cause only.
     why: Option<Down>,
-    /// [`Mux::finish`] was called: the transport ending is this side's doing.
-    finishing: bool,
 }
 
 impl Table {
@@ -203,6 +203,7 @@ impl Table {
         let send_window = peer.window.unwrap_or(cfg.unadvertised_window_bytes);
         Arc::new(StdMutex::new(Table {
             streams: HashMap::new(),
+            open: watch::Sender::new(0),
             down: watch::Sender::new(false),
             send_window: send_window as usize,
             send_queue: cfg.send_queue_bytes.max(cfg.max_chunk_bytes) as usize,
@@ -213,7 +214,6 @@ impl Table {
             admitted: watch::Sender::new(None),
             bye: None,
             why: None,
-            finishing: false,
         }))
     }
 
@@ -232,6 +232,7 @@ impl Table {
             handle.fail();
         }
         self.streams.insert(id, handle);
+        self.open.send_replace(self.streams.len());
         Registered {
             send_credit,
             send_queue: Arc::new(Semaphore::new(self.send_queue)),
@@ -394,7 +395,10 @@ impl Stream {
 impl Drop for Stream {
     fn drop(&mut self) {
         self.send_close(None);
-        self.table.lock().unwrap().streams.remove(&self.id);
+        let mut table = self.table.lock().unwrap();
+        table.streams.remove(&self.id);
+        let open = table.streams.len();
+        table.open.send_replace(open);
     }
 }
 
@@ -522,6 +526,8 @@ pub struct Mux {
     table: SharedTable,
     accept_rx: AsyncMutex<mpsc::UnboundedReceiver<(String, Stream)>>,
     driver: JoinHandle<()>,
+    /// Closed once the driver has ended, a finish flushed.
+    driven: watch::Receiver<()>,
     max_chunk: usize,
     gauges: Arc<Gauges>,
 }
@@ -543,7 +549,9 @@ impl Mux {
         let (accept_tx, accept_rx) = mpsc::unbounded_channel();
         let table = Table::shared(&cfg, peer);
         let gauges = Arc::new(Gauges::new());
+        let (driving, driven) = watch::channel(());
         let driver = tokio::spawn(drive(
+            driving,
             secure,
             write_rx,
             write_tx.clone(),
@@ -563,6 +571,7 @@ impl Mux {
             table,
             accept_rx: AsyncMutex::new(accept_rx),
             driver,
+            driven,
             max_chunk,
             gauges,
         }
@@ -601,10 +610,10 @@ impl Mux {
 
     /// End the session from this side: `bye`, if the peer takes part in
     /// admission, else a `Ping`, goes out behind every frame already queued,
-    /// the transport flushes, and then the mux goes down ([`Mux::closed`]).
-    /// Frames queued after this are never sent.
+    /// and the mux goes down ([`Mux::closed`]); the transport then flushes
+    /// ([`Mux::flushed`]) unless [`Mux::close`] cuts it short. Frames queued
+    /// after this are never sent.
     pub fn finish(&self, bye: Option<Bye>) {
-        self.table.lock().unwrap().finishing = true;
         let _ = self.write_tx.send(Outgoing {
             frame: bye.map_or(Frame::Ping, Frame::Bye),
             _queued: None,
@@ -627,6 +636,12 @@ impl Mux {
         }
     }
 
+    /// Resolves once no stream is open.
+    pub async fn idle(&self) {
+        let mut open = self.table.lock().unwrap().open.subscribe();
+        let _ = open.wait_for(|n| *n == 0).await;
+    }
+
     /// Why the peer ended the session, if it said.
     pub fn bye(&self) -> Option<Bye> {
         self.table.lock().unwrap().bye.clone()
@@ -646,7 +661,15 @@ impl Mux {
         }
     }
 
-    /// Take the mux down now.
+    /// Resolves once the mux is down and, after a [`Mux::finish`], the
+    /// transport has put everything sent on the network: what a process
+    /// waits for before it exits.
+    pub async fn flushed(&self) {
+        let mut driven = self.driven.clone();
+        while driven.changed().await.is_ok() {}
+    }
+
+    /// Take the mux down now, dropping whatever is still queued.
     pub fn close(&self) {
         self.driver.abort();
         self.table.lock().unwrap().fail_all(Down::Closed);
@@ -757,6 +780,7 @@ struct Pinging {
 /// ends first takes the mux down.
 #[allow(clippy::too_many_arguments)]
 async fn drive(
+    _driving: watch::Sender<()>,
     secure: SecureChannel,
     write_rx: mpsc::UnboundedReceiver<Outgoing>,
     write_tx: WriteTx,
@@ -767,28 +791,29 @@ async fn drive(
     max_chunk: usize,
     gauges: Arc<Gauges>,
 ) {
-    let (writer, reader) = secure.into_split();
+    let (mut writer, reader) = secure.into_split();
     let down = tokio::select! {
-        down = write_loop(writer, write_rx, &gauges) => down,
+        down = write_loop(&mut writer, write_rx, &gauges) => down,
         down = read_loop(reader, &table, &accept_tx, &write_tx, deadline, max_chunk, &gauges) => down,
         down = ping_loop(&write_tx, pinging, &gauges) => down,
-    };
-    // Flushing a finish can end the transport under the reader.
-    let down = match down {
-        Down::PeerClosed if table.lock().unwrap().finishing => Down::SaidBye,
-        down => down,
     };
     match &down {
         Down::SaidBye | Down::PeerBye => tracing::debug!("mux down: {down}"),
         _ => tracing::info!("mux down: {down}"),
     }
+    let finished = down == Down::SaidBye;
     table.lock().unwrap().fail_all(down);
+    if finished {
+        if let Err(e) = writer.close().await {
+            tracing::debug!("flushing the finished session failed: {e:#}");
+        }
+    }
 }
 
 /// Drains the outgoing frame queue onto the wire, one `Frame` per Noise
 /// message. Being the sole writer, it can never interleave partial frames.
 async fn write_loop(
-    mut writer: SecureWriter,
+    writer: &mut SecureWriter,
     mut write_rx: mpsc::UnboundedReceiver<Outgoing>,
     gauges: &Gauges,
 ) -> Down {
@@ -800,9 +825,6 @@ async fn write_loop(
             gauges.sent.fetch_add(bytes.len() as u64, Ordering::Relaxed);
         }
         if out.last {
-            if let Err(e) = writer.close().await {
-                return Down::failed("flush", &e);
-            }
             return Down::SaidBye;
         }
     }
