@@ -8,7 +8,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 
 use crate::metrics;
-use crate::mux::Mux;
+use crate::mux::{Mux, Stream};
 
 /// A forwardable endpoint: a Unix-domain socket path or a TCP host:port.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -208,17 +208,18 @@ async fn accept_loop(
     stat: &'static metrics::ForwardStat,
 ) {
     loop {
-        let mut sock = match listener.accept().await {
+        let sock = match listener.accept().await {
             Ok(sock) => sock,
             Err(e) => {
                 tracing::warn!("forward listener accept failed: {e:#}");
                 continue;
             }
         };
-        let mut stream = mux.open(dial_spec.clone()).await;
+        let stream = mux.open(dial_spec.clone()).await;
         stat.on_open();
+        let down = mux.closed();
         tokio::spawn(async move {
-            match tokio::io::copy_bidirectional(&mut sock, &mut stream).await {
+            match relay(sock, stream, down).await {
                 Ok((to_peer, from_peer)) => stat.on_close(to_peer, from_peer),
                 Err(e) => {
                     tracing::debug!("forward relay ended: {e:#}");
@@ -246,6 +247,7 @@ pub async fn run_accept_side(mux: Arc<Mux>, policy: Arc<DialPolicy>) -> Result<(
     spawn_telemetry_logger();
     while let Some((dial_spec, mut stream)) = mux.accept().await {
         let policy = policy.clone();
+        let down = mux.closed();
         tokio::spawn(async move {
             if let Some(real) = dial_spec.strip_prefix("probe:") {
                 let status = match Endpoint::parse(real) {
@@ -278,7 +280,7 @@ pub async fn run_accept_side(mux: Arc<Mux>, policy: Arc<DialPolicy>) -> Result<(
                 return;
             }
             let stat = metrics::registry().forward(&dial_spec);
-            let mut sock = match dial(&ep).await {
+            let sock = match dial(&ep).await {
                 Ok(sock) => sock,
                 Err(e) => {
                     let reason = classify_dial_error(&e);
@@ -287,12 +289,25 @@ pub async fn run_accept_side(mux: Arc<Mux>, policy: Arc<DialPolicy>) -> Result<(
                     return;
                 }
             };
-            if let Err(e) = tokio::io::copy_bidirectional(&mut sock, &mut stream).await {
+            if let Err(e) = relay(sock, stream, down).await {
                 tracing::debug!("forward relay ended: {e:#}");
             }
         });
     }
     Ok(())
+}
+
+/// Copies both ways until both directions finish or the mux goes down; either
+/// way the local socket is dropped on return.
+async fn relay(
+    mut sock: Box<dyn Socket>,
+    mut stream: Stream,
+    down: impl Future<Output = ()>,
+) -> std::io::Result<(u64, u64)> {
+    tokio::select! {
+        copied = tokio::io::copy_bidirectional(&mut sock, &mut stream) => copied,
+        () = down => Err(std::io::Error::new(std::io::ErrorKind::ConnectionAborted, "tunnel down")),
+    }
 }
 
 fn env_secs(key: &str, default: u64) -> u64 {

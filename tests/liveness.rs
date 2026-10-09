@@ -381,6 +381,53 @@ async fn link_drop_closes_forwarded_sockets_on_both_sides() {
     .expect("test timed out");
 }
 
+/// The far service says its piece and closes; the local app reads to EOF but
+/// keeps its socket. A drop must still close that socket, so the app's next
+/// write fails instead of vanishing.
+#[tokio::test]
+async fn link_drop_closes_a_half_closed_forward() {
+    timeout(TEST_TIMEOUT, async {
+        let fx = Fixture::new("half-closed");
+        let bye = fx.path("bye.sock");
+        let local = fx.path("local.sock");
+        let service = UnixListener::bind(&bye).unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = service.accept().await {
+                let _ = sock.write_all(b"bye").await;
+            }
+        });
+
+        let server = spawn_server(fx.server_cfg(vec![], &[&bye])).await;
+        let relay = Relay::start(server).await;
+        let client = spawn_client(
+            relay.url(),
+            Kind::Ws,
+            fx.client_cfg(vec![unix_forward(&local, &bye)], &[]),
+        );
+
+        let mut sock = connect_unix(&local).await;
+        let mut got = Vec::new();
+        timeout(BOUND, sock.read_to_end(&mut got))
+            .await
+            .expect("service reply")
+            .unwrap();
+        assert_eq!(got, b"bye");
+
+        relay.cut();
+        assert!(
+            timeout(BOUND, client).await.is_ok(),
+            "client session outlived its link"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            sock.write_all(b"late").await.is_err(),
+            "first write after the drop was silently accepted"
+        );
+    })
+    .await
+    .expect("test timed out");
+}
+
 // ---------------------------------------------------------------------------
 // 2. Dead-peer detection
 // ---------------------------------------------------------------------------

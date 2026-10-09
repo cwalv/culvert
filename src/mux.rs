@@ -30,7 +30,7 @@ use std::task::{ready, Context as TaskContext, Poll};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::{mpsc, Mutex as AsyncMutex, Semaphore};
+use tokio::sync::{mpsc, watch, Mutex as AsyncMutex, Semaphore};
 use tokio::task::JoinHandle;
 
 use crate::proto::{Frame, StreamId, INITIAL_CREDIT, MAX_CHUNK};
@@ -91,10 +91,18 @@ impl StreamHandle {
 
 /// The routing table. Once `down`, every present and future stream is failed:
 /// reads error after draining what already arrived, writes error.
-#[derive(Default)]
 struct Table {
     streams: HashMap<StreamId, StreamHandle>,
-    down: bool,
+    down: watch::Sender<bool>,
+}
+
+impl Default for Table {
+    fn default() -> Self {
+        Table {
+            streams: HashMap::new(),
+            down: watch::Sender::new(false),
+        }
+    }
 }
 
 type SharedTable = Arc<StdMutex<Table>>;
@@ -107,7 +115,7 @@ impl Table {
             inbound_tx: Some(inbound_tx),
             send_credit: send_credit.clone(),
         };
-        if self.down {
+        if *self.down.borrow() {
             handle.fail();
         }
         self.streams.insert(id, handle);
@@ -115,7 +123,7 @@ impl Table {
     }
 
     fn fail_all(&mut self) {
-        self.down = true;
+        self.down.send_replace(true);
         for handle in self.streams.values_mut() {
             handle.fail();
         }
@@ -325,7 +333,16 @@ impl Mux {
     }
 
     pub fn is_down(&self) -> bool {
-        self.table.lock().unwrap().down
+        *self.table.lock().unwrap().down.borrow()
+    }
+
+    /// Resolves once the mux is down. Independent of any stream, so a relay
+    /// can drop its local socket even while it is only waiting to read it.
+    pub fn closed(&self) -> impl Future<Output = ()> + Send + 'static {
+        let mut down = self.table.lock().unwrap().down.subscribe();
+        async move {
+            let _ = down.wait_for(|down| *down).await;
+        }
     }
 }
 
@@ -404,7 +421,7 @@ async fn read_loop(
         };
         match frame {
             Frame::Open { id, dial } => {
-                if table.lock().unwrap().down {
+                if *table.lock().unwrap().down.borrow() {
                     return "closed".into();
                 }
                 let stream = Stream::new(id, write_tx.clone(), table.clone());
@@ -805,6 +822,9 @@ mod tests {
 
         server_mux.close();
 
+        tokio::time::timeout(Duration::from_secs(5), client_mux.closed())
+            .await
+            .expect("closed() must resolve once the mux is down");
         expect_failed(&mut server_stream).await;
         expect_failed(&mut client_stream).await;
         expect_failed(&mut client_mux.open("after").await).await;
