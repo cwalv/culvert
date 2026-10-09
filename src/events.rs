@@ -705,6 +705,33 @@ mod tests {
     }
 
     #[test]
+    fn every_way_down_has_its_cause() {
+        use crate::transport::LinkEnd;
+        for (down, cause) in [
+            (Down::PeerClosed, Cause::PeerClosed),
+            (
+                Down::PeerSilent(Duration::from_secs(12)),
+                Cause::PingTimeout,
+            ),
+            (Down::Decrypt("x".into()), Cause::DecryptError),
+            (Down::Transport("x".into()), Cause::TransportError),
+            (Down::Link(LinkEnd::SessionGone), Cause::SessionGone),
+            (Down::Link(LinkEnd::Expired), Cause::SessionExpired),
+            (Down::Link(LinkEnd::Overflow), Cause::ResendOverflow),
+            (Down::Closed, Cause::Closed),
+        ] {
+            assert_eq!(Cause::of_down(&down), cause);
+            let e = anyhow::Error::new(down).context("outer");
+            assert_eq!(Cause::of_error(&e, Cause::HandshakeFailed), cause);
+        }
+        let other = anyhow::anyhow!("something else");
+        assert_eq!(
+            Cause::of_error(&other, Cause::ForwardFailed),
+            Cause::ForwardFailed
+        );
+    }
+
+    #[test]
     fn otlp_records_carry_the_set_fields_as_typed_attributes() {
         let mut e = Event::new(Side::Server, Kind::SessionDown);
         e.cause = Some(Cause::PingTimeout);

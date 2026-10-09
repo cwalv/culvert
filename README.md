@@ -140,6 +140,46 @@ no window, may have to queue per stream. Change those on both ends
 together. An older binary refuses `--config`; add the flag
 only with a binary that has it.
 
+## Events and telemetry
+
+Each side writes one JSON object per line to stderr (the journal under
+systemd) at every transition: `session_up`, `session_down`, `forward_bound`,
+`forward_unbound`, `stream_open` and `stream_closed`. Every line has the same
+fields, null where one does not apply:
+
+```json
+{"ts":"2026-10-09T09:12:38.308Z","schema":"culvert.event.v1","side":"client",
+ "event":"session_down","session":"d4b4c1dc30673337","instance":"ed94a5...",
+ "role":"main","peer_key":"w/7/fJrJHqoJPu7k","peer_addr":"https://culvert.cwa.lv/",
+ "transport":"ws","build":"7cdc42a30cf2","protocol":1,"peer_build":"7cdc42a30cf2",
+ "peer_protocol":1,"cause":"peer_closed","reason":"transport closed","listen":null,
+ "forward":null,"stream":null,"bytes_out":5,"bytes_in":5,"duration_ms":1326,"rtt_ms":1.673}
+```
+
+`session` is the same on both ends (the start of the Noise handshake hash),
+`peer_key` is the start of the peer's `.pub` file, and `peer_addr` is where
+the client connected from (`X-Forwarded-For` first) on the server and the
+URL dialed on the client. A session's end, or a stream's failure, carries a
+`cause`: `peer_closed`, `ping_timeout`, `decrypt_error`, `transport_error`,
+`session_gone` (an sse resume the server no longer holds: it restarted),
+`session_expired`, `resend_overflow`, `refused`, `taken_over`, `superseded`,
+`handshake_timeout`, `handshake_failed`, `protocol_mismatch`, `no_verdict`,
+`setup_failed`, `forward_failed`, `closed`, `stopped`; for streams
+`tunnel_down`, `io_error`, `dial_failed`, `not_allowed`, `bad_spec`. Every
+refused attempt is an event, though the log line about refusals is
+throttled. Forwarded connections the probe opens emit none.
+
+With `[events.otlp] endpoint = "http://127.0.0.1:4318/v1/logs"` the same
+events also go as OTLP/HTTP JSON log records to that collector, batched, and
+dropped (and counted) rather than queued without bound when it is slow or
+down. The export never uses `http_proxy`/`https_proxy`.
+
+The human log lines on stdout say when a session opens and closes, with its
+transport, peer address, session, duration and cause. The once-a-minute
+`telemetry:` line per forward ends with `rtt_ms=`, the main session's latest
+ping round trip (`none` until one is measured, and toward a peer from before
+it).
+
 ## Development
 
 ```sh

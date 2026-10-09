@@ -284,7 +284,10 @@ Baseline at 211caf6 (24-core host, 5 reps), the numbers a change should move:
    forwarder can `tokio::io::copy_bidirectional`.
 
    **Liveness** (`config::MuxConfig`): each side sends `Ping` every 4 s and says
-   so in its Noise handshake payload (the liveness bit of `hello::Hello`). A
+   so in its Noise handshake payload (the liveness bit of `hello::Hello`);
+   toward a peer whose record carries `pong` the ping is a `TimedPing`,
+   answered with a `Pong`, and the latest round trip is the session's
+   `rtt_ms` (in `session_down` and the telemetry line). A
    mux whose peer set it declares the peer dead after 12 s with no inbound
    frame, counting from the handshake. Builds before liveness send an empty
    payload and ignore ours, so they are never timed out and never time us
@@ -306,10 +309,10 @@ Baseline at 211caf6 (24-core host, 5 reps), the numbers a change should move:
 (msg2 from the responder, msg3 from the initiator, read only from an
 authenticated peer) is a capability byte (bit 0: liveness) followed by a
 JSON record `{protocol, build, transport, window, admission, role,
-instance, take_over}` (`window`, the sender's per-stream receive window, is
+instance, take_over, pong}` (`window`, the sender's per-stream receive window, is
 absent from builds before it; `admission` says the sender takes part in
 admission; `role` (main/side, absent = main), `instance` and `take_over`
-come from clients only). Readers ignore fields they do
+come from clients only; `pong` says the sender answers a `TimedPing`). Readers ignore fields they do
 not know, so a later change adds a field (with a default) without a
 protocol bump; anything an older reader would misread is a `hello::PROTOCOL` bump.
 A reader compares `protocol` before it reads the rest of the record, so
@@ -338,8 +341,28 @@ upgrades and is bounded by the handshake deadline alone.
 **Session** (`src/session.rs`) ties layers 2-4 together identically on both
 ends: `establish` runs the Noise handshake under a 10 s deadline
 (`session.handshake_timeout_ms`), checks the peer's protocol and starts the
-mux; `run` forwards both ways until the mux goes down or a stop
-signal fires, then closes the mux so stray relays fail too.
+mux, returning a `Session` (its mux, the peer's hello and its lifecycle
+events); `run` forwards both ways until the mux goes down or a stop
+signal fires, then closes the mux so stray relays fail too, and returns an
+error saying why for every end but the stop (the peer's `Bye`, the mux's
+`Down`, or the forwarder's failure).
+
+**Lifecycle events** (`src/events.rs`). Every session attempt emits
+`session_up` once admitted and exactly one `session_down` (a `Lifecycle`
+dropped unended emits `stopped`); forward listeners emit `forward_bound` /
+`forward_unbound`, forwarded streams `stream_open` / `stream_closed` with
+the bytes they moved. Each is one JSON line on stderr (`eprint!`, so tests
+capture it), every field always present, schema `culvert.event.v1`; with
+`events.otlp.endpoint` set, `Events::export` (run beside the telemetry
+logger in `serve::run` / `connect::run`) POSTs them as OTLP/HTTP JSON log
+records through a bounded queue that drops rather than waits. A session's
+cause is typed where it arises: `mux::Down` (peer closed, silent, decrypt,
+transport), `transport::LinkEnd` (the reliable pumps record session gone,
+expired, overflow in a slot the channel halves report), `proto::Bye`,
+`session::{HandshakeTimeout, NoVerdict}`, `hello::ProtocolMismatch`;
+`events::Cause::of_error` walks an error's chain for them. Tests subscribe
+with `SessionConfig.events.subscribe()` and await events (`tests/events.rs`,
+one per cause; `tests/otlp*.rs` against a mock collector).
 
 **Admission** (`serve.rs`). Every authenticated session is the one pinned
 peer, and the server keeps one **main** session for it, which alone binds
@@ -502,6 +525,13 @@ that installs a binary that has it; on a rollback take it out, and the
 `session.take_over`, `session.refusal_log_interval_ms` and
 `reconnect.bumped_backoff_ms` keys, which older builds reject in a config
 file.
+
+**Events.** Every build from the lifecycle events on writes JSON event
+lines to stderr beside the stdout log; a line reader of the journal that
+wants only the old lines should match them as before (`telemetry:` and so
+on), not take every line. The per-forward `telemetry:` line gained a last
+field, `rtt_ms=`, after `forward=`. `[events.otlp]` keys are rejected by
+older builds in a config file: take them out on a rollback.
 
 **`--config`** exists only from this build on; an older binary exits with
 "unexpected argument '--config'". Add it to a unit in the same change that
