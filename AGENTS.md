@@ -147,8 +147,8 @@ every measurement is a JSON line in `<out>/rows.jsonl`
 deadline (`--req-timeout-ms`, 30 s); a failed cell is reported and its tunnel
 restarted, so a wedge never hangs the run. `--rtt-ms` puts a fault proxy with
 half that delay each way between connect and serve. The default run takes
-about 5 minutes; with `--rtt-ms`, pick small `--sizes` (sse runs at
-~0.2 MB/s at 40 ms).
+about 5 minutes; with `--rtt-ms`, pick small `--sizes` (sse moves up at
+~2.5 MB/s at 40 ms).
 
 `cargo test` covers the harness: `tests/bench_harness.rs` (no libtest
 harness, since the harness re-executes the binary it runs in) includes the
@@ -170,6 +170,14 @@ queue (against 9c06f17, same runs): 100 MB over ws 306-309 -> 445-492 MB/s,
 sse within its run-to-run range (fwd 285 -> 274, 16 parallel 309 -> 296).
 `forward.copy_buffer_bytes` 64 KiB against tokio's 8 KiB: 16 parallel over
 ws 662 against 577-582 MB/s, at 0.70-0.74 against 0.79-0.83 CPU-s per 100 MB.
+sse taking a `/push` 503 as backpressure, inbound segments first on the
+server, batched `/push` bodies and its window at 2 MiB (against 6f7cc37,
+interleaved, release): 16 parallel 10 MB GETs over sse with a 2 MiB window
+pass 5 of 5 (both ends declared the other silent in 3 of 3 before); 16
+parallel up 179-188 -> 443-466 MB/s, down 303-310 -> 296-297; 100 MB up
+189 -> 485 MB/s, down 307 -> 299; at 40 ms RTT a 10 MB GET over sse
+2.9 -> 23 MB/s down, 0.3 -> 2.6 MB/s up (a 128 KiB body per round trip).
+serve's peak RSS under 16 parallel grows with the window, 36 -> 73 MB.
 
 Baseline at 211caf6 (24-core host, 5 reps), the numbers a change should move:
 - **ws Nagle stall**: 200 B echo p50 82 ms over ws (sse 0.42 ms, chisel
@@ -233,10 +241,20 @@ Baseline at 211caf6 (24-core host, 5 reps), the numbers a change should move:
    The client (`HttpDialer`) re-`GET`s `/poll?sid&ack=<last_delivered>` with
    capped-exponential backoff (100 ms → 5 s) keeping the same `sid`, and keeps
    one POST in flight beside the SSE read so an upload never stalls the down
-   stream; the server
+   stream. A server names on its `/poll` response (`culvert-push-batch`) the
+   most bytes one `/push` body may carry, segments back to back; toward it
+   the client posts everything queued behind the previous POST in one body,
+   up to that and its own `transport.max_message_bytes` (toward a server
+   without the header, one segment per body, as every build before read
+   only the first). A `/push` answered `503` (the session's inbound queue is
+   full) is posted again on the same link after `transport.sse.push_retry_ms`;
+   any other failure redials. The client reads one sse event of at most
+   the base64 of a `transport.max_message_bytes` message: a longer one, even
+   before the server is authenticated, ends the transport (`Oversized`). The server
    (`SessionRegistry`) keeps each session — its `SecureChannel` + `Mux` +
    forwarder + resend buffer — alive across `/poll` requests, re-attaching the
-   SSE sink by `sid`, handing segments to it only as it has room (a stalled
+   SSE sink by `sid`, taking inbound segments before it hands more down, and
+   handing segments to the sink only as it has room (a stalled
    down stream never blocks inbound segments or teardown), and expiring an
    idle session only after a grace period
    (`reliable.session_grace_ms` = 30 s) with no reconnect (the mux deadline below
@@ -261,8 +279,7 @@ Baseline at 211caf6 (24-core host, 5 reps), the numbers a change should move:
    **Credit-based backpressure is required**: each side advertises its
    per-stream receive window in its handshake record (`window`:
    `mux.receive_window_bytes` = 2 MiB over ws, `transport.sse.receive_window_bytes`
-   = 256 KiB over sse, where a larger one lets parallel downloads overrun the
-   `/push` queue), and a stream's sender may only send up to the receiver's
+   = 2 MiB over sse), and a stream's sender may only send up to the receiver's
    window ahead of its credit, taking whatever credit there is at once. The
    receiver holds at most its window per stream (more fails the stream) and
    returns `Credit` once `mux.credit_batch_bytes` (48 KiB) are drained to the
@@ -378,7 +395,9 @@ both ends, or a `/push` body, else 413) and
 `transport.sse.max_unauthenticated_sessions` (32) `/poll` sessions; one
 more gets `503` until one authenticates (`Transport::authenticated`) or
 hits the handshake deadline. A ws connection holds no session until it
-upgrades and is bounded by the handshake deadline alone.
+upgrades and is bounded by the handshake deadline alone. The client in turn
+holds at most one sse event of such a message (its base64) from a server or
+a hop it has not authenticated, and one WebSocket message.
 
 **Session** (`src/session.rs`) ties layers 2-4 together identically on both
 ends: `establish` runs the Noise handshake under a 10 s deadline
@@ -461,7 +480,8 @@ when the main future returns it sends what is still held, for at most
 so dropping a session takes its tunnel down. A session's
 cause is typed where it arises: `mux::Down` (peer closed, silent, decrypt,
 transport), `transport::LinkEnd` (the reliable pumps record session gone,
-expired, overflow in a slot the channel halves report), `proto::Bye`,
+expired, overflow, an oversized sse event in a slot the channel halves
+report), `proto::Bye`,
 `session::{HandshakeTimeout, NoVerdict}`, `hello::ProtocolMismatch`;
 `events::Cause::of_error` walks an error's chain for them; a stream's
 refusal is `mux::Refused`, its cause read back from `Close.error`. Tests subscribe
@@ -482,6 +502,9 @@ is told why within `session.takeover_timeout_ms`. A side client
 reads the server's handshake payload before sending its own and stops there
 if the server lacks `admission`. The typed cause at each of
 these points is `proto::Bye { cause, reason }`, logged with a `cause` field.
+A client the server hangs up on before any verdict (it does not pin the
+client's key) ends as `peer_closed` over either transport, the reason naming
+the client's public key and the server's `--peer-pub` to check.
 A client whose server takes part in admission waits for the verdict
 (`Admitted`, or `Bye` as an error) before `run` binds anything: binding a
 unix forward unlinks the path first, so a refused newcomer on the
@@ -726,6 +749,24 @@ a process with a control socket logs one more `telemetry:` line, `forward=stdio`
 stdio streams together. The
 `[control]` keys and `forward.down_drain_ms` are rejected by older builds in
 a config file: take them out on a rollback.
+
+**SSE uploads and windows.** A server from this build on answers `/poll`
+with `culvert-push-batch` and reads a `/push` body as segments back to back;
+a client from this build on batches only toward a server that sent the
+header, so either side may be upgraded first (an older server reads only
+the first segment of a body, and never sees more than one). The sse window
+each side advertises is 2 MiB (was 256 KiB): an older client advertising
+256 KiB keeps getting that, and toward an older server (6f7cc37, which
+starves inbound segments behind a busy down stream and answers `/push` with
+`503`) a client of this build posts again on the same link instead of
+redialing; 16 parallel 10 MB GETs pass 5 of 5 over sse in both mixed
+pairings. A client from before still redials on every `503`, which a server
+of this build gives only once 64 bodies are queued. A server's memory grows
+with the window it advertises: under 16 parallel uploads serve peaked at
+73 MB (36 MB at 256 KiB). `transport.sse.push_retry_ms` is rejected by
+older builds in a config file: take it out on a rollback.
+On an sse client whose key the server does not pin, the `session_down`
+cause is now `peer_closed` (was `session_gone`).
 
 **`--config`** exists only from this build on; an older binary exits with
 "unexpected argument '--config'". Add it to a unit in the same change that

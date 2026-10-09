@@ -38,7 +38,9 @@ other procs ──▶ /tmp/x.sock      [culvert serve]      this box, behind ngi
    falls back to `sse` on failure or after `transport.setup_timeout_ms`;
    `culvert serve` runs both simultaneously, capping what an unauthenticated
    client can make it hold (one message, and `/poll` sessions awaiting a
-   handshake).
+   handshake); the client likewise holds at most one message's worth of an
+   SSE event. Over `sse` a `/push` body carries every segment queued behind
+   the previous one, toward a server that says it takes them.
    *[M2, 0.3.0]*
 2. **Secure channel** — `Noise_XK_25519_ChaChaPoly_BLAKE2s`: each side pins the
    other's static public key (mutual auth) with ephemeral forward secrecy. The
@@ -48,7 +50,7 @@ other procs ──▶ /tmp/x.sock      [culvert serve]      this box, behind ngi
    the same. *[M1 ✓]*
 3. **Mux** — per-stream `Open / Data / Credit / Close` with credit-based
    backpressure against the receive window each side advertises in its
-   handshake (2 MiB over ws, 256 KiB over sse), plus a `Ping` both ways every 4s: a peer that announced it in
+   handshake (2 MiB over either transport), plus a `Ping` both ways every 4s: a peer that announced it in
    the handshake and then falls silent for 12s is declared dead, and every
    forwarded connection is closed. *[M3]*
 4. **Forwarder** — binds listeners, maps each connection to a stream, dials the
