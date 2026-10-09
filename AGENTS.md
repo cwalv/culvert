@@ -351,18 +351,25 @@ error saying why for every end but the stop (the peer's `Bye`, the mux's
 `session_up` once admitted and exactly one `session_down` (a `Lifecycle`
 dropped unended emits `stopped`); forward listeners emit `forward_bound` /
 `forward_unbound`, forwarded streams `stream_open` / `stream_closed` with
-the bytes they moved. Each is one JSON line on stderr (`eprint!`, so tests
-capture it), every field always present, schema `culvert.event.v1`; with
-`events.otlp.endpoint` set, `Events::export` (run beside the telemetry
-logger in `serve::run` / `connect::run`) POSTs them as OTLP/HTTP JSON log
-records through a bounded queue that drops rather than waits. A session's
+the bytes they moved. Each is one JSON line on stderr, every field always
+present, schema `culvert.event.v1`; a line stderr cannot take is lost, never
+a panic (`Events::to` picks another writer: the test fixtures discard the
+lines through `stack::quiet` and read events by subscribing). With
+`events.otlp.endpoint` set, `Events::exporting` runs the main future of
+`serve::run` / `connect::run` and POSTs the events beside it as OTLP/HTTP
+JSON log records, through a bounded queue that drops rather than waits,
+retrying a failed POST with a doubling delay up to `events.otlp.retry_max_ms`;
+when the main future returns it sends what is still held, for at most
+`events.otlp.timeout_ms`. Relays hold a `mux::DownWatch`, never the `Mux`,
+so dropping a session takes its tunnel down. A session's
 cause is typed where it arises: `mux::Down` (peer closed, silent, decrypt,
 transport), `transport::LinkEnd` (the reliable pumps record session gone,
 expired, overflow in a slot the channel halves report), `proto::Bye`,
 `session::{HandshakeTimeout, NoVerdict}`, `hello::ProtocolMismatch`;
 `events::Cause::of_error` walks an error's chain for them. Tests subscribe
 with `SessionConfig.events.subscribe()` and await events (`tests/events.rs`,
-one per cause; `tests/otlp*.rs` against a mock collector).
+one per cause; `tests/otlp*.rs` against a mock collector;
+`tests/process_events.rs` runs the binary for its stderr lines and export).
 
 **Admission** (`serve.rs`). Every authenticated session is the one pinned
 peer, and the server keeps one **main** session for it, which alone binds
@@ -528,10 +535,25 @@ file.
 
 **Events.** Every build from the lifecycle events on writes JSON event
 lines to stderr beside the stdout log; a line reader of the journal that
-wants only the old lines should match them as before (`telemetry:` and so
-on), not take every line. The per-forward `telemetry:` line gained a last
-field, `rtt_ms=`, after `forward=`. `[events.otlp]` keys are rejected by
-older builds in a config file: take them out on a rollback.
+wants only the old lines should match them as before, not take every line.
+No old line changed its words or its level: each gained fields after its
+message, and the client's drop line now says why after its old text
+(`culvert connect: tunnel dropped: transport closed cause=peer_closed
+transport="ws" session=… lived_s=…`; `session ended:` and `session failed:`
+likewise). The server's `session from … ended` gained `: <why>` and the same
+fields, at INFO unless the cause points at a fault (decrypt, transport,
+overflow, forwarder). The per-forward `telemetry:` line gained a last field,
+`rtt_ms=`, after `forward=`. Muse's line exporter on the cell (it tails
+`culvert-client.log`) keeps working if it matches these lines by their words
+rather than whole; ask that it be checked before the client rollout, and,
+where the cell's unit sends stderr into that log too, that it skip the JSON
+lines (they start with `{`) or ship them as events. `[events.otlp]` keys are rejected by older builds in a
+config file: take them out on a rollback. The cell reaches chost's collector
+only through its own `4318` forward, so exporting there makes every retry
+during a collector outage a failed dial on chost (with
+`events.otlp.retry_max_ms` at its 60 s default, about one a minute once
+backed off); leave the cell's export off and let the line exporter ship the
+JSON lines unless that is wanted.
 
 **`--config`** exists only from this build on; an older binary exits with
 "unexpected argument '--config'". Add it to a unit in the same change that

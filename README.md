@@ -172,10 +172,16 @@ throttled. Idle forward probes emit none.
 With `[events.otlp] endpoint = "http://127.0.0.1:4318/v1/logs"` the same
 events also go as OTLP/HTTP JSON log records to that collector, batched, and
 dropped (and counted) rather than queued without bound when it is slow or
-down. The export never uses `http_proxy`/`https_proxy`.
+down; failed POSTs are retried ever less often, up to
+`events.otlp.retry_max_ms` apart, and a process that exits sends what it
+still holds first. The export never uses `http_proxy`/`https_proxy`.
+Diagnostic only: an event line stderr cannot take is lost, and costs the
+tunnel nothing.
 
 The human log lines on stdout say when a session opens and closes, with its
-transport, peer address, session, duration and cause. The once-a-minute
+transport, peer address, session, duration (`lived_s=`) and cause, after the
+same words as before (`culvert connect: tunnel dropped`, `session from …
+ended`). The once-a-minute
 `telemetry:` line per forward ends with `rtt_ms=`, the main session's latest
 ping round trip (`none` until one is measured, and toward a peer from before
 it).
