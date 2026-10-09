@@ -102,7 +102,7 @@ only with a binary that has it.
 ```sh
 cargo test                               # unit + integration tests
 cargo run --release --example bench      # benchmark: markdown summary on stdout
-cargo run --example faultproxy -- --target 127.0.0.1:8787   # link faults by hand
+cargo run --example faultproxy -- --target 127.0.0.1:18787  # link faults by hand
 ```
 
 The benchmark runs `serve` and `connect` as real processes on loopback and
@@ -111,7 +111,8 @@ echo latency, parallel transfers, tunnel start time and CPU/RSS per process,
 over ws and sse (and chisel, if it is on PATH); `--rtt-ms 40` adds latency
 between the two. The fault proxy adds delay, freezes the link, kills silent
 connections like the egress proxy, or resets them; the liveness tests use it
-as a library (`culvert::faultproxy`). See `AGENTS.md` for both.
+as a library (`culvert::faultproxy`). Point it only at a `serve` you started
+yourself, never at a deployed one. See `AGENTS.md` for both.
 
 ## Deployment prerequisites (server side)
 

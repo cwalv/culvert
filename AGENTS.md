@@ -54,16 +54,18 @@ Those three constraints explain every design choice below — keep them in mind:
 
 Beyond `cargo test`, smoke-test the running binary from the bottom up. Mint throwaway
 keys first: `culvert keygen -o /tmp/server && culvert keygen -o /tmp/client`.
+The local steps use port 18787 (the fault proxy 19787): 8787 and 8788 are the
+deployed services on chost, and nothing here may dial them.
 
 1. **Server HTTP surface** — run
-   `culvert serve --listen 127.0.0.1:8787 --base-path / --our-key /tmp/server.key --peer-pub /tmp/client.pub`,
+   `culvert serve --listen 127.0.0.1:18787 --base-path / --our-key /tmp/server.key --peer-pub /tmp/client.pub`,
    then in another shell:
-   - `curl -s localhost:8787/healthz` → `culvert ok`.
-   - `curl -sN --max-time 10 localhost:8787/poll` → a hello event immediately, then
+   - `curl -s localhost:18787/healthz` → `culvert ok`.
+   - `curl -sN --max-time 10 localhost:18787/poll` → a hello event immediately, then
      a `: ka` keepalive at ~8s. If it hangs silently, buffering is broken.
 2. **Local loopback end-to-end** (no cell, no nginx) — server as above but add a
    `--forward` pointing at a local target (e.g. a `nc -lU /tmp/echo.sock` echo or an
-   existing service); run `culvert connect http://127.0.0.1:8787 --our-key /tmp/client.key
+   existing service); run `culvert connect http://127.0.0.1:18787 --our-key /tmp/client.key
    --peer-pub /tmp/server.pub --forward '...'`; connect to the client-side listener and
    verify bytes round-trip. This exercises handshake + mux + forwarder without any proxy.
 3. **Through nginx** — `curl -s https://culvert.cwa.lv/healthz` and
@@ -80,13 +82,16 @@ keys first: `culvert keygen -o /tmp/server && culvert keygen -o /tmp/client`.
    get EOF within 12s; on `kill -CONT` the client's own sockets close at once
    and it reconnects, its new session owning the forwards. Never run this
    against the deployed services.
-
-Kill any manually-started `serve`/`connect` when done — never leave one running.
 6. **Link faults** — put the fault proxy between step 2's `connect` and
-   `serve`: `cargo run --example faultproxy -- --target 127.0.0.1:8787
-   --listen 127.0.0.1:9787`, then `culvert connect http://127.0.0.1:9787 ...`,
+   `serve`: `cargo run --example faultproxy -- --target 127.0.0.1:18787
+   --listen 127.0.0.1:19787`, then `culvert connect http://127.0.0.1:19787 ...`,
    and type `delay 20`, `freeze`/`thaw`, `silence 10000`, `cut`, `reset` or
-   `stats` on its stdin (see below).
+   `stats` on its stdin (see below). `--delay-ms`/`--silence-ms` set faults at
+   start; it keeps running at the end of stdin, until `quit` or ctrl-c. Never
+   point it at the deployed services (8787/8788 on chost).
+
+Kill any manually-started `serve`, `connect` or fault proxy when done — never
+leave one running.
 
 ## Test tools
 
