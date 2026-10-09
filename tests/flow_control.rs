@@ -296,6 +296,38 @@ async fn only_a_peer_told_our_window_is_held_to_it() {
     }
 }
 
+/// One read spanning payloads queued ahead of a stream's failure returns
+/// them all; the failure comes on the next read.
+#[tokio::test]
+async fn bytes_ahead_of_a_failure_are_read_before_it() {
+    let window = 32 * 1024;
+    let cfg = MuxConfig {
+        receive_window_bytes: window as u32,
+        ..MUX
+    };
+    let (mux, mut peer) = session_against(&record(Some(1 << 20)), cfg, "ws").await;
+    let mut stream = peer_opens(&mux, &mut peer, &[window / 2, window / 2, 1]).await;
+    // Frames are dispatched in order, so once this stream is accepted the
+    // overrun has been queued behind the two payloads.
+    let barrier = Frame::Open {
+        id: 4,
+        dial: "x".into(),
+    };
+    peer.send(&barrier.encode()).await.unwrap();
+    timeout(BOUND, mux.accept()).await.unwrap().unwrap();
+
+    let mut buf = vec![0; 2 * window];
+    let n = timeout(BOUND, stream.read(&mut buf))
+        .await
+        .expect("read timed out")
+        .expect("the bytes ahead of the failure were dropped");
+    assert_eq!(n, window);
+    let next = timeout(BOUND, stream.read(&mut buf))
+        .await
+        .expect("read timed out");
+    assert!(next.is_err(), "{next:?}");
+}
+
 /// A session advertises `transport.sse.receive_window_bytes` over sse and
 /// `mux.receive_window_bytes` over anything else.
 #[tokio::test]
