@@ -113,7 +113,9 @@ Kill any manually-started `serve`/`connect` when done — never leave one runnin
    Unlike `http`'s reconnect/resume layer below, `ws` carries none of its own:
    a WebSocket is already an ordered, reliable, full-duplex stream for its
    lifetime, so a dropped WS ends the session outright (`connect`'s reconnect
-   loop then dials a fresh session and renegotiates).
+   loop then dials a fresh session and renegotiates). A ws socket outlives its
+   transport handle by at most `CLOSE_GRACE` (2 s) to flush and send a Close,
+   so a dead session never holds a connection open against a silent peer.
 
    A **reliable-delivery layer** (`src/transport/reliable.rs`) sits *below* Noise
    and *above* the raw HTTP link: it makes delivery lossless, in-order, gap-free,
@@ -125,10 +127,14 @@ Kill any manually-started `serve`/`connect` when done — never leave one runnin
    else flushed as a standalone `Ack` on a 5 ms timer); the sender prunes on ack
    and **replays** unacked messages on reconnect; the receiver dedups by `seq`.
    The client (`HttpDialer`) re-`GET`s `/poll?sid&ack=<last_delivered>` with
-   capped-exponential backoff (100 ms → 5 s) keeping the same `sid`; the server
+   capped-exponential backoff (100 ms → 5 s) keeping the same `sid`, and keeps
+   one POST in flight beside the SSE read so an upload never stalls the down
+   stream; the server
    (`SessionRegistry`) keeps each session — its `SecureChannel` + `Mux` +
    forwarder + resend buffer — alive across `/poll` requests, re-attaching the
-   SSE sink by `sid` and expiring an idle session only after a grace period
+   SSE sink by `sid`, handing segments to it only as it has room (a stalled
+   down stream never blocks inbound segments or teardown), and expiring an
+   idle session only after a grace period
    (`DEFAULT_SESSION_GRACE` = 30 s) with no reconnect (the mux deadline below
    usually ends a vanished client's session first). A resume (`ack > 0`) of a
    `sid` the server does not hold — it restarted, or the session expired — gets
@@ -148,14 +154,18 @@ Kill any manually-started `serve`/`connect` when done — never leave one runnin
    its local socket. Stream handles are `AsyncRead + AsyncWrite` so the
    forwarder can `tokio::io::copy_bidirectional`.
 
-   **Liveness** (`mux::Keepalive`): each side sends `Ping` every 4 s. Once the
-   peer has sent its first `Ping`, 12 s with no inbound frame declares it dead;
-   a peer that never pings is never timed out (so an older peer is safe either
-   way round). The mux **goes down** when the transport ends, a frame fails to
-   decrypt, the peer falls silent, or `Mux::close` is called, and going down
-   fails every stream, open or opened later: reads error once drained, writes
-   error, `accept` returns `None`. A forwarded local socket therefore sees EOF
-   (and refuses further writes) within the dead-peer bound of any drop.
+   **Liveness** (`mux::Keepalive`): each side sends `Ping` every 4 s and says
+   so in its Noise handshake payload (`mux::HELLO`: msg2 from the responder,
+   msg3 from the initiator). A mux whose peer sent `HELLO` declares it dead
+   after 12 s with no inbound frame, counting from the handshake. Older builds
+   send an empty payload and ignore ours, so they are never timed out and
+   never time us out. The mux **goes down** when the transport ends, a frame
+   fails to decrypt, the peer falls silent, or `Mux::close` is called, and
+   going down fails every stream, open or opened later: reads error once
+   drained, writes error, `accept` returns `None`, and `Mux::closed()`
+   resolves. Relays race their copy against `Mux::closed()`, so a forwarded
+   local socket sees EOF (and refuses further writes) within the dead-peer
+   bound of any drop, even one whose peer side had already half-closed.
 4. **Forwarder** — binds the `--forward` listeners (`unix:`/`tcp:` per
    `forward::{Endpoint, Forward}`), maps each accepted connection to a mux stream
    carrying the peer-side dial spec; the peer dials that endpoint and copies bytes.
@@ -174,7 +184,7 @@ binding its own (see `serve.rs`).
 ## Milestone status
 
 All milestones through 0.3.0 and the liveness work landed. `cargo build` +
-`cargo test` (51 tests) + `cargo clippy --all-targets` are clean, and a live
+`cargo test` (57 tests) + `cargo clippy --all-targets` are clean, and a live
 loopback — real `serve` + `connect` over localhost, forwarding a Unix socket to
 an echo server, 300 KiB (> `INITIAL_CREDIT`) — round-trips byte-intact.
 
@@ -196,9 +206,10 @@ an echo server, 300 KiB (> `INITIAL_CREDIT`) — round-trips byte-intact.
   `/ws` alongside `/poll`+`/push`. **Deploy note:** nginx needs WS-upgrade
   headers (`Upgrade`/`Connection: upgrade`) on the culvert location to carry
   `/ws` through in production — see `deploy/nginx-culvert.conf`.
-- **Liveness** — mux `Ping` + dead-peer deadline on both sides, failing every
-  stream when the mux goes down, a handshake deadline, one live server session
-  per peer key, and `410 Gone` for an unresumable SSE `sid`. `tests/liveness.rs`
+- **Liveness** — mux `Ping` + dead-peer deadline on both sides (armed by the
+  handshake `HELLO`), failing every stream when the mux goes down, a handshake
+  deadline, one live server session per peer key, and `410 Gone` for an
+  unresumable SSE `sid`. `tests/liveness.rs`
   drives the real stack through a TCP relay that can cut, black-hole or
   retarget the link.
 
@@ -207,9 +218,9 @@ Known gaps before production-hardening (none block a first real run):
   control** (a peer ignoring credit could grow the unbounded inbound buffer —
   acceptable since both ends are our own mutually-authenticated code).
 - **Dead-peer detection needs both ends current**: pre-liveness builds (up to
-  13a38ed, including the cell's b394fb3 client) never send a mux `Ping`, so a
-  server never times such a client out and a client facing such a server arms
-  no deadline. Mixed versions keep working, just without detection.
+  13a38ed, including the cell's b394fb3 client) send no `HELLO` and no mux
+  `Ping`, so neither side arms a deadline against them. Mixed versions keep
+  working, just without detection.
 - **Pre-liveness SSE clients cannot recover from a server restart**: they retry
   the `410 Gone` resume forever instead of starting a new session (before, the
   resume was accepted and wedged). Production uses `--transport ws`, whose
@@ -217,10 +228,27 @@ Known gaps before production-hardening (none block a first real run):
 
 ## Deployment (reference)
 
-Rollout order is free: a new server and an older client, or a new client and an
-older server, interoperate (the older side simply gets no dead-peer detection).
-
-`culvert serve --listen 10.12.26.45:8787 --base-path /` on the box `chost`; nginx
+`chost` runs two system units, `culvert-8787` and `culvert-8788` (`culvert serve
+--listen 0.0.0.0:<port> --base-path /`), as the dedicated `culvert` system
+user, from root-owned binaries at `/usr/local/lib/culvert/culvert-<sha>` with
+keys in `/etc/culvert`; nginx
 on a different host reverse-proxies `https://culvert.cwa.lv/` (wildcard `*.cwa.lv`
 cert, CNAME → `home.cwa.lv`) to it, with `proxy_buffering off` + HTTP/1.1 (see
 `deploy/nginx-culvert.conf`). The cell runs `culvert connect https://culvert.cwa.lv/`.
+
+**Rollout.** The wire interoperates either way round: a new server with an
+older client, or a new client with an older server (checked live against
+13a38ed and b394fb3 over both transports); the older side just gets no
+dead-peer detection. The cell's command line does not carry over: the dial
+allowlist is deny-by-default and b394fb3 predates it, so the cell unit passes
+no `--allow-dial`, and any newer client refuses every dial the server asks for
+until it does. Add `--allow-dial` for each endpoint the server's forwards
+target (today `unix:/tmp/muse-echo.sock`, for 8787's
+`unix:/tmp/chost-probe.sock => peer:unix:/tmp/muse-echo.sock`) in the same
+change that replaces the binary.
+
+**Who applies what.** The chost half needs root, because the units are system
+units running as the `culvert` user from root-owned paths: install
+`/usr/local/lib/culvert/culvert-<sha>`, point both units' `ExecStart` at it,
+`systemctl daemon-reload`, restart both. The cell half (the client binary and
+its unit's `--allow-dial`) is Muse's to apply on the cell VM.
