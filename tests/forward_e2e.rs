@@ -65,16 +65,19 @@ async fn run_test(allow_echo: bool) {
         let client_pub = client_pub.clone();
         let policy = policy.clone();
         async move {
-            let chan = SecureChannel::responder(Box::new(t), &server_priv, &client_pub)
-                .await
-                .expect("server noise handshake");
+            let chan = SecureChannel::responder(
+                Box::new(t),
+                &server_priv,
+                &client_pub,
+                culvert::mux::HELLO,
+            )
+            .await
+            .expect("server noise handshake");
             let mux = Arc::new(Mux::start(chan, false, Keepalive::default()));
             let _ = forward::run_accept_side(mux, policy).await;
         }
     });
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
 
@@ -82,9 +85,14 @@ async fn run_test(allow_echo: bool) {
     // exposes a local Unix socket dialing the server's echo socket.
     let base = format!("http://{addr}");
     let transport = HttpClientTransport::connect(&base).await.unwrap();
-    let chan = SecureChannel::initiator(Box::new(transport), &client_kp.private, &server_kp.public)
-        .await
-        .expect("client noise handshake");
+    let chan = SecureChannel::initiator(
+        Box::new(transport),
+        &client_kp.private,
+        &server_kp.public,
+        culvert::mux::HELLO,
+    )
+    .await
+    .expect("client noise handshake");
     let mux = Arc::new(Mux::start(chan, true, Keepalive::default()));
 
     let forwards = vec![Forward {
@@ -117,7 +125,11 @@ async fn run_test(allow_echo: bool) {
             .expect("refused stream should close, not hang")
             .unwrap_or(0);
         assert_eq!(n, 0, "refused dial relayed data back");
-        assert_eq!(echo_accepts.load(Ordering::SeqCst), 0, "a non-allowed endpoint was dialed");
+        assert_eq!(
+            echo_accepts.load(Ordering::SeqCst),
+            0,
+            "a non-allowed endpoint was dialed"
+        );
         let _ = std::fs::remove_file(&echo_path);
         let _ = std::fs::remove_file(&client_path);
         return;
@@ -136,9 +148,14 @@ async fn run_test(allow_echo: bool) {
     });
 
     let mut received = vec![0u8; payload.len()];
-    rd.read_exact(&mut received).await.expect("read echoed payload");
+    rd.read_exact(&mut received)
+        .await
+        .expect("read echoed payload");
 
-    assert_eq!(received, payload, "echoed payload did not match what was sent");
+    assert_eq!(
+        received, payload,
+        "echoed payload did not match what was sent"
+    );
     writer.await.unwrap();
     assert_eq!(echo_accepts.load(Ordering::SeqCst), 1);
 

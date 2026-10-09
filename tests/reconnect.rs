@@ -156,7 +156,7 @@ async fn secure_stream_survives_reconnect() {
         let server_priv = server_priv.clone();
         let client_pub = client_pub.clone();
         async move {
-            let mut chan = SecureChannel::responder(Box::new(t), &server_priv, &client_pub)
+            let mut chan = SecureChannel::responder(Box::new(t), &server_priv, &client_pub, &[])
                 .await
                 .expect("responder handshake");
             while let Ok(Some(msg)) = chan.recv().await {
@@ -173,7 +173,7 @@ async fn secure_stream_survives_reconnect() {
     let severer = dialer.clone();
     let client_t = client_over(dialer).await;
     let mut chan =
-        SecureChannel::initiator(Box::new(client_t), &client_kp.private, &server_kp.public)
+        SecureChannel::initiator(Box::new(client_t), &client_kp.private, &server_kp.public, &[])
             .await
             .expect("initiator handshake");
 
@@ -222,7 +222,7 @@ async fn mux_byte_stream_survives_reconnect() {
         let server_priv = server_priv.clone();
         let client_pub = client_pub.clone();
         async move {
-            let chan = SecureChannel::responder(Box::new(t), &server_priv, &client_pub)
+            let chan = SecureChannel::responder(Box::new(t), &server_priv, &client_pub, culvert::mux::HELLO)
                 .await
                 .expect("responder handshake");
             let mux = Arc::new(Mux::start(chan, false, Keepalive::default()));
@@ -238,7 +238,7 @@ async fn mux_byte_stream_survives_reconnect() {
     let dialer = MemDialer::new(registry, "sess-mux");
     let severer = dialer.clone();
     let client_t = client_over(dialer).await;
-    let chan = SecureChannel::initiator(Box::new(client_t), &client_kp.private, &server_kp.public)
+    let chan = SecureChannel::initiator(Box::new(client_t), &client_kp.private, &server_kp.public, culvert::mux::HELLO)
         .await
         .expect("initiator handshake");
     let mux = Arc::new(Mux::start(chan, true, Keepalive::default()));
@@ -367,7 +367,7 @@ async fn http_path_survives_reconnect() {
         let server_priv = server_priv.clone();
         let client_pub = client_pub.clone();
         async move {
-            let mut chan = SecureChannel::responder(Box::new(t), &server_priv, &client_pub)
+            let mut chan = SecureChannel::responder(Box::new(t), &server_priv, &client_pub, &[])
                 .await
                 .expect("responder handshake");
             while let Ok(Some(msg)) = chan.recv().await {
@@ -391,7 +391,7 @@ async fn http_path_survives_reconnect() {
     let severer = dialer.clone();
     let client_t = HttpClientTransport::over_dialer(dialer).await.unwrap();
     let mut chan =
-        SecureChannel::initiator(Box::new(client_t), &client_kp.private, &server_kp.public)
+        SecureChannel::initiator(Box::new(client_t), &client_kp.private, &server_kp.public, &[])
             .await
             .expect("initiator handshake");
 

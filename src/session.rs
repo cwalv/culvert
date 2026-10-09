@@ -8,7 +8,7 @@ use std::time::Duration;
 use anyhow::{anyhow, Context, Result};
 
 use crate::forward::{self, DialPolicy, Forward};
-use crate::mux::{Keepalive, Mux};
+use crate::mux::{self, Keepalive, Mux};
 use crate::secure::SecureChannel;
 use crate::transport::Transport;
 
@@ -53,8 +53,12 @@ pub enum Role {
 pub async fn establish(t: Box<dyn Transport>, cfg: &SessionConfig, role: Role) -> Result<Arc<Mux>> {
     let handshake = async {
         match role {
-            Role::Initiator => SecureChannel::initiator(t, &cfg.our_key, &cfg.peer_pub).await,
-            Role::Responder => SecureChannel::responder(t, &cfg.our_key, &cfg.peer_pub).await,
+            Role::Initiator => {
+                SecureChannel::initiator(t, &cfg.our_key, &cfg.peer_pub, mux::HELLO).await
+            }
+            Role::Responder => {
+                SecureChannel::responder(t, &cfg.our_key, &cfg.peer_pub, mux::HELLO).await
+            }
         }
     };
     let chan = tokio::time::timeout(cfg.handshake_timeout, handshake)

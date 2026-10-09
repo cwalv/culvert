@@ -26,14 +26,17 @@ const TAG_LEN: usize = 16;
 pub struct SecureChannel {
     transport: Box<dyn Transport>,
     noise: TransportState,
+    peer_hello: Vec<u8>,
 }
 
 impl SecureChannel {
-    /// Client side of the handshake. Pins `remote_public` (the server's static key).
+    /// Client side of the handshake. Pins `remote_public` (the server's static
+    /// key). `hello` rides in message 3, once the peer is authenticated.
     pub async fn initiator(
         mut transport: Box<dyn Transport>,
         local_private: &[u8],
         remote_public: &[u8],
+        hello: &[u8],
     ) -> Result<Self> {
         let params = NOISE_PARAMS.parse().context("parse noise params")?;
         let mut hs = Builder::new(params)
@@ -51,21 +54,27 @@ impl SecureChannel {
             .recv()
             .await?
             .ok_or_else(|| anyhow!("handshake closed before message 2"))?;
-        hs.read_message(&msg, &mut buf)?;
+        let n = hs.read_message(&msg, &mut buf)?;
+        let peer_hello = buf[..n].to_vec();
         // -> s, se
-        let n = hs.write_message(&[], &mut buf)?;
+        let n = hs.write_message(hello, &mut buf)?;
         transport.send(buf[..n].to_vec()).await?;
 
         let noise = hs.into_transport_mode().context("enter transport mode")?;
-        Ok(Self { transport, noise })
+        Ok(Self {
+            transport,
+            noise,
+            peer_hello,
+        })
     }
 
     /// Server side of the handshake. Verifies the connecting client's static key
-    /// equals the pinned `expected_peer_public`.
+    /// equals the pinned `expected_peer_public`. `hello` rides in message 2.
     pub async fn responder(
         mut transport: Box<dyn Transport>,
         local_private: &[u8],
         expected_peer_public: &[u8],
+        hello: &[u8],
     ) -> Result<Self> {
         let params = NOISE_PARAMS.parse().context("parse noise params")?;
         let mut hs = Builder::new(params)
@@ -81,14 +90,15 @@ impl SecureChannel {
             .ok_or_else(|| anyhow!("handshake closed before message 1"))?;
         hs.read_message(&msg, &mut buf)?;
         // <- e, ee
-        let n = hs.write_message(&[], &mut buf)?;
+        let n = hs.write_message(hello, &mut buf)?;
         transport.send(buf[..n].to_vec()).await?;
         // -> s, se
         let msg = transport
             .recv()
             .await?
             .ok_or_else(|| anyhow!("handshake closed before message 3"))?;
-        hs.read_message(&msg, &mut buf)?;
+        let n = hs.read_message(&msg, &mut buf)?;
+        let peer_hello = buf[..n].to_vec();
 
         let remote = hs
             .get_remote_static()
@@ -98,7 +108,16 @@ impl SecureChannel {
         }
 
         let noise = hs.into_transport_mode().context("enter transport mode")?;
-        Ok(Self { transport, noise })
+        Ok(Self {
+            transport,
+            noise,
+            peer_hello,
+        })
+    }
+
+    /// The handshake payload the peer sent; empty from builds that send none.
+    pub fn peer_hello(&self) -> &[u8] {
+        &self.peer_hello
     }
 
     pub async fn send(&mut self, plaintext: &[u8]) -> Result<()> {
@@ -200,11 +219,15 @@ mod tests {
         let client = crate::keys::generate().unwrap();
         let (a, b) = mem::duplex();
 
-        let client_fut = SecureChannel::initiator(Box::new(a), &client.private, &server.public);
-        let server_fut = SecureChannel::responder(Box::new(b), &server.private, &client.public);
+        let client_fut =
+            SecureChannel::initiator(Box::new(a), &client.private, &server.public, b"from-c");
+        let server_fut =
+            SecureChannel::responder(Box::new(b), &server.private, &client.public, b"from-s");
         let (c, s) = tokio::join!(client_fut, server_fut);
         let mut client_chan = c.expect("client handshake");
         let mut server_chan = s.expect("server handshake");
+        assert_eq!(client_chan.peer_hello(), b"from-s");
+        assert_eq!(server_chan.peer_hello(), b"from-c");
 
         client_chan.send(b"hello over noise").await.unwrap();
         assert_eq!(
@@ -223,8 +246,10 @@ mod tests {
         let (a, b) = mem::duplex();
 
         // client uses its real key, but the server pins a different one.
-        let client_fut = SecureChannel::initiator(Box::new(a), &client.private, &server.public);
-        let server_fut = SecureChannel::responder(Box::new(b), &server.private, &attacker.public);
+        let client_fut =
+            SecureChannel::initiator(Box::new(a), &client.private, &server.public, &[]);
+        let server_fut =
+            SecureChannel::responder(Box::new(b), &server.private, &attacker.public, &[]);
         let (_c, s) = tokio::join!(client_fut, server_fut);
         assert!(
             s.is_err(),

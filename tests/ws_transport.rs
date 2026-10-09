@@ -72,9 +72,14 @@ async fn bulk_bidirectional_transfer_over_ws() {
             let s2c = s2c.clone();
             let result_tx = result_tx.clone();
             async move {
-                let chan = SecureChannel::responder(Box::new(t), &server_priv, &client_pub)
-                    .await
-                    .expect("server noise handshake");
+                let chan = SecureChannel::responder(
+                    Box::new(t),
+                    &server_priv,
+                    &client_pub,
+                    culvert::mux::HELLO,
+                )
+                .await
+                .expect("server noise handshake");
                 let mux = Arc::new(Mux::start(chan, false, Keepalive::default()));
                 let (_dial, server_stream) = mux.accept().await.expect("accept stream");
                 let got_c2s = duplex(server_stream, s2c, c2s_len).await;
@@ -88,17 +93,28 @@ async fn bulk_bidirectional_transfer_over_ws() {
 
         let base = format!("http://{addr}");
         let transport = WsClientTransport::connect(&base).await.expect("ws connect");
-        let chan = SecureChannel::initiator(Box::new(transport), &client_kp.private, &server_kp.public)
-            .await
-            .expect("client noise handshake");
+        let chan = SecureChannel::initiator(
+            Box::new(transport),
+            &client_kp.private,
+            &server_kp.public,
+            culvert::mux::HELLO,
+        )
+        .await
+        .expect("client noise handshake");
         let mux = Arc::new(Mux::start(chan, true, Keepalive::default()));
 
         let client_stream = mux.open("duplex").await;
         let got_s2c = duplex(client_stream, c2s, s2c_len).await;
-        assert_eq!(got_s2c, s2c_expected, "server->client stream intact over ws");
+        assert_eq!(
+            got_s2c, s2c_expected,
+            "server->client stream intact over ws"
+        );
 
         let got_c2s = result_rx.await.expect("server task result");
-        assert_eq!(got_c2s, c2s_expected, "client->server stream intact over ws");
+        assert_eq!(
+            got_c2s, c2s_expected,
+            "client->server stream intact over ws"
+        );
     })
     .await
     .expect("bulk_bidirectional_transfer_over_ws timed out");
@@ -121,9 +137,10 @@ async fn auto_transport_falls_back_to_sse_when_ws_unreachable() {
             let server_priv = server_priv.clone();
             let client_pub = client_pub.clone();
             async move {
-                let mut chan = SecureChannel::responder(Box::new(t), &server_priv, &client_pub)
-                    .await
-                    .expect("server noise handshake");
+                let mut chan =
+                    SecureChannel::responder(Box::new(t), &server_priv, &client_pub, &[])
+                        .await
+                        .expect("server noise handshake");
                 if let Some(msg) = chan.recv().await.unwrap() {
                     let mut reply = b"echo:".to_vec();
                     reply.extend_from_slice(&msg);
@@ -146,9 +163,10 @@ async fn auto_transport_falls_back_to_sse_when_ws_unreachable() {
             ),
         };
 
-        let mut chan = SecureChannel::initiator(transport, &client_kp.private, &server_kp.public)
-            .await
-            .expect("client noise handshake");
+        let mut chan =
+            SecureChannel::initiator(transport, &client_kp.private, &server_kp.public, &[])
+                .await
+                .expect("client noise handshake");
         chan.send(b"hi over fallback").await.unwrap();
         let reply = chan.recv().await.unwrap().unwrap();
         assert_eq!(reply, b"echo:hi over fallback");

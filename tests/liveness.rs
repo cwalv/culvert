@@ -20,7 +20,7 @@ use tokio::time::{timeout, Instant};
 
 use culvert::forward::{DialPolicy, Endpoint, Forward};
 use culvert::keys;
-use culvert::mux::Keepalive;
+use culvert::mux::{self, Keepalive};
 use culvert::proto::{Frame, StreamId};
 use culvert::secure::SecureChannel;
 use culvert::serve;
@@ -469,8 +469,9 @@ async fn sse_session_survives_a_sustained_upload_over_slow_posts() {
     .expect("test timed out");
 }
 
-/// The client completes the handshake, pings once (so it is a pinging peer),
-/// then freezes: it neither reads nor sends, but its connection stays open.
+/// The client completes the handshake announcing liveness, then freezes
+/// before it ever pings: it neither reads nor sends, but its connection stays
+/// open.
 #[tokio::test]
 async fn frozen_client_is_detected_by_server() {
     timeout(TEST_TIMEOUT, async {
@@ -483,10 +484,14 @@ async fn frozen_client_is_detected_by_server() {
         let t = WsClientTransport::connect(&format!("http://{server}"))
             .await
             .unwrap();
-        let mut chan = SecureChannel::initiator(Box::new(t), &fx.client.private, &fx.server.public)
-            .await
-            .unwrap();
-        chan.send(&Frame::Ping.encode()).await.unwrap();
+        let chan = SecureChannel::initiator(
+            Box::new(t),
+            &fx.client.private,
+            &fx.server.public,
+            mux::HELLO,
+        )
+        .await
+        .unwrap();
 
         let mut sock = connect_unix(&server_side).await;
         assert_closed(&mut sock, BOUND).await;
@@ -496,7 +501,8 @@ async fn frozen_client_is_detected_by_server() {
     .expect("test timed out");
 }
 
-/// The server completes the handshake, pings once, then freezes.
+/// The server completes the handshake announcing liveness, then freezes
+/// before it ever pings.
 #[tokio::test]
 async fn frozen_server_is_detected_by_client() {
     timeout(TEST_TIMEOUT, async {
@@ -508,10 +514,10 @@ async fn frozen_server_is_detected_by_client() {
             let server_priv = server_priv.clone();
             let client_pub = client_pub.clone();
             async move {
-                let mut chan = SecureChannel::responder(Box::new(t), &server_priv, &client_pub)
-                    .await
-                    .unwrap();
-                chan.send(&Frame::Ping.encode()).await.unwrap();
+                let chan =
+                    SecureChannel::responder(Box::new(t), &server_priv, &client_pub, mux::HELLO)
+                        .await
+                        .unwrap();
                 std::future::pending::<()>().await;
                 drop(chan);
             }
@@ -535,12 +541,31 @@ async fn frozen_server_is_detected_by_client() {
     .expect("test timed out");
 }
 
-/// A client that never sends a mux `Ping` (the b394fb3 client) is never
-/// timed out, however long it idles.
+/// Plays a pre-liveness peer at the frame level: an empty handshake payload,
+/// no pings, and every `Data` echoed back with the credit for it.
+async fn old_peer_echo(chan: SecureChannel) {
+    let (mut tx, mut rx) = chan.into_split();
+    while let Ok(Some(bytes)) = rx.recv().await {
+        if let Ok(Frame::Data { id, bytes }) = Frame::decode(&bytes) {
+            let credit = Frame::Credit {
+                id,
+                bytes: bytes.len() as u32,
+            };
+            if tx.send(&credit.encode()).await.is_err()
+                || tx.send(&Frame::Data { id, bytes }.encode()).await.is_err()
+            {
+                return;
+            }
+        }
+    }
+}
+
+/// A pre-liveness client (the b394fb3 one) forwards real traffic, never
+/// pings, and idles past the timeout: the server keeps its session.
 #[tokio::test]
-async fn client_that_never_pings_is_not_timed_out() {
+async fn client_without_hello_is_not_timed_out() {
     timeout(TEST_TIMEOUT, async {
-        let fx = Fixture::new("no-ping-client");
+        let fx = Fixture::new("old-client");
         let echo = fx.path("echo.sock");
         let _echo_ended = echo_server(&echo);
         let mut cfg = fx.server_cfg(vec![], &[&echo]);
@@ -550,9 +575,10 @@ async fn client_that_never_pings_is_not_timed_out() {
         let t = WsClientTransport::connect(&format!("http://{server}"))
             .await
             .unwrap();
-        let chan = SecureChannel::initiator(Box::new(t), &fx.client.private, &fx.server.public)
-            .await
-            .unwrap();
+        let chan =
+            SecureChannel::initiator(Box::new(t), &fx.client.private, &fx.server.public, &[])
+                .await
+                .unwrap();
         let (mut tx, mut rx) = chan.into_split();
         let (data_tx, mut data_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         tokio::spawn(async move {
@@ -563,62 +589,74 @@ async fn client_that_never_pings_is_not_timed_out() {
             }
         });
 
-        tokio::time::sleep(FAST.timeout * 4).await;
-
         let id: StreamId = 1;
         let open = Frame::Open {
             id,
             dial: format!("unix:{}", echo.display()),
         };
-        tx.send(&open.encode())
-            .await
-            .expect("session was torn down");
-        let data = Frame::Data {
-            id,
-            bytes: b"still here".to_vec(),
+        tx.send(&open.encode()).await.unwrap();
+        let mut echo_once = async |msg: &[u8]| {
+            let data = Frame::Data {
+                id,
+                bytes: msg.to_vec(),
+            };
+            tx.send(&data.encode())
+                .await
+                .expect("session was torn down");
+            let echoed = timeout(BOUND, data_rx.recv())
+                .await
+                .expect("no echo: session was torn down")
+                .unwrap();
+            assert_eq!(echoed, msg);
+            let credit = Frame::Credit {
+                id,
+                bytes: msg.len() as u32,
+            };
+            tx.send(&credit.encode()).await.unwrap();
         };
-        tx.send(&data.encode())
-            .await
-            .expect("session was torn down");
-        let echoed = timeout(BOUND, data_rx.recv())
-            .await
-            .expect("no echo: session was torn down")
-            .unwrap();
-        assert_eq!(echoed, b"still here");
+
+        echo_once(b"before idling").await;
+        tokio::time::sleep(FAST.timeout * 4).await;
+        echo_once(b"after idling").await;
     })
     .await
     .expect("test timed out");
 }
 
-/// A server that never sends a mux `Ping` and ignores the client's (the
-/// 13a38ed server) leaves the client running.
+/// A pre-liveness server (the 13a38ed one) echoes real traffic, never pings
+/// and ignores the client's pings: the client keeps its session.
 #[tokio::test]
-async fn client_keeps_a_server_that_never_pings() {
+async fn client_keeps_a_server_without_hello() {
     timeout(TEST_TIMEOUT, async {
-        let fx = Fixture::new("no-ping-server");
+        let fx = Fixture::new("old-server");
+        let local = fx.path("local.sock");
         let server_priv = fx.server.private.clone();
         let client_pub = fx.client.public.clone();
         let router = ws_router(move |t: WsServerTransport| {
             let server_priv = server_priv.clone();
             let client_pub = client_pub.clone();
             async move {
-                let mut chan = SecureChannel::responder(Box::new(t), &server_priv, &client_pub)
+                let chan = SecureChannel::responder(Box::new(t), &server_priv, &client_pub, &[])
                     .await
                     .unwrap();
-                while let Ok(Some(_)) = chan.recv().await {}
+                old_peer_echo(chan).await;
             }
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, router).await });
 
-        let mut cfg = fx.client_cfg(vec![], &[]);
+        let mut cfg = fx.client_cfg(vec![unix_forward(&local, &fx.path("remote"))], &[]);
         cfg.keepalive = FAST;
         let client = spawn_client(format!("http://{addr}"), Kind::Ws, cfg);
+
+        let mut sock = connect_unix(&local).await;
+        assert_echo(&mut sock, b"before idling").await;
         tokio::time::sleep(FAST.timeout * 4).await;
+        assert_echo(&mut sock, b"after idling").await;
         assert!(
             !client.is_finished(),
-            "client gave up on a server that never pings"
+            "client gave up on a server without hello"
         );
         client.abort();
     })

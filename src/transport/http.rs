@@ -296,9 +296,10 @@ mod tests {
             let server_priv = server_priv.clone();
             let client_pub = client_pub.clone();
             async move {
-                let mut chan = SecureChannel::responder(Box::new(t), &server_priv, &client_pub)
-                    .await
-                    .expect("responder handshake");
+                let mut chan =
+                    SecureChannel::responder(Box::new(t), &server_priv, &client_pub, &[])
+                        .await
+                        .expect("responder handshake");
                 if let Some(msg) = chan.recv().await.unwrap() {
                     let mut reply = b"echo:".to_vec();
                     reply.extend_from_slice(&msg);
@@ -313,10 +314,14 @@ mod tests {
 
         let base = format!("http://{addr}");
         let client_t = HttpClientTransport::connect(&base).await.unwrap();
-        let mut chan =
-            SecureChannel::initiator(Box::new(client_t), &client_kp.private, &server_kp.public)
-                .await
-                .expect("initiator handshake");
+        let mut chan = SecureChannel::initiator(
+            Box::new(client_t),
+            &client_kp.private,
+            &server_kp.public,
+            &[],
+        )
+        .await
+        .expect("initiator handshake");
 
         chan.send(b"hi over http").await.unwrap();
         let reply = chan.recv().await.unwrap().unwrap();
