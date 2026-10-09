@@ -175,6 +175,39 @@ async fn connect_runs_with_its_config_file() {
     held.abort();
 }
 
+/// `connect --take-over` sets `session.take_over` over a file that leaves it
+/// off; without the flag the file decides.
+#[test]
+fn connect_take_over_flag_reaches_the_session() {
+    let dir = TempDir::new("take-over");
+    let (our, peer) = key_files(&dir, &keys::generate().unwrap(), &keys::generate().unwrap());
+    let path = dir.write("client.toml", "[session]\ntake_over = false\n");
+    let take_over = |flag: &[&str]| {
+        let mut argv: Vec<&std::ffi::OsStr> = vec![
+            "culvert".as_ref(),
+            "connect".as_ref(),
+            "http://x".as_ref(),
+            "--our-key".as_ref(),
+            our.as_os_str(),
+            "--peer-pub".as_ref(),
+            peer.as_os_str(),
+            "--config".as_ref(),
+            path.as_os_str(),
+        ];
+        argv.extend(flag.iter().map(|f| std::ffi::OsStr::new(f)));
+        let Command::Connect(args) = Cli::try_parse_from(argv).unwrap().command else {
+            panic!("not connect")
+        };
+        connect::session_config(&args)
+            .unwrap()
+            .tuning
+            .session
+            .take_over
+    };
+    assert!(take_over(&["--take-over"]));
+    assert!(!take_over(&[]));
+}
+
 /// `serve` loads its file before binding anything, and rejects a bad key by
 /// its path.
 #[tokio::test]

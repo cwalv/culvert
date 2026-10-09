@@ -14,6 +14,18 @@ use crate::transport::ws::WsClientTransport;
 use crate::transport::Transport;
 
 pub async fn run(args: ConnectArgs) -> Result<()> {
+    let cfg = session_config(&args)?;
+    crate::serve::log_dial_policy(&cfg.policy);
+    let telemetry = cfg.tuning.telemetry.clone();
+    tokio::select! {
+        r = dial_loop(&args.url, args.transport, &cfg) => r,
+        never = cfg.metrics.log_periodically(&telemetry) => match never {},
+    }
+}
+
+/// The session `connect` runs: its config file, keys and forwards, with the
+/// flags that override config keys applied.
+pub fn session_config(args: &ConnectArgs) -> Result<SessionConfig> {
     let mut tuning = Config::load(args.config.as_deref())?;
     tuning.session.take_over |= args.take_over;
     let our_key = keys::load_secret(&args.our_key)?;
@@ -24,13 +36,9 @@ pub async fn run(args: ConnectArgs) -> Result<()> {
         .map(|s| Forward::parse(s))
         .collect::<Result<_>>()?;
     let policy = Arc::new(DialPolicy::parse(&args.allow_dial)?);
-    crate::serve::log_dial_policy(&policy);
-    let telemetry = tuning.telemetry.clone();
-    let cfg = SessionConfig::new(our_key, peer_pub, forwards, policy, tuning);
-    tokio::select! {
-        r = dial_loop(&args.url, args.transport, &cfg) => r,
-        never = cfg.metrics.log_periodically(&telemetry) => match never {},
-    }
+    Ok(SessionConfig::new(
+        our_key, peer_pub, forwards, policy, tuning,
+    ))
 }
 
 /// Run sessions back to back, per `reconnect`. A refusal is logged once per

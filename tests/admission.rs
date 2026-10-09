@@ -156,6 +156,15 @@ async fn settle_on_the_first(transport: Kind, name: &str) {
             "{attempts} attempts against {} refusal lines: the refusal must not be logged per attempt",
             refusals.len()
         );
+        let others: Vec<_> = logs
+            .matching(&[&tag(loser_id)])
+            .into_iter()
+            .filter(|line| !line.contains("refused this session"))
+            .collect();
+        assert!(
+            others.len() <= 1 && others.iter().all(|line| line.contains("peer runs")),
+            "the refused client logs more than its throttled refusals: {others:#?}"
+        );
         assert!(refusals[0].contains("a session for this key is live from"), "{refusals:#?}");
         assert!(refusals[0].contains("use --take-over"), "{refusals:#?}");
         let server_lines = logs.matching(&["refusing a second main session"]);
@@ -828,7 +837,7 @@ async fn a_stalled_incumbent_releases_its_forward_before_its_bye_drains() {
             }
         })
         .await
-        .expect("the newcomer was not admitted");
+        .unwrap_or_else(|_| panic!("the newcomer was not admitted: {:#?}", logs.lines()));
         assert_handed_over(&listen, &b, &logs).await;
         assert_eq!(logs.matching(&["is taken over by"]).len(), 1);
         pump.abort();
