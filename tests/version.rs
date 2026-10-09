@@ -4,6 +4,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use culvert::config::{Config, MuxConfig};
@@ -14,6 +15,7 @@ use culvert::mux::Mux;
 use culvert::secure::SecureChannel;
 use culvert::serve;
 use culvert::session::{self, Role, SessionConfig};
+use culvert::transport::http::{transport_router, HttpClientTransport, ServerTransport};
 use culvert::transport::mem;
 
 const BOUND: Duration = Duration::from_secs(5);
@@ -175,6 +177,65 @@ async fn another_protocol_is_refused_as_initiator_after_telling_the_responder() 
     assert!(msg.contains("protocol mismatch"), "{msg}");
     assert!(msg.contains(&format!("protocol {PROTOCOL}")), "{msg}");
     assert!(msg.contains(&format!("protocol {}", PROTOCOL + 1)), "{msg}");
+}
+
+/// Over sse, message 3 leaves only while the initiator's transport lives: a
+/// refusing initiator still delivers it, here to a peer of another protocol
+/// whose record this build cannot otherwise read.
+#[tokio::test]
+async fn another_protocol_is_refused_as_initiator_over_sse_after_telling_the_responder() {
+    let mut p = pair();
+    p.ours.tuning.session.handshake_timeout_ms = 1_000;
+    let payload = [
+        &[1u8][..],
+        format!(r#"{{"protocol":{},"links":[]}}"#, PROTOCOL + 1).as_bytes(),
+    ]
+    .concat();
+    let (told_tx, mut told_rx) = mpsc::unbounded_channel();
+    let (key, client) = (p.peer.private.clone(), p.us.public.clone());
+    let router = transport_router(&Config::DEFAULT, move |t: ServerTransport| {
+        let (told_tx, key, client, payload) = (
+            told_tx.clone(),
+            key.clone(),
+            client.clone(),
+            payload.clone(),
+        );
+        async move {
+            let told = SecureChannel::responder(Box::new(t), &key, &client, &payload)
+                .await
+                .map(|chan| chan.peer_hello().to_vec());
+            let _ = told_tx.send(told);
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await });
+
+    for _ in 0..10 {
+        let t = HttpClientTransport::connect(&base, &p.ours.tuning)
+            .await
+            .unwrap();
+        let cfg = p.ours.clone();
+        let ours =
+            tokio::spawn(
+                async move { session::establish(Box::new(t), &cfg, Role::Initiator).await },
+            );
+        let told = timeout(BOUND, told_rx.recv())
+            .await
+            .expect("message 3 never arrived")
+            .unwrap()
+            .expect("the responder's handshake failed");
+        let told = Hello::decode(&told).unwrap();
+        assert_eq!(told.record.unwrap().protocol, PROTOCOL);
+        let res = timeout(BOUND, ours)
+            .await
+            .expect("initiator lingered")
+            .unwrap();
+        let msg = format!("{:#}", res.err().expect("another protocol was accepted"));
+        assert!(msg.contains("protocol mismatch"), "{msg}");
+        assert!(msg.contains(&format!("protocol {}", PROTOCOL + 1)), "{msg}");
+    }
+    server.abort();
 }
 
 #[tokio::test]

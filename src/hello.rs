@@ -19,9 +19,12 @@ pub const PROTOCOL: u32 = 1;
 /// The protocol of a peer whose payload carries no [`Record`].
 const UNVERSIONED_PROTOCOL: u32 = 1;
 
-/// This build's id: the git commit it was built from, or `CULVERT_BUILD` at
-/// build time.
+/// This build's id: the commit of the git checkout it was built in, or
+/// `CULVERT_BUILD` at build time, else [`UNKNOWN`].
 pub const BUILD: &str = env!("CULVERT_BUILD");
+
+/// The build id of a build that could not tell which commit it is.
+pub const UNKNOWN: &str = "unknown";
 
 /// `culvert --version`: the package version, build and protocol.
 pub fn describe() -> &'static str {
@@ -74,42 +77,54 @@ impl Hello {
         out
     }
 
+    /// Reads a peer's payload, refusing a peer of another protocol. The
+    /// protocol is compared before the rest of the record is read, since
+    /// another protocol may lay the record out differently.
     pub fn decode(bytes: &[u8]) -> Result<Hello> {
         let Some((&caps, record)) = bytes.split_first() else {
+            refuse_another(UNVERSIONED_PROTOCOL.into(), UNKNOWN)?;
             return Ok(Hello {
                 liveness: false,
                 record: None,
             });
         };
-        let parsed = if record.is_empty() {
-            None
-        } else {
-            Some(serde_json::from_slice(record).context("peer handshake payload")?)
-        };
+        let liveness = caps & CAP_LIVENESS != 0;
+        if record.is_empty() {
+            refuse_another(UNVERSIONED_PROTOCOL.into(), UNKNOWN)?;
+            return Ok(Hello {
+                liveness,
+                record: None,
+            });
+        }
+        let value: serde_json::Value = serde_json::from_slice(record)
+            .context("peer handshake payload is unreadable; it may speak another protocol")?;
+        let theirs = value
+            .get("protocol")
+            .and_then(serde_json::Value::as_u64)
+            .context("peer handshake payload carries no protocol")?;
+        refuse_another(
+            theirs,
+            value
+                .get("build")
+                .and_then(|b| b.as_str())
+                .unwrap_or(UNKNOWN),
+        )?;
+        let record = serde_json::from_value(value).context("peer handshake payload")?;
         Ok(Hello {
-            liveness: caps & CAP_LIVENESS != 0,
-            record: parsed,
+            liveness,
+            record: Some(record),
         })
     }
+}
 
-    pub fn protocol(&self) -> u32 {
-        self.record
-            .as_ref()
-            .map_or(UNVERSIONED_PROTOCOL, |v| v.protocol)
+fn refuse_another(theirs: u64, build: &str) -> Result<()> {
+    if theirs != u64::from(PROTOCOL) {
+        bail!(
+            "protocol mismatch: the peer speaks protocol {theirs} (build {build}), \
+             this side speaks protocol {PROTOCOL} (build {BUILD}); upgrade the older side"
+        );
     }
-
-    /// Refuses a peer that speaks another protocol, naming both sides.
-    pub fn check(&self) -> Result<()> {
-        let theirs = self.protocol();
-        if theirs != PROTOCOL {
-            let build = self.record.as_ref().map_or("unknown", |v| v.build.as_str());
-            bail!(
-                "protocol mismatch: the peer speaks protocol {theirs} (build {build}), \
-                 this side speaks protocol {PROTOCOL} (build {BUILD}); upgrade the older side"
-            );
-        }
-        Ok(())
-    }
+    Ok(())
 }
 
 /// Logs what is notable about the peer each time it changes: a peer from
@@ -128,7 +143,7 @@ impl PeerLog {
             None => tracing::info!(
                 "peer predates protocol versioning; accepted as protocol {UNVERSIONED_PROTOCOL}"
             ),
-            Some((protocol, build)) if build != BUILD => tracing::warn!(
+            Some((protocol, build)) if build != BUILD || BUILD == UNKNOWN => tracing::warn!(
                 "peer runs build {build}, this side build {BUILD} (both protocol {protocol})"
             ),
             Some((protocol, _)) => {
@@ -176,7 +191,6 @@ mod tests {
                 record: None
             }
         );
-        hello.check().unwrap();
     }
 
     #[test]
@@ -189,7 +203,6 @@ mod tests {
                 record: None
             }
         );
-        hello.check().unwrap();
     }
 
     #[test]
@@ -205,16 +218,81 @@ mod tests {
 
     #[test]
     fn another_protocol_is_refused_naming_both() {
-        let msg = format!("{:#}", peer(PROTOCOL + 1).check().unwrap_err());
+        let msg = format!(
+            "{:#}",
+            Hello::decode(&peer(PROTOCOL + 1).encode()).unwrap_err()
+        );
         assert!(msg.contains("protocol mismatch"), "{msg}");
         assert!(msg.contains(&format!("protocol {}", PROTOCOL + 1)), "{msg}");
         assert!(msg.contains(&format!("protocol {PROTOCOL}")), "{msg}");
         assert!(msg.contains("build other") && msg.contains(BUILD), "{msg}");
-        peer(PROTOCOL).check().unwrap();
+        Hello::decode(&peer(PROTOCOL).encode()).unwrap();
+    }
+
+    /// Another protocol may drop or retype every field but `protocol`: it is
+    /// still refused as a mismatch.
+    #[test]
+    fn another_protocol_with_another_record_is_refused_as_a_mismatch() {
+        let bytes = [&[1u8][..], br#"{"protocol":2,"build":7,"links":[]}"#].concat();
+        let msg = format!("{:#}", Hello::decode(&bytes).unwrap_err());
+        assert!(msg.contains("protocol mismatch"), "{msg}");
+        assert!(msg.contains("protocol 2 (build unknown)"), "{msg}");
     }
 
     #[test]
     fn unreadable_record_is_an_error() {
         assert!(Hello::decode(b"\x01{not json").is_err());
+        assert!(Hello::decode(b"\x01{\"build\":\"x\"}").is_err());
+    }
+
+    fn other_build() -> Hello {
+        Hello {
+            liveness: true,
+            record: Some(Record {
+                protocol: PROTOCOL,
+                build: "other".into(),
+                transport: "ws".into(),
+            }),
+        }
+    }
+
+    #[test]
+    fn peer_log_notes_an_unversioned_peer_once() {
+        let log = PeerLog::default();
+        let unversioned = Hello::decode(&[1]).unwrap();
+        let lines = crate::testlog::capture(|| {
+            for _ in 0..3 {
+                log.note(&unversioned);
+            }
+        });
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("INFO"), "{lines:?}");
+        assert!(
+            lines[0].contains("predates protocol versioning"),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn peer_log_warns_of_another_build_once_per_change() {
+        let log = PeerLog::default();
+        let lines = crate::testlog::capture(|| {
+            log.note(&other_build());
+            log.note(&other_build());
+        });
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("WARN"), "{lines:?}");
+        assert!(
+            lines[0].contains("build other") && lines[0].contains(BUILD),
+            "{lines:?}"
+        );
+
+        let lines = crate::testlog::capture(|| log.note(&Hello::ours("ws")));
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let level = if BUILD == UNKNOWN { "WARN" } else { "INFO" };
+        assert!(lines[0].contains(level), "{lines:?}");
+
+        let lines = crate::testlog::capture(|| log.note(&other_build()));
+        assert_eq!(lines.len(), 1, "a change back went unlogged: {lines:?}");
     }
 }

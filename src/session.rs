@@ -71,15 +71,17 @@ pub async fn establish(t: Box<dyn Transport>, cfg: &SessionConfig, role: Role) -
         .await
         .map_err(|_| anyhow!("noise handshake timed out after {limit:?}"))?
         .context("noise handshake")?;
-    let peer = Hello::decode(chan.peer_hello())?;
-    if let Err(refusal) = peer.check() {
-        if role == Role::Initiator {
-            // The responder reads our protocol only in message 3: let it, so
-            // it can log the refusal too, until it hangs up or speaks.
-            let _ = tokio::time::timeout(limit, chan.recv()).await;
+    let peer = match Hello::decode(chan.peer_hello()) {
+        Ok(peer) => peer,
+        Err(refusal) => {
+            if role == Role::Initiator {
+                // The responder reads our protocol only in message 3: let it,
+                // so it can log the refusal too, until it hangs up or speaks.
+                let _ = tokio::time::timeout(limit, chan.recv()).await;
+            }
+            return Err(refusal);
         }
-        return Err(refusal);
-    }
+    };
     cfg.peer_log.note(&peer);
     Ok(Arc::new(Mux::start(
         chan,

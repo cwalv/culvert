@@ -826,6 +826,37 @@ async fn handle_incoming(
 mod tests {
     use super::*;
 
+    /// Hitting the unauthenticated-session cap warns once; a session admitted
+    /// after it ends that episode, so the next one warns again.
+    #[tokio::test]
+    async fn the_session_cap_warns_once_per_episode() {
+        let (held_tx, mut held_rx) = mpsc::unbounded_channel::<ServerTransport>();
+        let registry = SessionRegistry::new(ReliableConfig::DEFAULT, 1, move |t| {
+            let held_tx = held_tx.clone();
+            async move {
+                let _ = held_tx.send(t);
+            }
+        });
+        let mut attached = vec![];
+        let lines = crate::testlog::capture(|| {
+            attached.push(registry.attach("a", 0).unwrap());
+            for sid in ["b", "c", "d"] {
+                assert_eq!(registry.attach(sid, 0).err(), Some(Refusal::Busy));
+            }
+        });
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("WARN"), "{lines:?}");
+
+        held_rx.recv().await.unwrap().authenticated();
+        let lines = crate::testlog::capture(|| {
+            attached.push(registry.attach("e", 0).unwrap());
+            for sid in ["f", "g"] {
+                assert_eq!(registry.attach(sid, 0).err(), Some(Refusal::Busy));
+            }
+        });
+        assert_eq!(lines.len(), 1, "{lines:?}");
+    }
+
     #[test]
     fn dedup_drops_replayed_seqs() {
         let mut ep = Endpoint::new(1024);

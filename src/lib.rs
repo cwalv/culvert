@@ -16,4 +16,6 @@ pub mod proto;
 pub mod secure;
 pub mod serve;
 pub mod session;
+#[cfg(test)]
+mod testlog;
 pub mod transport;
