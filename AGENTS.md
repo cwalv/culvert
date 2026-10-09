@@ -507,7 +507,9 @@ if the server lacks `admission`. The typed cause at each of
 these points is `proto::Bye { cause, reason }`, logged with a `cause` field.
 A client the server hangs up on before any verdict (it does not pin the
 client's key) ends as `peer_closed` over either transport, the reason naming
-the client's public key and the server's `--peer-pub` to check.
+the client's public key and the server's `--peer-pub` to check; any other
+end before the verdict (a broken link, a decrypt error) keeps its own cause
+and names no keys.
 A client whose server takes part in admission waits for the verdict
 (`Admitted`, or `Bye` as an error) before `run` binds anything: binding a
 unix forward unlinks the path first, so a refused newcomer on the

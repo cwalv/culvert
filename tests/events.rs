@@ -572,6 +572,56 @@ async fn an_unpinned_client_is_told_which_key_to_check(kind: TransportKind, name
     .expect("test timed out");
 }
 
+/// A link that fails while the client waits for the verdict ends as that
+/// failure, not as a hang-up: its reason does not send anyone to the keys.
+#[tokio::test]
+async fn a_link_failing_before_the_verdict_is_not_blamed_on_keys() {
+    timeout(TEST_TIMEOUT, async {
+        let fx = Fixture::new("ev-preverdict");
+        let client = fx.client_cfg(vec![], &[]);
+        let server = fx.server_cfg(vec![], &[]);
+        let mut c = client.events.subscribe();
+        let (a, b) = mem::duplex();
+        let armed = Arc::new(AtomicBool::new(false));
+        let tamper = Tamper {
+            inner: Box::new(a),
+            armed: armed.clone(),
+            fault: Fault::Fail,
+        };
+        let (authenticated_tx, authenticated) = tokio::sync::oneshot::channel();
+        let (speak_tx, speak) = tokio::sync::oneshot::channel::<()>();
+        let silent_server = tokio::spawn(async move {
+            let hello = Hello::ours("mem", MuxConfig::DEFAULT.receive_window_bytes, None);
+            let mut chan = SecureChannel::responder(
+                Box::new(b),
+                &server.our_key,
+                &server.peer_pub,
+                &hello.encode(),
+            )
+            .await
+            .expect("responder handshake");
+            let _ = authenticated_tx.send(());
+            let _ = speak.await;
+            let _ = chan.send(b"anything but a verdict").await;
+            std::future::pending::<()>().await;
+        });
+        let client_task = tokio::spawn(async move {
+            session::establish(Box::new(tamper), &client, Role::Initiator).await
+        });
+        authenticated.await.unwrap();
+        armed.store(true, Ordering::Relaxed);
+        speak_tx.send(()).unwrap();
+        let e = down(&mut c, Cause::TransportError).await;
+        let reason = e.reason.unwrap_or_default();
+        assert!(reason.contains("the link broke"), "{reason}");
+        assert!(!reason.contains("--peer-pub"), "{reason}");
+        assert!(client_task.await.unwrap().is_err());
+        silent_server.abort();
+    })
+    .await
+    .expect("test timed out");
+}
+
 #[tokio::test]
 async fn an_unpinned_ws_client_is_told_which_key_to_check() {
     an_unpinned_client_is_told_which_key_to_check(TransportKind::Ws, "ev-unpin-ws").await;

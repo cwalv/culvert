@@ -365,16 +365,18 @@ async fn handshake(
                 (None, Ok(_), down) => {
                     use crate::mux::Down;
                     use crate::transport::LinkEnd;
-                    // An sse session the server dropped before admitting it
-                    // has nothing to resume: it was closed, not lost.
-                    let down = match down {
-                        Some(Down::Link(LinkEnd::SessionGone)) => Down::PeerClosed,
-                        down => down.unwrap_or(Down::Closed),
-                    };
-                    anyhow::Error::new(down).context(format!(
-                        "the server closed the session during the handshake: {}",
-                        crate::secure::unpinned_client_hint(&cfg.our_key)
-                    ))
+                    match down {
+                        // How a server ends a client whose key it does not
+                        // pin; over sse the session is then gone.
+                        Some(Down::PeerClosed | Down::Link(LinkEnd::SessionGone)) => {
+                            anyhow::Error::new(Down::PeerClosed).context(format!(
+                                "the server closed the session during the handshake: {}",
+                                crate::secure::unpinned_client_hint(&cfg.our_key)
+                            ))
+                        }
+                        down => anyhow::Error::new(down.unwrap_or(Down::Closed))
+                            .context("the session ended before the server admitted it"),
+                    }
                 }
             });
         };
