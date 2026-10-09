@@ -59,9 +59,12 @@ pub const SEGMENT_OVERHEAD: usize = 1 + 10 + 10 + 3;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Segment {
     /// A sequenced payload plus a piggybacked ack of the sender's receive side.
+    /// A byte string encodes exactly as a sequence of `u8` does, so either
+    /// reads the other.
     Data {
         seq: u64,
         ack: u64,
+        #[serde(with = "serde_bytes")]
         payload: Vec<u8>,
     },
     /// A standalone acknowledgement carrying no payload.
@@ -905,6 +908,43 @@ mod tests {
         let big = vec![0u8; 1024];
         assert!(ep.queue_outbound(big).is_ok());
         assert!(ep.queue_outbound(vec![0u8; 1]).is_err());
+    }
+
+    /// `Segment` as it was before `Data` carried a byte string.
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    enum SequenceSegment {
+        Data {
+            seq: u64,
+            ack: u64,
+            payload: Vec<u8>,
+        },
+        Ack {
+            ack: u64,
+        },
+    }
+
+    #[test]
+    fn data_is_the_same_bytes_as_a_sequence_of_u8() {
+        for len in [0, 1, 127, 128, 300, 16_384, crate::secure::NOISE_MSG_MAX] {
+            let payload: Vec<u8> = (0..len).map(|i| (i * 7 % 256) as u8).collect();
+            for (seq, ack) in [(1, 0), (128, 127), (u64::MAX, u64::MAX)] {
+                let ours = Segment::Data {
+                    seq,
+                    ack,
+                    payload: payload.clone(),
+                };
+                let theirs = SequenceSegment::Data {
+                    seq,
+                    ack,
+                    payload: payload.clone(),
+                };
+                let theirs_wire = postcard::to_stdvec(&theirs).unwrap();
+                assert_eq!(ours.encode(), theirs_wire, "len {len} seq {seq}");
+                assert_eq!(Segment::decode(&theirs_wire).unwrap(), ours);
+                let back: SequenceSegment = postcard::from_bytes(&ours.encode()).unwrap();
+                assert_eq!(back, theirs);
+            }
+        }
     }
 
     #[test]

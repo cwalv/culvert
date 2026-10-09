@@ -16,8 +16,13 @@ pub const DATA_FRAME_OVERHEAD: usize = 1 + 5 + 3;
 pub enum Frame {
     /// Open a new logical stream; the peer dials `dial` (an endpoint spec) on its side.
     Open { id: StreamId, dial: String },
-    /// Payload bytes for an open stream.
-    Data { id: StreamId, bytes: Vec<u8> },
+    /// Payload bytes for an open stream. A byte string encodes exactly as a
+    /// sequence of `u8` does, so either reads the other.
+    Data {
+        id: StreamId,
+        #[serde(with = "serde_bytes")]
+        bytes: Vec<u8>,
+    },
     /// Grant the peer additional flow-control credit (bytes) for a stream.
     Credit { id: StreamId, bytes: u32 },
     /// Close a stream, optionally with an error reason.
@@ -105,6 +110,40 @@ mod tests {
         };
         assert!(frame.encode().len() <= crate::secure::MAX_PLAINTEXT);
     }
+
+    /// `Frame` as it was before `Data` carried a byte string.
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    enum SequenceFrame {
+        Open { id: StreamId, dial: String },
+        Data { id: StreamId, bytes: Vec<u8> },
+        Credit { id: StreamId, bytes: u32 },
+        Close { id: StreamId, error: Option<String> },
+        Ping,
+    }
+
+    #[test]
+    fn data_is_the_same_bytes_as_a_sequence_of_u8() {
+        for len in [0, 1, 127, 128, 300, 16_384, MAX_CHUNK_PAYLOAD] {
+            let bytes: Vec<u8> = (0..len).map(|i| (i * 7 % 256) as u8).collect();
+            for id in [1, 127, 128, StreamId::MAX] {
+                let ours = Frame::Data {
+                    id,
+                    bytes: bytes.clone(),
+                };
+                let theirs = SequenceFrame::Data {
+                    id,
+                    bytes: bytes.clone(),
+                };
+                let theirs_wire = postcard::to_stdvec(&theirs).unwrap();
+                assert_eq!(ours.encode(), theirs_wire, "len {len} id {id}");
+                assert_eq!(Frame::decode(&theirs_wire).unwrap(), ours);
+                let back: SequenceFrame = postcard::from_bytes(&ours.encode()).unwrap();
+                assert_eq!(back, theirs);
+            }
+        }
+    }
+
+    const MAX_CHUNK_PAYLOAD: usize = crate::secure::MAX_PLAINTEXT - DATA_FRAME_OVERHEAD;
 
     #[test]
     fn decode_rejects_garbage() {
