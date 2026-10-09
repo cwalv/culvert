@@ -46,6 +46,21 @@ fn body() -> Arc<Vec<u8>> {
 /// declare the other silent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn parallel_downloads_over_sse_never_redial() {
+    let dials = Arc::new(AtomicUsize::new(0));
+    let counted = dials.clone();
+    tokio::time::timeout(BOUND, downloads(counted))
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "{STREAMS} parallel downloads missed {BOUND:?}; the link was dialed {} times",
+                dials.load(Ordering::Relaxed)
+            )
+        });
+    assert_eq!(dials.load(Ordering::Relaxed), 1, "the link was redialed");
+}
+
+/// Sets up the session, counting dials in `dials`, and runs the downloads.
+async fn downloads(dials: Arc<AtomicUsize>) {
     let mut cfg = Config::default();
     cfg.transport.sse.receive_window_bytes = 2 << 20;
     // A short inbound queue makes the server refuse some `/push`es for sure.
@@ -78,10 +93,9 @@ async fn parallel_downloads_over_sse_never_redial() {
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
 
-    let dials = Arc::new(AtomicUsize::new(0));
     let dialer = Counting {
         inner: HttpDialer::new(&format!("http://{addr}"), &cfg).unwrap(),
-        dials: dials.clone(),
+        dials,
     };
     let t = HttpClientTransport::over_dialer(Arc::new(dialer), &cfg)
         .await
@@ -99,19 +113,11 @@ async fn parallel_downloads_over_sse_never_redial() {
             stream.read_to_end(&mut got).await.map(|_| got)
         })
     });
-    let done = tokio::time::timeout(BOUND, futures::future::join_all(downloads))
-        .await
-        .unwrap_or_else(|_| {
-            panic!(
-                "{STREAMS} parallel downloads missed {BOUND:?}; the link was dialed {} times",
-                dials.load(Ordering::Relaxed)
-            )
-        });
+    let done = futures::future::join_all(downloads).await;
     for (n, got) in done.into_iter().enumerate() {
         let got = got.unwrap().unwrap_or_else(|e| panic!("stream {n}: {e:#}"));
         assert_eq!(got.len(), BYTES, "stream {n}");
         assert!(got == *file, "stream {n} corrupt");
     }
-    assert_eq!(dials.load(Ordering::Relaxed), 1, "the link was redialed");
     server.abort();
 }
