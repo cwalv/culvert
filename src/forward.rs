@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::pin::Pin;
@@ -650,7 +651,7 @@ async fn carry(
             stat.on_open();
         }
         let draining = route.draining.clone();
-        let relayed = attempt(route, at, sock, &mut replay, cfg.copy_buffer_bytes as usize).await;
+        let relayed = attempt(route, at, sock, &mut replay, cfg).await;
         if !matches!(relayed.failed, Some((Cause::Shutdown, _))) {
             break relayed;
         }
@@ -676,13 +677,13 @@ async fn attempt(
     at: &Endpoints,
     sock: &mut dyn Socket,
     replay: &mut Replay,
-    buffer: usize,
+    cfg: &ForwardConfig,
 ) -> Relayed {
     let stream = route.mux.open(at.dial.clone()).await;
     let down = route.mux.watch();
     drop(route.mux);
     let events = StreamEvents::open(&route.scope, at, stream.id());
-    let relayed = relay(sock, replay, stream, down, buffer).await;
+    let relayed = relay(sock, replay, stream, down, cfg).await;
     events.closed(&relayed);
     relayed
 }
@@ -701,14 +702,7 @@ pub async fn carry_on(
         scope: scope.clone(),
         draining: Draining::default(),
     };
-    attempt(
-        route,
-        at,
-        sock,
-        &mut Replay::up_to(0),
-        cfg.copy_buffer_bytes as usize,
-    )
-    .await
+    attempt(route, at, sock, &mut Replay::up_to(0), cfg).await
 }
 
 /// Run the accepting side: for every peer-initiated `Open`, dial the
@@ -791,14 +785,7 @@ pub async fn run_accept_side(
                 }
             };
             let mut sock = sock;
-            let relayed = relay(
-                &mut *sock,
-                &mut Replay::up_to(0),
-                stream,
-                down,
-                cfg.copy_buffer_bytes as usize,
-            )
-            .await;
+            let relayed = relay(&mut *sock, &mut Replay::up_to(0), stream, down, &cfg).await;
             events.closed(&relayed);
         });
     }
@@ -841,34 +828,57 @@ impl Replay {
 }
 
 /// Copies both ways until both directions finish or the mux goes down,
-/// starting with what `replay` holds. Holds no [`Mux`], so dropping the
-/// session takes its relays down.
+/// starting with what `replay` holds. Once the mux is down, what the peer
+/// sent before is still handed to the local socket, for up to
+/// `forward.down_drain_ms`, before the relay ends. Holds no [`Mux`], so
+/// dropping the session takes its relays down.
 async fn relay(
     sock: &mut dyn Socket,
     replay: &mut Replay,
     mut stream: Stream,
     down: DownWatch,
-    buffer: usize,
+    cfg: &ForwardConfig,
 ) -> Relayed {
+    let buffer = cfg.copy_buffer_bytes as usize;
+    let delivered = AtomicBool::new(false);
     let mut local = Counted {
         inner: sock,
         replay,
         read: 0,
         written: 0,
+        delivered: &delivered,
     };
-    let failed = tokio::select! {
-        copied = tokio::io::copy_bidirectional_with_sizes(&mut local, &mut stream, buffer, buffer) => match copied {
-            Ok(_) => None,
-            Err(e) => match Refused::of(&e) {
-                Some(refused) => Some(peer_refusal(refused)),
-                None if down.is_down() => Some((Cause::TunnelDown, "tunnel down".to_string())),
-                None => {
-                    tracing::debug!("forward relay ended: {e}");
-                    Some((Cause::IoError, e.to_string()))
-                }
-            },
+    let tunnel_down = || Some((Cause::TunnelDown, "tunnel down".to_string()));
+    let copied = {
+        let copy =
+            tokio::io::copy_bidirectional_with_sizes(&mut local, &mut stream, buffer, buffer);
+        tokio::pin!(copy);
+        tokio::select! {
+        copied = &mut copy => Some(copied),
+        () = down.clone().closed() => {
+            // The peer's last bytes, and its EOF, may be queued behind the
+            // frame that took the mux down: deliver them, but stop waiting
+            // on a local side whose bytes can no longer go anywhere.
+            let drained = std::future::poll_fn(|cx| match copy.as_mut().poll(cx) {
+                Poll::Ready(copied) => Poll::Ready(Some(copied)),
+                Poll::Pending if delivered.load(Ordering::Relaxed) => Poll::Ready(None),
+                Poll::Pending => Poll::Pending,
+            });
+            tokio::time::timeout(ms(cfg.down_drain_ms), drained).await.ok().flatten()
+        }
+        }
+    };
+    let failed = match copied {
+        None => tunnel_down(),
+        Some(Ok(_)) => None,
+        Some(Err(e)) => match Refused::of(&e) {
+            Some(refused) => Some(peer_refusal(refused)),
+            None if down.is_down() => tunnel_down(),
+            None => {
+                tracing::debug!("forward relay ended: {e}");
+                Some((Cause::IoError, e.to_string()))
+            }
         },
-        () = down.clone().closed() => Some((Cause::TunnelDown, "tunnel down".to_string())),
     };
     Relayed {
         to_peer: local.read,
@@ -884,6 +894,8 @@ struct Counted<'a> {
     replay: &'a mut Replay,
     read: u64,
     written: u64,
+    /// Set once the peer's EOF has been handed on (the write half shut).
+    delivered: &'a AtomicBool,
 }
 
 impl AsyncRead for Counted<'_> {
@@ -941,7 +953,9 @@ impl AsyncWrite for Counted<'_> {
         mut self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
     ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut *self.inner).poll_shutdown(cx)
+        ready!(Pin::new(&mut *self.inner).poll_shutdown(cx))?;
+        self.delivered.store(true, Ordering::Relaxed);
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -1017,6 +1031,58 @@ async fn idle_probe(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::MuxConfig;
+    use crate::mux::Peer;
+    use crate::proto::{Bye, Cause as ProtoCause};
+    use crate::secure::SecureChannel;
+
+    async fn mux_pair() -> (Mux, Mux) {
+        let server = crate::keys::generate().unwrap();
+        let client = crate::keys::generate().unwrap();
+        let (a, b) = crate::transport::mem::duplex();
+        let (c, s) = tokio::join!(
+            SecureChannel::initiator(Box::new(a), &client.private, &server.public, &[]),
+            SecureChannel::responder(Box::new(b), &server.private, &client.public, &[]),
+        );
+        let peer = Peer::like(&MuxConfig::DEFAULT);
+        (
+            Mux::start(c.unwrap(), true, MuxConfig::DEFAULT, peer),
+            Mux::start(s.unwrap(), false, MuxConfig::DEFAULT, peer),
+        )
+    }
+
+    /// A peer that ends the session sends its Bye behind its last bytes:
+    /// those still reach a local socket that takes them only after the mux
+    /// is down, and then its EOF.
+    #[tokio::test]
+    async fn bytes_received_before_the_mux_goes_down_reach_the_local_socket() {
+        let (client, server) = mux_pair().await;
+        let mut out = client.open("unix:/x").await;
+        out.write_all(b"!").await.unwrap();
+        let (_, inbound) = server.accept().await.unwrap();
+        let (mut local, relay_end) = tokio::io::duplex(16);
+        let down = server.watch();
+        let relaying = tokio::spawn(async move {
+            let mut sock: Box<dyn Socket> = Box::new(relay_end);
+            let cfg = ForwardConfig::DEFAULT;
+            relay(&mut *sock, &mut Replay::up_to(0), inbound, down, &cfg).await
+        });
+        let data = vec![7u8; 100_000];
+        out.write_all(&data).await.unwrap();
+        out.shutdown().await.unwrap();
+        client.finish(Some(Bye {
+            cause: ProtoCause::Done,
+            reason: "done".into(),
+        }));
+        tokio::time::timeout(std::time::Duration::from_secs(5), server.closed())
+            .await
+            .unwrap();
+        let mut got = Vec::new();
+        local.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got.len(), 1 + data.len());
+        let relayed = relaying.await.unwrap();
+        assert_eq!(relayed.from_peer, 1 + data.len() as u64);
+    }
 
     #[test]
     fn dial_policy_denies_by_default() {

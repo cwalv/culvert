@@ -321,6 +321,11 @@ pub struct ForwardConfig {
     /// refuse it because it is shutting down; one that sent more is closed
     /// instead. `0` closes every such connection.
     pub replay_bytes: u32,
+    /// Once a session goes down, how long each of its forwarded connections
+    /// still gets to hand its local socket what the peer sent before (up to
+    /// the peer's EOF), in milliseconds, before it is closed. A peer that
+    /// ends a session sends its `Bye` behind its last bytes.
+    pub down_drain_ms: u64,
     pub probe: ProbeConfig,
 }
 
@@ -495,6 +500,7 @@ impl ForwardConfig {
         session_wait_ms: 30_000,
         bind_retry_ms: 50,
         replay_bytes: 64 * 1024,
+        down_drain_ms: 2_000,
         probe: ProbeConfig::DEFAULT,
     };
 }

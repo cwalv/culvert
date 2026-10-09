@@ -78,6 +78,7 @@
         "session_wait_ms": 30000,
         "bind_retry_ms": 50,
         "replay_bytes": 65536,
+        "down_drain_ms": 2000,
         "probe": {
           "enabled": true,
           "idle_ms": 60000,
@@ -472,6 +473,13 @@
           "minimum": 0,
           "description": "Most bytes a forwarded connection may send before the peer's first reply and still start over on the next session, should the peer refuse it because it is shutting down; one that sent more is closed instead. `0` closes every such connection. Default: 65536. Each side may set its own value.",
           "default": 65536
+        },
+        "down_drain_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Once a session goes down, how long each of its forwarded connections still gets to hand its local socket what the peer sent before (up to the peer's EOF), in milliseconds, before it is closed. A peer that ends a session sends its `Bye` behind its last bytes. Default: 2000. Each side may set its own value.",
+          "default": 2000
         },
         "probe": {
           "$ref": "#/$defs/ProbeConfig",
