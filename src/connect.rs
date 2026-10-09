@@ -23,11 +23,19 @@ pub async fn run(args: ConnectArgs) -> Result<()> {
         .collect::<Result<_>>()?;
     let policy = Arc::new(DialPolicy::parse(&args.allow_dial)?);
     crate::serve::log_dial_policy(&policy);
-    let reconnect = tuning.reconnect.clone();
+    let telemetry = tuning.telemetry.clone();
     let cfg = SessionConfig::new(our_key, peer_pub, forwards, policy, tuning);
+    tokio::select! {
+        r = dial_loop(&args, &cfg) => r,
+        never = cfg.metrics.log_periodically(&telemetry) => match never {},
+    }
+}
 
+/// Run sessions back to back, per `reconnect`.
+async fn dial_loop(args: &ConnectArgs, cfg: &SessionConfig) -> Result<()> {
+    let reconnect = &cfg.tuning.reconnect;
     if !reconnect.enabled {
-        return run_session(&args, &cfg).await;
+        return run_session(args, cfg).await;
     }
 
     let min_backoff = ms(reconnect.backoff_initial_ms);
@@ -36,7 +44,7 @@ pub async fn run(args: ConnectArgs) -> Result<()> {
     let mut backoff = min_backoff;
     loop {
         let started = Instant::now();
-        match run_session(&args, &cfg).await {
+        match run_session(args, cfg).await {
             Ok(()) => tracing::warn!("culvert connect: tunnel dropped"),
             Err(e) => tracing::warn!("culvert connect: session failed: {e:#}"),
         }

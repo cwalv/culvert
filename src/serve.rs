@@ -29,7 +29,9 @@ pub async fn run(args: ServeArgs) -> Result<()> {
     let policy = Arc::new(DialPolicy::parse(&args.allow_dial)?);
 
     let base = normalize_base(&args.base_path);
+    let telemetry = tuning.telemetry.clone();
     let cfg = SessionConfig::new(our_key, peer_pub, forwards.clone(), policy.clone(), tuning);
+    let metrics = cfg.metrics.clone();
     let app = router(&base, cfg);
 
     let listener = tokio::net::TcpListener::bind(&args.listen)
@@ -52,8 +54,10 @@ pub async fn run(args: ServeArgs) -> Result<()> {
     }
     log_dial_policy(&policy);
 
-    axum::serve(listener, app).await.context("axum serve")?;
-    Ok(())
+    tokio::select! {
+        r = axum::serve(listener, app) => r.context("axum serve"),
+        never = metrics.log_periodically(&telemetry) => match never {},
+    }
 }
 
 /// Trim a trailing slash; "/" becomes "" (mount routes at the root).

@@ -8,6 +8,7 @@ use anyhow::{anyhow, Context, Result};
 
 use crate::config::{ms, Config};
 use crate::forward::{self, DialPolicy, Forward};
+use crate::metrics::Metrics;
 use crate::mux::{self, Mux};
 use crate::secure::SecureChannel;
 use crate::transport::Transport;
@@ -19,6 +20,7 @@ pub struct SessionConfig {
     pub forwards: Vec<Forward>,
     pub policy: Arc<DialPolicy>,
     pub tuning: Config,
+    pub metrics: Arc<Metrics>,
 }
 
 impl SessionConfig {
@@ -35,6 +37,7 @@ impl SessionConfig {
             forwards,
             policy,
             tuning,
+            metrics: Arc::default(),
         }
     }
 }
@@ -75,8 +78,8 @@ pub async fn establish(t: Box<dyn Transport>, cfg: &SessionConfig, role: Role) -
 /// mux is down, so every relay still using it fails.
 pub async fn run(mux: Arc<Mux>, cfg: &SessionConfig, stop: impl Future<Output = ()>) -> Result<()> {
     let res = tokio::select! {
-        r = forward::run_listen_side(mux.clone(), cfg.forwards.clone(), &cfg.tuning) => r.context("forward listen side"),
-        r = forward::run_accept_side(mux.clone(), cfg.policy.clone(), &cfg.tuning) => r.context("forward accept side"),
+        r = forward::run_listen_side(mux.clone(), cfg.forwards.clone(), &cfg.tuning, &cfg.metrics) => r.context("forward listen side"),
+        r = forward::run_accept_side(mux.clone(), cfg.policy.clone(), cfg.metrics.clone()) => r.context("forward accept side"),
         () = stop => Ok(()),
     };
     mux.close();

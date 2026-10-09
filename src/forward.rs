@@ -6,8 +6,8 @@ use anyhow::{bail, Context, Result};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 
-use crate::config::{ms, Config, ProbeConfig, TelemetryConfig};
-use crate::metrics;
+use crate::config::{ms, Config, ProbeConfig};
+use crate::metrics::{ForwardStat, Metrics};
 use crate::mux::{Mux, Stream};
 
 /// A forwardable endpoint: a Unix-domain socket path or a TCP host:port.
@@ -176,26 +176,30 @@ pub async fn dial(ep: &Endpoint) -> Result<Box<dyn Socket>> {
 /// The listeners and probes live inside this future rather than in spawned
 /// tasks, so dropping it closes the listeners synchronously and the next
 /// session can bind the same endpoints immediately.
-pub async fn run_listen_side(mux: Arc<Mux>, forwards: Vec<Forward>, cfg: &Config) -> Result<()> {
+pub async fn run_listen_side(
+    mux: Arc<Mux>,
+    forwards: Vec<Forward>,
+    cfg: &Config,
+    metrics: &Metrics,
+) -> Result<()> {
     // Callers select! this against the accept side, where the first future to
     // finish ends the session — so with nothing to listen on, pend forever
     // rather than return.
     if forwards.is_empty() {
         std::future::pending::<()>().await;
     }
-    spawn_telemetry_logger(&cfg.telemetry);
     let mut loops: Vec<Pin<Box<dyn Future<Output = ()> + Send>>> = Vec::new();
     for fwd in forwards {
         let listener = bind_listener(&fwd.listen).await?;
         let dial_spec = fwd.dial_on_peer.to_spec();
-        let stat = metrics::registry().forward(&dial_spec);
+        let stat = metrics.forward(&dial_spec);
         // Idle-gated active dial-check: real traffic (on_open/on_close)
         // suppresses it, so it adds traffic only in quiet times.
         if cfg.forward.probe.enabled {
             let probe = idle_probe(
                 mux.clone(),
                 dial_spec.clone(),
-                stat,
+                stat.clone(),
                 cfg.forward.probe.clone(),
             );
             loops.push(Box::pin(probe));
@@ -207,12 +211,7 @@ pub async fn run_listen_side(mux: Arc<Mux>, forwards: Vec<Forward>, cfg: &Config
     Ok(())
 }
 
-async fn accept_loop(
-    listener: Listener,
-    mux: Arc<Mux>,
-    dial_spec: String,
-    stat: &'static metrics::ForwardStat,
-) {
+async fn accept_loop(listener: Listener, mux: Arc<Mux>, dial_spec: String, stat: Arc<ForwardStat>) {
     loop {
         let sock = match listener.accept().await {
             Ok(sock) => sock,
@@ -224,6 +223,7 @@ async fn accept_loop(
         let stream = mux.open(dial_spec.clone()).await;
         stat.on_open();
         let down = mux.closed();
+        let stat = stat.clone();
         tokio::spawn(async move {
             match relay(sock, stream, down).await {
                 Ok((to_peer, from_peer)) => stat.on_close(to_peer, from_peer),
@@ -249,10 +249,14 @@ async fn accept_loop(
 /// to map what this host can reach. `err:notallowed` is deliberately distinct
 /// from `err:denied`, which is the OS refusing the dial (EACCES) on an allowed
 /// endpoint — the two mean opposite fixes.
-pub async fn run_accept_side(mux: Arc<Mux>, policy: Arc<DialPolicy>, cfg: &Config) -> Result<()> {
-    spawn_telemetry_logger(&cfg.telemetry);
+pub async fn run_accept_side(
+    mux: Arc<Mux>,
+    policy: Arc<DialPolicy>,
+    metrics: Arc<Metrics>,
+) -> Result<()> {
     while let Some((dial_spec, mut stream)) = mux.accept().await {
         let policy = policy.clone();
+        let metrics = metrics.clone();
         let down = mux.closed();
         tokio::spawn(async move {
             if let Some(real) = dial_spec.strip_prefix("probe:") {
@@ -282,12 +286,10 @@ pub async fn run_accept_side(mux: Arc<Mux>, policy: Arc<DialPolicy>, cfg: &Confi
                 // One shared stat, not one per requested spec: a peer choosing
                 // arbitrary specs must not grow the registry.
                 tracing::warn!("refused dial of non-allowed endpoint '{dial_spec}'");
-                metrics::registry()
-                    .forward("notallowed")
-                    .on_dial_failure("notallowed");
+                metrics.forward("notallowed").on_dial_failure("notallowed");
                 return;
             }
-            let stat = metrics::registry().forward(&dial_spec);
+            let stat = metrics.forward(&dial_spec);
             let sock = match dial(&ep).await {
                 Ok(sock) => sock,
                 Err(e) => {
@@ -340,12 +342,7 @@ fn classify_dial_error(e: &anyhow::Error) -> String {
 /// had no live connection for `idle_ms`, open a `probe:<spec>` stream; the peer
 /// dials the target and returns a status payload. Records the result and warns
 /// on failure. Adds no traffic while the forward is in use.
-async fn idle_probe(
-    mux: Arc<Mux>,
-    dial_spec: String,
-    stat: &'static metrics::ForwardStat,
-    cfg: ProbeConfig,
-) {
+async fn idle_probe(mux: Arc<Mux>, dial_spec: String, stat: Arc<ForwardStat>, cfg: ProbeConfig) {
     let idle = ms(cfg.idle_ms);
     let interval = ms(cfg.interval_ms);
     let timeout = ms(cfg.timeout_ms);
@@ -379,26 +376,6 @@ async fn idle_probe(
             stat.on_probe(&result);
         }
     }
-}
-
-/// Start the periodic per-forward telemetry logger once per process; the
-/// first session's config sets its period, as the registry it logs is
-/// process-wide.
-fn spawn_telemetry_logger(cfg: &TelemetryConfig) {
-    use std::sync::OnceLock;
-    static STARTED: OnceLock<()> = OnceLock::new();
-    if !cfg.enabled || STARTED.set(()).is_err() {
-        return;
-    }
-    let period = ms(cfg.interval_ms);
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(period).await;
-            for (spec, summary) in metrics::registry().all() {
-                tracing::info!(forward = %spec, "telemetry: {summary}");
-            }
-        }
-    });
 }
 
 #[cfg(test)]

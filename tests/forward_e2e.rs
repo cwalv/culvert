@@ -74,7 +74,7 @@ async fn run_test(allow_echo: bool) {
             .await
             .expect("server noise handshake");
             let mux = Arc::new(Mux::start(chan, false, MuxConfig::DEFAULT));
-            let _ = forward::run_accept_side(mux, policy, &Config::DEFAULT).await;
+            let _ = forward::run_accept_side(mux, policy, Default::default()).await;
         }
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -101,7 +101,9 @@ async fn run_test(allow_echo: bool) {
         listen: Endpoint::Unix(client_path.to_str().unwrap().to_string()),
         dial_on_peer: Endpoint::Unix(echo_path.to_str().unwrap().to_string()),
     }];
-    tokio::spawn(forward::run_listen_side(mux, forwards, &Config::DEFAULT));
+    tokio::spawn(async move {
+        forward::run_listen_side(mux, forwards, &Config::DEFAULT, &Default::default()).await
+    });
 
     // Wait for the client-side listener socket to actually exist before dialing it.
     for _ in 0..200 {

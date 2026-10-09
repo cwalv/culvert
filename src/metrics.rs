@@ -11,9 +11,12 @@
 //! silent past a threshold. Real traffic always suppresses it.
 
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+use crate::config::{ms, TelemetryConfig};
 
 /// Monotonic process clock base, for `last_activity` idle math.
 fn base() -> Instant {
@@ -125,25 +128,17 @@ impl ForwardStat {
     }
 }
 
-/// Process-global per-forward registry. Forwards are inherently process-scoped,
-/// so a global avoids threading a handle through serve/connect signatures.
+/// One instance's per-forward registry, shared by all of its sessions.
 #[derive(Default)]
 pub struct Metrics {
-    forwards: Mutex<HashMap<String, &'static ForwardStat>>,
+    forwards: Mutex<HashMap<String, Arc<ForwardStat>>>,
 }
 
 impl Metrics {
-    /// Get (or create) the stat for a forward keyed by its dial spec. The stat is
-    /// leaked to obtain a `'static` handle — there is a small, fixed number of
-    /// forwards per process, so this never grows unbounded.
-    pub fn forward(&self, spec: &str) -> &'static ForwardStat {
+    /// Get (or create) the stat for a forward keyed by its dial spec.
+    pub fn forward(&self, spec: &str) -> Arc<ForwardStat> {
         let mut map = self.forwards.lock().expect("metrics registry poisoned");
-        if let Some(s) = map.get(spec) {
-            return s;
-        }
-        let leaked: &'static ForwardStat = Box::leak(Box::new(ForwardStat::default()));
-        map.insert(spec.to_string(), leaked);
-        leaked
+        map.entry(spec.to_string()).or_default().clone()
     }
 
     /// Snapshot of every known forward's summary, for periodic logging.
@@ -153,10 +148,18 @@ impl Metrics {
         out.sort_by(|a, b| a.0.cmp(&b.0));
         out
     }
-}
 
-/// The process-global metrics registry.
-pub fn registry() -> &'static Metrics {
-    static REG: OnceLock<Metrics> = OnceLock::new();
-    REG.get_or_init(Metrics::default)
+    /// Log every forward's summary each `telemetry.interval_ms`; never returns.
+    pub async fn log_periodically(&self, cfg: &TelemetryConfig) -> Infallible {
+        if !cfg.enabled {
+            return std::future::pending().await;
+        }
+        let period = ms(cfg.interval_ms);
+        loop {
+            tokio::time::sleep(period).await;
+            for (spec, summary) in self.all() {
+                tracing::info!(forward = %spec, "telemetry: {summary}");
+            }
+        }
+    }
 }
