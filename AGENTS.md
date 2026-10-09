@@ -251,9 +251,10 @@ Baseline at 211caf6 (24-core host, 5 reps), the numbers a change should move:
    One Noise message ≈ 65519 plaintext bytes max.
 3. **Mux** (`src/proto.rs` frames; `src/mux.rs`) — many logical streams over one
    secure channel. Frames: `Open{id,dial}`, `Data{id,bytes}`, `Credit{id,bytes}`,
-   `Close{id,error}`, `Ping`, and the server's session verdict `Admitted`
-/ `Bye{cause,reason}` (sent only to a client whose record carries
-`admission`); `postcard`-encoded (payloads as byte strings,
+   `Close{id,error}`, `Ping`, the server's session verdict `Admitted`, and
+   `Bye{cause,reason}` (the server's refusals and replacements, and either
+   side's `shutdown`; sent only to a peer whose record carries
+   `admission`); `postcard`-encoded (payloads as byte strings,
    which encode exactly as a sequence of `u8`), one frame per Noise message.
    `mux.max_chunk_bytes` = 16 KiB per Data payload, a limit the sender sets
    for itself: the receiver accepts any `Data` that fits one Noise message.
@@ -293,17 +294,42 @@ Baseline at 211caf6 (24-core host, 5 reps), the numbers a change should move:
    payload and ignore ours, so they are never timed out and never time us
    out. A frame that does not decode is dropped (a later build of the same
    protocol may send one) and warned about once. The mux **goes down** when the transport ends, a frame
-   fails to decrypt, the peer falls silent, or `Mux::close` is called, and
+   fails to decrypt, the peer falls silent, `Mux::finish` has put its last
+   frame on the transport, or `Mux::close` is called, and
    going down fails every stream, open or opened later: reads error once
    drained, writes error, `accept` returns `None`, and `Mux::closed()`
    resolves. Relays race their copy against `Mux::closed()`, so a forwarded
    local socket sees EOF (and refuses further writes) within the dead-peer
    bound of any drop, even one whose peer side had already half-closed.
+   `Mux::finish(bye)` sends its last frame (the `Bye`, or a `Ping` toward a
+   peer without admission) behind everything already queued; after the mux
+   goes down its driver closes the transport sink (`TransportSink::close`),
+   and `Mux::flushed()` resolves once that is done: the ws socket has had
+   its Close answered (its reader drains, so a socket is never closed with
+   unread input, which would reset it and lose what it had not sent), the sse
+   client has posted everything, the sse server pump has handed its backlog
+   down. `Mux::close` drops whatever is still queued. A stream the accepting
+   side does not take on is closed with `Close.error = "<cause>: <reason>"`
+   (`dial_failed`, `dial_timeout`, `not_allowed`, `bad_spec`, `shutdown`);
+   the listening side's stream then fails both ways with `mux::Refused`
+   (older peers send no error and ignore ours).
 4. **Forwarder** — binds the `--forward` listeners (`unix:`/`tcp:` per
    `forward::{Endpoint, Forward}`), maps each accepted connection to a mux stream
-   carrying the peer-side dial spec; the peer dials that endpoint and copies bytes.
-   The listeners and idle probes live inside the listen-side future, so dropping
-   it closes them synchronously.
+   carrying the peer-side dial spec; the peer dials that endpoint (within
+   `forward.dial_timeout_ms`) and copies bytes. The listeners belong to the
+   process, not the session (`forward::Listeners`, one per `SessionConfig`
+   and its clones): the first main session admitted binds them, and they,
+   their accept loops and idle probes live on across later sessions, each
+   session publishing itself through a watch while it runs (held weakly, so
+   the listeners never keep a tunnel up). A connection accepted while no
+   session is up waits up to `forward.session_wait_ms` for the next one. A
+   client whose forward cannot be bound ends `connect` (`forward::BindFailed`,
+   naming the path, who owns the file in the way and who the process runs
+   as); a server emits `forward_bind_failed`, keeps the session and its other
+   forwards, and tries that forward again at its next main session. A client
+   taken over releases its listeners until it is admitted again. A unix path
+   is unlinked on release only while it is still the socket this side bound
+   (same device and inode).
 
 **Handshake payload** (`src/hello.rs`): each side's Noise handshake payload
 (msg2 from the responder, msg3 from the initiator, read only from an
@@ -347,11 +373,26 @@ signal fires, then closes the mux so stray relays fail too, and returns an
 error saying why for every end but the stop (the peer's `Bye`, the mux's
 `Down`, or the forwarder's failure).
 
+**Shutdown** (`session::Shutdown`, `SessionConfig.shutdown`). `serve` and
+`connect` begin it on the first SIGTERM or SIGINT. Each running session then
+ends through `session::shut_down`: the listeners are released (unix paths
+unlinked), open streams get `session.shutdown_drain_ms` to finish while new
+ones from the peer are refused with `shutdown`, then `Bye{cause: Shutdown}`
+goes out behind everything queued and the session waits up to
+`session.shutdown_flush_ms` for `Mux::flushed`; both ends emit
+`session_down` with cause `shutdown` (on ws this is how a client tells a
+server restart from `peer_closed`). `serve` waits for its sessions (bounded
+by the drain plus twice the flush), `connect` stops redialing, and both exit
+0.
+
 **Lifecycle events** (`src/events.rs`). Every session attempt emits
 `session_up` once admitted and exactly one `session_down` (a `Lifecycle`
 dropped unended emits `stopped`); forward listeners emit `forward_bound` /
-`forward_unbound`, forwarded streams `stream_open` / `stream_closed` with
-the bytes they moved. Each is one JSON line on stderr, every field always
+`forward_unbound` for the process (`session` null) and, on a server whose
+forward cannot be bound, `forward_bind_failed` (cause `forward_failed`, the
+reason naming the path and its owner); forwarded streams `stream_open` /
+`stream_closed` with the bytes they moved, the listening side's
+`stream_closed` carrying the cause the peer refused the stream with. Each is one JSON line on stderr, every field always
 present, schema `culvert.event.v1`; a line stderr cannot take is lost, never
 a panic (`Events::to` picks another writer: the test fixtures discard the
 lines through `stack::quiet` and read events by subscribing). With
@@ -366,7 +407,8 @@ cause is typed where it arises: `mux::Down` (peer closed, silent, decrypt,
 transport), `transport::LinkEnd` (the reliable pumps record session gone,
 expired, overflow in a slot the channel halves report), `proto::Bye`,
 `session::{HandshakeTimeout, NoVerdict}`, `hello::ProtocolMismatch`;
-`events::Cause::of_error` walks an error's chain for them. Tests subscribe
+`events::Cause::of_error` walks an error's chain for them; a stream's
+refusal is `mux::Refused`, its cause read back from `Close.error`. Tests subscribe
 with `SessionConfig.events.subscribe()` and await events (`tests/events.rs`,
 one per cause; `tests/otlp*.rs` against a mock collector;
 `tests/process_events.rs` runs the binary for its stderr lines and export).
@@ -377,10 +419,10 @@ forwards (on both ends). A new main session is judged against the live one
 (`serve::judge`): no live one, admitted; the same client `instance`
 reconnecting, or a live one unheard (no inbound frame) for
 `mux.dead_peer_timeout_ms`, **superseded**; the newcomer asked `take_over`,
-the live one is **taken over**; otherwise the newcomer is **refused**. A
-replaced session releases its listeners at once, and the new one waits up to
-`session.takeover_timeout_ms` for that before binding; only then is the
-replaced session's client told why, within as long again. A side client
+the live one is **taken over**; otherwise the newcomer is **refused**. The
+server's listeners stay bound across the change: the newcomer is admitted
+at once and new connections go to it, while the replaced session's client
+is told why within `session.takeover_timeout_ms`. A side client
 reads the server's handshake payload before sending its own and stops there
 if the server lacks `admission`. The typed cause at each of
 these points is `proto::Bye { cause, reason }`, logged with a `cause` field.
@@ -389,8 +431,8 @@ A client whose server takes part in admission waits for the verdict
 unix forward unlinks the path first, so a refused newcomer on the
 incumbent's host would otherwise cut its listener off. `connect::dial_loop`
 logs a refusal once per `session.refusal_log_interval_ms` and redials with
-its backoff; taken over, it waits `reconnect.bumped_backoff_ms` and stops
-asking to take over. **Side** sessions (`SessionConfig::role`) skip the slot,
+its backoff; taken over, it releases its listeners, waits
+`reconnect.bumped_backoff_ms` and stops asking to take over. **Side** sessions (`SessionConfig::role`) skip the slot,
 bind no forwards on either end and still dial through the peer's
 `--allow-dial`. A peer without `admission` in its record gets no admission
 frames: an older newcomer is refused by closing it, an older incumbent is
@@ -554,6 +596,31 @@ during a collector outage a failed dial on chost (with
 `events.otlp.retry_max_ms` at its 60 s default, about one a minute once
 backed off); leave the cell's export off and let the line exporter ship the
 JSON lines unless that is wanted.
+
+**Listeners, shutdown and keys.** From the process-level listeners on:
+a forward's listener is bound by the first admitted main session and stays
+bound until the process stops, so on chost a local client that connects to a
+serve-declared forward while the cell is away waits up to
+`forward.session_wait_ms` (30 s) and then gets EOF, where it used to get
+`ECONNREFUSED`. A serve-declared forward that cannot be bound (a stale
+socket another user owns in sticky `/tmp`, say) is logged and emitted as
+`forward_bind_failed` with the path and its owner, and no longer ends the
+session; remove what is in the way and the next session binds it. A client
+forward that cannot be bound makes `connect` exit non-zero instead of
+redialing forever, so a unit with `Restart=` restarts it. SIGTERM (a
+`systemctl stop` or restart) now drains for up to
+`session.shutdown_drain_ms` plus `session.shutdown_flush_ms` (7 s at the
+defaults, under systemd's 90 s stop timeout) and exits 0. A peer with
+admission but from before this build cannot decode `Bye{Shutdown}` or the
+refusal's cause: it drops the frame (warned once), records `peer_closed` as
+before, and ignores `Close.error`. Event readers: `forward_bound` /
+`forward_unbound` carry `session: null` now, and `forward_bind_failed` and
+the causes `shutdown` and `dial_timeout` are new. `culvert keygen` refuses
+to overwrite an existing `<out>.key`, and a key file that does not decode to
+32 bytes stops `serve`/`connect` at start. The `forward.dial_timeout_ms`,
+`forward.session_wait_ms`, `session.shutdown_drain_ms` and
+`session.shutdown_flush_ms` keys are rejected by older builds in a config
+file.
 
 **`--config`** exists only from this build on; an older binary exits with
 "unexpected argument '--config'". Add it to a unit in the same change that

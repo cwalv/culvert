@@ -208,6 +208,14 @@ async fn run_session(
         let cause = Cause::of_error(e, Cause::ForwardFailed);
         match e.downcast_ref::<Bye>() {
             Some(bye) if bye.cause == ProtoCause::TakenOver => {}
+            Some(bye) if bye.cause == ProtoCause::Shutdown => tracing::info!(
+                %cause,
+                transport = selected,
+                session = %id,
+                lived_s = %lived,
+                "culvert connect: session ended: {}",
+                bye.reason
+            ),
             Some(bye) => tracing::warn!(
                 %cause,
                 transport = selected,

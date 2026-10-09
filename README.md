@@ -52,14 +52,17 @@ other procs ──▶ /tmp/x.sock      [culvert serve]      this box, behind ngi
    the handshake and then falls silent for 12s is declared dead, and every
    forwarded connection is closed. *[M3]*
 4. **Forwarder** — binds listeners, maps each connection to a stream, dials the
-   target endpoint on the peer. *[M4]*
+   target endpoint on the peer. The listeners are bound once the first
+   session is admitted and stay bound across reconnects: a connection made
+   while the tunnel reconnects waits for the next session rather than being
+   refused. *[M4]*
 
 ## Usage
 
 ```sh
 # one-time: mint a keypair on each side, then exchange the .pub files
-culvert keygen -o server        # -> server.key (0600), server.pub
-culvert keygen -o client        # -> client.key (0600), client.pub
+culvert keygen -o server        # -> server.key (0600 from creation), server.pub
+culvert keygen -o client        # -> client.key (0600 from creation), client.pub
 
 # this box (behind nginx; see deploy/nginx-culvert.conf):
 culvert serve --listen 127.0.0.1:8787 --base-path /culvert \
@@ -83,8 +86,9 @@ the refusal once per `session.refusal_log_interval_ms` (a minute); with
 
 `culvert connect --take-over` (or `session.take_over = true`) ends the live
 session instead. Both the server and the bumped client log `taken over by
-<addr>`; the bumped client waits `reconnect.bumped_backoff_ms` (five minutes)
-before redialing, and no longer takes over itself, so two clients never fight.
+<addr>`; the bumped client releases its forward listeners, waits
+`reconnect.bumped_backoff_ms` (five minutes) before redialing, and no longer
+takes over itself, so two clients never fight.
 
 A lost session never holds the slot: one the server has not heard from for
 the dead-peer timeout, or one whose own client reconnects (a drop the server
@@ -96,6 +100,26 @@ client from before this scheme is refused by closing its connection, but only
 after it has bound its forwards (unlinking any unix listen path first), so
 stop an older client on the main client's host rather than leave it to be
 refused: each of its redials takes the main client's unix sockets.
+
+## Reconnects, bind failures and stopping
+
+Each side binds its forward listeners when its first main session is
+admitted and keeps them until it stops. Between sessions a new local
+connection is held for up to `forward.session_wait_ms` (30 s) and relayed
+once the next session is up, then closed if none comes. A forward that
+cannot be bound stops `connect` at once, and costs `serve` only that
+forward (the session and the other forwards run, and the next session tries
+it again); either way the error names the path, who owns the file in the
+way and who culvert runs as. A dial the peer cannot make, including one
+that misses `forward.dial_timeout_ms`, closes the stream on both sides with
+the cause.
+
+On SIGTERM or SIGINT a side stops taking local connections and removes its
+unix socket files, gives open connections up to `session.shutdown_drain_ms`
+to finish, flushes what it has queued and tells the peer it is shutting
+down (both ends record cause `shutdown`), then exits 0. Both sides log their
+own public key and the pinned `--peer-pub` at start; a server refusing a
+client key names the key it was presented.
 
 ## Configuration
 
@@ -129,10 +153,7 @@ keepalive must stay under half the peer's dead-peer timeout; the server's
 SSE session grace must exceed the client's redial backoff cap;
 `reliable.max_unacked_bytes` must hold one of the peer's
 `transport.sse.receive_window_bytes` windows per saturated stream, or
-saturated streams on a slow link hard-close the session; the server's
-`session.takeover_timeout_ms` must stay under the client's
-`session.handshake_timeout_ms`, which bounds its wait for the server's
-verdict on a session;
+saturated streams on a slow link hard-close the session;
 `mux.receive_window_bytes` sets how far ahead the peer may send each
 stream, and so what this side may queue per stream; and
 `mux.unadvertised_window_bytes` is what an older peer, one that advertises
@@ -144,8 +165,9 @@ only with a binary that has it.
 
 Each side writes one JSON object per line to stderr (the journal under
 systemd) at every transition: `session_up`, `session_down`, `forward_bound`,
-`forward_unbound`, `stream_open` and `stream_closed`. Every line has the same
-fields, null where one does not apply:
+`forward_unbound` (for the process: `session` is null), `forward_bind_failed`
+(a server forward it could not bind), `stream_open` and `stream_closed`.
+Every line has the same fields, null where one does not apply:
 
 ```json
 {"ts":"2026-10-09T09:12:38.308Z","schema":"culvert.event.v1","side":"client",
@@ -164,8 +186,9 @@ URL dialed on the client. A session's end, or a stream's failure, carries a
 `session_gone` (an sse resume the server no longer holds: it restarted),
 `session_expired`, `resend_overflow`, `refused`, `taken_over`, `superseded`,
 `handshake_timeout`, `handshake_failed`, `protocol_mismatch`, `no_verdict`,
-`setup_failed`, `forward_failed`, `closed`, `stopped`; for streams
-`tunnel_down`, `io_error`, `dial_failed`, `not_allowed`, `bad_spec`. Every
+`setup_failed`, `forward_failed`, `closed`, `stopped`, `shutdown`; for
+streams `tunnel_down`, `io_error`, `dial_failed`, `dial_timeout`,
+`not_allowed`, `bad_spec`, `shutdown`, on both sides of the stream. Every
 refused attempt is an event, though the log line about refusals is
 throttled. Idle forward probes emit none.
 
