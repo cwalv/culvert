@@ -73,6 +73,7 @@ async fn session(copy_buffer: u32, forwards: Vec<Forward>, target: SocketAddr) -
             role: None,
             instance: None,
             take_over: false,
+            pong: false,
         }),
     }
     .encode();

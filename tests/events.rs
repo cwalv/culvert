@@ -13,7 +13,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::timeout;
 
 use culvert::cli::TransportKind;
-use culvert::config::{Config, MuxConfig};
+use culvert::config::{Config, MuxConfig, TelemetryConfig};
 use culvert::connect;
 use culvert::events::{Cause, Event, Kind, Side};
 use culvert::faultproxy::FaultProxy;
@@ -414,6 +414,7 @@ fn another_protocol() -> Vec<u8> {
             role: None,
             instance: None,
             take_over: false,
+            pong: false,
         }),
     }
     .encode()
@@ -605,6 +606,69 @@ async fn an_unresumed_sse_session_ends_as_session_expired() {
         task.abort();
         let e = down(&mut s, Cause::SessionExpired).await;
         assert_eq!(e.session, up.session);
+    })
+    .await
+    .expect("test timed out");
+}
+
+/// The main session's ping round trip, over a link that adds 20 ms each
+/// way, is in the periodic telemetry line and in its `session_down`.
+#[tokio::test]
+async fn the_ping_round_trip_reaches_the_telemetry_line_and_session_down() {
+    let logs = Logs::capture();
+    timeout(TEST_TIMEOUT, async {
+        let fx = Fixture::new("ev-rtt");
+        let echo = fx.path("echo.sock");
+        let local = fx.path("local.sock");
+        let _echo = echo_server(&echo);
+        let proxy = FaultProxy::start(spawn_server(server_cfg(&fx, &[&echo])).await)
+            .await
+            .unwrap();
+        let one_way = Duration::from_millis(20);
+        proxy.set_delay(one_way);
+        let client = client_cfg(&fx, &local, &echo);
+        let mut c = client.events.subscribe();
+        let metrics = client.metrics.clone();
+        let task = spawn_client(proxy.url(), stack::Kind::Ws, client);
+        let mut sock = connect_unix(&local).await;
+        assert_echo(&mut sock, b"one stream for a telemetry line").await;
+        let telemetry = tokio::spawn(async move {
+            let cfg = TelemetryConfig {
+                enabled: true,
+                interval_ms: 200,
+            };
+            metrics.log_periodically(&cfg).await
+        });
+
+        let line = timeout(BOUND, async {
+            loop {
+                let timed = logs
+                    .matching(&["telemetry:", "rtt_ms="])
+                    .into_iter()
+                    .find(|l| !l.contains("rtt_ms=none"));
+                if let Some(line) = timed {
+                    return line;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("no telemetry line with a round trip");
+        let rtt: f64 = line
+            .split("rtt_ms=")
+            .nth(1)
+            .and_then(|r| r.split_whitespace().next())
+            .and_then(|r| r.parse().ok())
+            .unwrap_or_else(|| panic!("{line}"));
+        let floor = (one_way * 2).as_millis() as f64;
+        assert!(rtt >= floor && rtt < floor * 5.0, "{line}");
+        assert!(line.contains("telemetry: opened=1"), "{line}");
+
+        proxy.cut();
+        let e = down(&mut c, Cause::PeerClosed).await;
+        assert!(e.rtt_ms.is_some_and(|ms| ms >= floor), "{e:#?}");
+        telemetry.abort();
+        task.abort();
     })
     .await
     .expect("test timed out");

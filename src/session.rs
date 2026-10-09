@@ -127,12 +127,12 @@ impl Session {
     /// Ends a session that never ran, for `bye`.
     pub fn refuse(self, bye: &Bye) {
         self.mux.close();
-        let moved = self.mux.moved();
+        let (moved, rtt) = (self.mux.moved(), self.mux.rtt());
         self.life.down(
             Cause::of_bye(bye.cause),
             Some(bye.reason.clone()),
             Some(moved),
-            None,
+            rtt,
         );
     }
 }
@@ -293,6 +293,9 @@ pub async fn forward(
         SessionRole::Side => Vec::new(),
     };
     let scope = session.scope();
+    if role == SessionRole::Main {
+        cfg.metrics.track(mux);
+    }
     let res = tokio::select! {
         r = forward::run_listen_side(mux.clone(), forwards, &cfg.tuning, &cfg.metrics, scope) => r.context("forward listen side"),
         r = forward::run_accept_side(mux.clone(), cfg.policy.clone(), cfg.metrics.clone(), &cfg.tuning.forward, scope) => r.context("forward accept side"),
@@ -321,7 +324,7 @@ pub fn end(session: Session, res: Result<()>, said: Option<Bye>) -> Result<()> {
         ),
         (None, None, Ok(())) => (Cause::Closed, None),
     };
-    life.down(cause, reason, Some(mux.moved()), None);
+    life.down(cause, reason, Some(mux.moved()), mux.rtt());
     match theirs {
         Some(bye) => Err(bye.into()),
         None => res,

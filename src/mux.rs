@@ -77,6 +77,8 @@ pub struct Peer {
     /// Its per-stream receive window; `None` from a build that predates
     /// advertising one.
     pub window: Option<u32>,
+    /// It answers `TimedPing`, so pings time the round trip.
+    pub pongs: bool,
 }
 
 impl Peer {
@@ -85,6 +87,7 @@ impl Peer {
         Peer {
             pings: true,
             window: Some(cfg.receive_window_bytes),
+            pongs: true,
         }
     }
 }
@@ -208,22 +211,47 @@ struct Registered {
 
 type SharedTable = Arc<StdMutex<Table>>;
 
-/// When a frame last arrived from the peer.
-struct Heard {
+/// What the driver measures of the link, read from any task.
+struct Gauges {
     start: Instant,
-    after_ms: AtomicU64,
+    /// When a frame last arrived from the peer, after `start`.
+    heard_ms: AtomicU64,
+    /// `Data` payload bytes carried each way.
+    sent: AtomicU64,
+    received: AtomicU64,
+    /// The latest ping round trip; 0 before the first.
+    rtt_us: AtomicU64,
 }
 
-impl Heard {
-    fn now(&self) {
-        let after = self.start.elapsed().as_millis() as u64;
-        self.after_ms.store(after, Ordering::Relaxed);
+impl Gauges {
+    fn new() -> Gauges {
+        Gauges {
+            start: Instant::now(),
+            heard_ms: AtomicU64::new(0),
+            sent: AtomicU64::new(0),
+            received: AtomicU64::new(0),
+            rtt_us: AtomicU64::new(0),
+        }
     }
 
-    fn ago(&self) -> Duration {
+    fn now_us(&self) -> u64 {
+        self.start.elapsed().as_micros() as u64
+    }
+
+    fn heard(&self) {
+        let after = self.start.elapsed().as_millis() as u64;
+        self.heard_ms.store(after, Ordering::Relaxed);
+    }
+
+    fn heard_ago(&self) -> Duration {
         self.start
             .elapsed()
-            .saturating_sub(ms(self.after_ms.load(Ordering::Relaxed)))
+            .saturating_sub(ms(self.heard_ms.load(Ordering::Relaxed)))
+    }
+
+    fn pong(&self, sent_us: u64) {
+        let rtt = self.now_us().saturating_sub(sent_us).max(1);
+        self.rtt_us.store(rtt, Ordering::Relaxed);
     }
 }
 
@@ -435,15 +463,7 @@ pub struct Mux {
     accept_rx: AsyncMutex<mpsc::UnboundedReceiver<(String, Stream)>>,
     driver: JoinHandle<()>,
     max_chunk: usize,
-    heard: Arc<Heard>,
-    moved: Arc<Moved>,
-}
-
-/// `Data` payload bytes the mux has carried each way.
-#[derive(Default)]
-struct Moved {
-    sent: AtomicU64,
-    received: AtomicU64,
+    gauges: Arc<Gauges>,
 }
 
 impl Drop for Mux {
@@ -462,22 +482,20 @@ impl Mux {
         let (write_tx, write_rx) = mpsc::unbounded_channel();
         let (accept_tx, accept_rx) = mpsc::unbounded_channel();
         let table = Table::shared(&cfg, peer);
-        let heard = Arc::new(Heard {
-            start: Instant::now(),
-            after_ms: AtomicU64::new(0),
-        });
-        let moved = Arc::new(Moved::default());
+        let gauges = Arc::new(Gauges::new());
         let driver = tokio::spawn(drive(
             secure,
             write_rx,
             write_tx.clone(),
             table.clone(),
             accept_tx,
-            ms(cfg.keepalive_interval_ms),
+            Pinging {
+                every: ms(cfg.keepalive_interval_ms),
+                timed: peer.pongs,
+            },
             deadline,
             max_chunk,
-            heard.clone(),
-            moved.clone(),
+            gauges.clone(),
         ));
         Mux {
             write_tx,
@@ -486,8 +504,7 @@ impl Mux {
             accept_rx: AsyncMutex::new(accept_rx),
             driver,
             max_chunk,
-            heard,
-            moved,
+            gauges,
         }
     }
 
@@ -555,7 +572,15 @@ impl Mux {
     /// How long ago the last frame arrived from the peer, or the mux started
     /// if none has.
     pub fn heard_ago(&self) -> Duration {
-        self.heard.ago()
+        self.gauges.heard_ago()
+    }
+
+    /// The latest ping round trip, once one has been timed.
+    pub fn rtt(&self) -> Option<Duration> {
+        match self.gauges.rtt_us.load(Ordering::Relaxed) {
+            0 => None,
+            us => Some(Duration::from_micros(us)),
+        }
     }
 
     /// Take the mux down now.
@@ -572,8 +597,8 @@ impl Mux {
     /// `Data` payload bytes sent and received so far.
     pub fn moved(&self) -> (u64, u64) {
         (
-            self.moved.sent.load(Ordering::Relaxed),
-            self.moved.received.load(Ordering::Relaxed),
+            self.gauges.sent.load(Ordering::Relaxed),
+            self.gauges.received.load(Ordering::Relaxed),
         )
     }
 
@@ -641,6 +666,13 @@ impl Down {
     }
 }
 
+/// How this side pings: every so often, timing the round trip when the
+/// peer answers.
+struct Pinging {
+    every: Duration,
+    timed: bool,
+}
+
 /// Runs the writer, reader and pinger concurrently in one task; whichever
 /// ends first takes the mux down.
 #[allow(clippy::too_many_arguments)]
@@ -650,17 +682,16 @@ async fn drive(
     write_tx: WriteTx,
     table: SharedTable,
     accept_tx: mpsc::UnboundedSender<(String, Stream)>,
-    ping_interval: Duration,
+    pinging: Pinging,
     deadline: Option<Duration>,
     max_chunk: usize,
-    heard: Arc<Heard>,
-    moved: Arc<Moved>,
+    gauges: Arc<Gauges>,
 ) {
     let (writer, reader) = secure.into_split();
     let down = tokio::select! {
-        down = write_loop(writer, write_rx, &moved) => down,
-        down = read_loop(reader, &table, &accept_tx, &write_tx, deadline, max_chunk, &heard, &moved) => down,
-        down = ping_loop(&write_tx, ping_interval) => down,
+        down = write_loop(writer, write_rx, &gauges) => down,
+        down = read_loop(reader, &table, &accept_tx, &write_tx, deadline, max_chunk, &gauges) => down,
+        down = ping_loop(&write_tx, pinging, &gauges) => down,
     };
     match &down {
         Down::SaidBye | Down::PeerBye => tracing::debug!("mux down: {down}"),
@@ -674,14 +705,14 @@ async fn drive(
 async fn write_loop(
     mut writer: SecureWriter,
     mut write_rx: mpsc::UnboundedReceiver<Outgoing>,
-    moved: &Moved,
+    gauges: &Gauges,
 ) -> Down {
     while let Some(out) = write_rx.recv().await {
         if let Err(e) = writer.send(&out.frame.encode()).await {
             return Down::failed("send", &e);
         }
         if let Frame::Data { bytes, .. } = &out.frame {
-            moved.sent.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+            gauges.sent.fetch_add(bytes.len() as u64, Ordering::Relaxed);
         }
         if out.last {
             return Down::SaidBye;
@@ -690,12 +721,16 @@ async fn write_loop(
     Down::Closed
 }
 
-async fn ping_loop(write_tx: &WriteTx, interval: Duration) -> Down {
-    let mut tick = tokio::time::interval(interval);
+async fn ping_loop(write_tx: &WriteTx, pinging: Pinging, gauges: &Gauges) -> Down {
+    let mut tick = tokio::time::interval(pinging.every);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tick.tick().await;
-        if write_tx.send(Frame::Ping.into()).is_err() {
+        let ping = match pinging.timed {
+            true => Frame::TimedPing(gauges.now_us()),
+            false => Frame::Ping,
+        };
+        if write_tx.send(ping.into()).is_err() {
             return Down::Closed;
         }
     }
@@ -705,7 +740,6 @@ async fn ping_loop(write_tx: &WriteTx, interval: Duration) -> Down {
 /// writer, so inbound `Credit` frames are processed even while an outbound
 /// send is slow. With a `deadline`, every gap between inbound frames, the
 /// first counted from the handshake, must stay under it.
-#[allow(clippy::too_many_arguments)]
 async fn read_loop(
     mut reader: SecureReader,
     table: &SharedTable,
@@ -713,8 +747,7 @@ async fn read_loop(
     write_tx: &WriteTx,
     deadline: Option<Duration>,
     max_chunk: usize,
-    heard: &Heard,
-    moved: &Moved,
+    gauges: &Gauges,
 ) -> Down {
     let mut undecodable_seen = false;
     loop {
@@ -730,7 +763,7 @@ async fn read_loop(
             Ok(None) => return Down::PeerClosed,
             Err(e) => return Down::failed("receive", &e),
         };
-        heard.now();
+        gauges.heard();
         let frame = match Frame::decode(&bytes) {
             Ok(frame) => frame,
             Err(e) => {
@@ -752,7 +785,7 @@ async fn read_loop(
                 }
             }
             Frame::Data { id, bytes } => {
-                moved
+                gauges
                     .received
                     .fetch_add(bytes.len() as u64, Ordering::Relaxed);
                 let mut table = table.lock().unwrap();
@@ -792,6 +825,10 @@ async fn read_loop(
                 }
             }
             Frame::Ping => {}
+            Frame::TimedPing(sent_us) => {
+                let _ = write_tx.send(Frame::Pong(sent_us).into());
+            }
+            Frame::Pong(sent_us) => gauges.pong(sent_us),
             Frame::Admitted(admitted) => {
                 table.lock().unwrap().admitted.send_replace(Some(admitted));
             }
@@ -1140,6 +1177,7 @@ mod tests {
 
     /// A build from before liveness and window advertisement.
     const OLDEST: Peer = Peer {
+        pongs: false,
         pings: false,
         window: None,
     };
@@ -1255,5 +1293,72 @@ mod tests {
             .unwrap();
         assert_eq!(&got, b"after!");
         echo.abort();
+    }
+
+    /// The frames `peer` reads within `within`.
+    async fn frames_within(peer: &mut SecureChannel, within: Duration) -> Vec<Frame> {
+        let mut frames = Vec::new();
+        let _ = tokio::time::timeout(within, async {
+            while let Ok(Some(bytes)) = peer.recv().await {
+                frames.push(Frame::decode(&bytes).unwrap());
+            }
+        })
+        .await;
+        frames
+    }
+
+    /// A peer that does not announce `pong` is never sent a `TimedPing`,
+    /// which it could not decode.
+    #[tokio::test]
+    async fn a_peer_without_pong_gets_plain_pings_only() {
+        let older = Peer {
+            pongs: false,
+            ..Peer::like(&FAST)
+        };
+        let (mux, mut peer) = mux_and_raw_peer(FAST, older).await;
+        let frames = frames_within(&mut peer, ms(FAST.keepalive_interval_ms) * 3).await;
+        assert!(frames.contains(&Frame::Ping), "{frames:?}");
+        assert!(
+            !frames.iter().any(|f| matches!(f, Frame::TimedPing(_))),
+            "{frames:?}"
+        );
+        assert_eq!(mux.rtt(), None);
+    }
+
+    /// Toward a peer that announces `pong`, every ping is timed, the answer
+    /// gives the round trip, and this side answers the peer's timed pings.
+    #[tokio::test]
+    async fn timed_pings_measure_the_round_trip() {
+        let (mux, peer) = mux_and_raw_peer(FAST, Peer::like(&FAST)).await;
+        let (mut sink, mut source) = peer.into_split();
+        let delay = Duration::from_millis(30);
+        let ping_seen = timeout_frame(&mut source, |f| matches!(f, Frame::TimedPing(_))).await;
+        let Frame::TimedPing(sent) = ping_seen else {
+            unreachable!()
+        };
+        tokio::time::sleep(delay).await;
+        sink.send(&Frame::Pong(sent).encode()).await.unwrap();
+        sink.send(&Frame::TimedPing(7).encode()).await.unwrap();
+        let answer = timeout_frame(&mut source, |f| matches!(f, Frame::Pong(_))).await;
+        assert_eq!(answer, Frame::Pong(7));
+        let rtt = mux.rtt().expect("no round trip measured");
+        assert!(rtt >= delay && rtt < delay * 10, "{rtt:?}");
+    }
+
+    async fn timeout_frame(
+        source: &mut crate::secure::SecureReader,
+        want: impl Fn(&Frame) -> bool,
+    ) -> Frame {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let bytes = source.recv().await.unwrap().expect("the mux hung up");
+                let frame = Frame::decode(&bytes).unwrap();
+                if want(&frame) {
+                    return frame;
+                }
+            }
+        })
+        .await
+        .expect("the frame never came")
     }
 }

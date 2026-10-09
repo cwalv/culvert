@@ -68,6 +68,9 @@ pub struct Record {
     /// refused.
     #[serde(default, skip_serializing_if = "is_false")]
     pub take_over: bool,
+    /// The sender answers a `TimedPing` with a `Pong`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pong: bool,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -114,6 +117,7 @@ impl Hello {
                 role: ask.map(|a| a.role),
                 instance: ask.and_then(|a| a.instance.clone()),
                 take_over: ask.is_some_and(|a| a.take_over),
+                pong: true,
             }),
         }
     }
@@ -141,6 +145,7 @@ impl Hello {
         Peer {
             pings: self.liveness,
             window: self.record.as_ref().and_then(|r| r.window),
+            pongs: self.record.as_ref().is_some_and(|r| r.pong),
         }
     }
 
@@ -269,6 +274,7 @@ mod tests {
                 role: None,
                 instance: None,
                 take_over: false,
+                pong: false,
             }),
         }
     }
@@ -332,7 +338,8 @@ mod tests {
             hello.mux_peer(),
             Peer {
                 pings: true,
-                window: None
+                window: None,
+                pongs: false,
             }
         );
         for unversioned in [&[][..], &[1][..]] {
@@ -422,6 +429,7 @@ mod tests {
                 role: None,
                 instance: None,
                 take_over: false,
+                pong: false,
             }),
         }
     }

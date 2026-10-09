@@ -636,6 +636,7 @@ async fn a_side_session_stops_short_of_a_server_without_admission() {
                 role: None,
                 instance: None,
                 take_over: false,
+                pong: false,
             }),
         };
         for server_hello in [Vec::new(), before_admission.encode()] {

@@ -15,7 +15,10 @@ pub const DATA_FRAME_OVERHEAD: usize = 1 + 5 + 3;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Frame {
     /// Open a new logical stream; the peer dials `dial` (an endpoint spec) on its side.
-    Open { id: StreamId, dial: String },
+    Open {
+        id: StreamId,
+        dial: String,
+    },
     /// Payload bytes for an open stream. A byte string encodes exactly as a
     /// sequence of `u8` does, so either reads the other.
     Data {
@@ -24,9 +27,15 @@ pub enum Frame {
         bytes: Vec<u8>,
     },
     /// Grant the peer additional flow-control credit (bytes) for a stream.
-    Credit { id: StreamId, bytes: u32 },
+    Credit {
+        id: StreamId,
+        bytes: u32,
+    },
     /// Close a stream, optionally with an error reason.
-    Close { id: StreamId, error: Option<String> },
+    Close {
+        id: StreamId,
+        error: Option<String>,
+    },
     /// Liveness keepalive (sent well under the ~10s egress-proxy silence cutoff).
     Ping,
     /// The server lets this session run; the first frame it sends a client
@@ -35,6 +44,11 @@ pub enum Frame {
     /// The sender ends the session and hangs up after this frame. Sent only
     /// to a peer whose handshake record carries `admission`.
     Bye(Bye),
+    /// A `Ping` the peer answers with a `Pong` carrying the same value,
+    /// timing the round trip. Sent only to a peer whose handshake record
+    /// carries `pong`.
+    TimedPing(u64),
+    Pong(u64),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -148,6 +162,12 @@ mod tests {
     #[test]
     fn roundtrips_ping() {
         roundtrip(Frame::Ping);
+    }
+
+    #[test]
+    fn roundtrips_timed_ping_and_pong() {
+        roundtrip(Frame::TimedPing(u64::MAX));
+        roundtrip(Frame::Pong(1));
     }
 
     #[test]

@@ -13,10 +13,11 @@
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use crate::config::{ms, TelemetryConfig};
+use crate::mux::Mux;
 
 /// Monotonic process clock base, for `last_activity` idle math.
 fn base() -> Instant {
@@ -132,6 +133,8 @@ impl ForwardStat {
 #[derive(Default)]
 pub struct Metrics {
     forwards: Mutex<HashMap<String, Arc<ForwardStat>>>,
+    /// The latest main session, for its ping round trip.
+    session: Mutex<Weak<Mux>>,
 }
 
 impl Metrics {
@@ -149,7 +152,30 @@ impl Metrics {
         out
     }
 
-    /// Log every forward's summary each `telemetry.interval_ms`; never returns.
+    /// `mux` is this instance's main session now.
+    pub fn track(&self, mux: &Arc<Mux>) {
+        *self.session.lock().expect("metrics session poisoned") = Arc::downgrade(mux);
+    }
+
+    /// The main session's latest ping round trip, while it is up.
+    pub fn rtt(&self) -> Option<Duration> {
+        let mux = self
+            .session
+            .lock()
+            .expect("metrics session poisoned")
+            .upgrade()?;
+        mux.rtt().filter(|_| !mux.is_down())
+    }
+
+    /// `rtt_ms` as the telemetry line shows it.
+    pub fn rtt_field(&self) -> String {
+        self.rtt().map_or("none".into(), |rtt| {
+            format!("{:.3}", crate::events::millis(rtt))
+        })
+    }
+
+    /// Log every forward's summary each `telemetry.interval_ms`, with the
+    /// main session's ping round trip; never returns.
     pub async fn log_periodically(&self, cfg: &TelemetryConfig) -> Infallible {
         if !cfg.enabled {
             return std::future::pending().await;
@@ -157,8 +183,9 @@ impl Metrics {
         let period = ms(cfg.interval_ms);
         loop {
             tokio::time::sleep(period).await;
+            let rtt = self.rtt_field();
             for (spec, summary) in self.all() {
-                tracing::info!(forward = %spec, "telemetry: {summary}");
+                tracing::info!(forward = %spec, rtt_ms = %rtt, "telemetry: {summary}");
             }
         }
     }
