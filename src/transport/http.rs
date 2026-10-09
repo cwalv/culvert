@@ -25,11 +25,12 @@ use axum::extract::DefaultBodyLimit;
 use axum::extract::{Query, State};
 use axum::http::{Extensions, HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::Router;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
-use futures::stream::{Stream, StreamExt};
+use futures::stream::StreamExt;
 
 use super::reliable::{
     ClientTransport, Dialer, LinkSink, LinkSource, PushResult, Refusal, SessionGone,
@@ -147,25 +148,40 @@ impl Dialer for HttpDialer {
             return Err(SessionGone.into());
         }
         let resp = resp.error_for_status().context("/poll status")?;
+        let batch = resp
+            .headers()
+            .get(PUSH_BATCH_HEADER)
+            .and_then(|v| v.to_str().ok()?.parse::<usize>().ok())
+            .map(|batch| batch.min(self.max_message as usize));
         let source = SseSource::new(resp.bytes_stream().boxed(), self.max_message);
         let sink = PushSink {
             http: self.http.clone(),
             push_url,
             retry: self.push_retry,
+            batch,
         };
         Ok((Box::new(sink), Box::new(source)))
     }
 }
 
-/// Outbound half: each segment is one `POST /push` body.
+/// Set on a `/poll` response by a server that takes several segments back
+/// to back in one `/push` body: the most bytes it takes in one.
+pub const PUSH_BATCH_HEADER: &str = "culvert-push-batch";
+
+/// Outbound half: one `POST /push` per body.
 struct PushSink {
     http: reqwest::Client,
     push_url: String,
     retry: Duration,
+    batch: Option<usize>,
 }
 
 #[async_trait]
 impl LinkSink for PushSink {
+    fn batch_bytes(&self) -> Option<usize> {
+        self.batch
+    }
+
     /// A `503` is the server's inbound queue for the session being full:
     /// backpressure, so the same body goes again on the same link.
     async fn send(&mut self, segment: Vec<u8>) -> Result<()> {
@@ -293,6 +309,7 @@ where
             handler,
         ),
         keepalive_interval_ms: cfg.transport.sse.keepalive_interval_ms,
+        max_push: cfg.transport.max_message_bytes,
     };
     let max_push = cfg.transport.max_message_bytes as usize;
     Router::new()
@@ -304,6 +321,7 @@ where
 struct PollState {
     registry: Arc<SessionRegistry>,
     keepalive_interval_ms: u64,
+    max_push: u32,
 }
 
 #[derive(serde::Deserialize)]
@@ -323,7 +341,7 @@ async fn poll(
     Query(q): Query<PollQuery>,
     headers: HeaderMap,
     extensions: Extensions,
-) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, StatusCode> {
+) -> Result<impl IntoResponse, StatusCode> {
     let remote = super::remote_of(&headers, &extensions);
     let attachment = state
         .registry
@@ -336,13 +354,14 @@ async fn poll(
     let stream = tokio_stream::wrappers::ReceiverStream::new(attachment.sink_rx).map(move |seg| {
         // Hold the detach guard alive for the life of the stream.
         let _ = &guard;
-        Ok(Event::default().data(BASE64.encode(&seg)))
+        Ok::<_, Infallible>(Event::default().data(BASE64.encode(&seg)))
     });
-    Ok(Sse::new(stream).keep_alive(
+    let sse = Sse::new(stream).keep_alive(
         KeepAlive::new()
             .interval(ms(state.keepalive_interval_ms))
             .text("ka"),
-    ))
+    );
+    Ok(([(PUSH_BATCH_HEADER, state.max_push.to_string())], sse))
 }
 
 async fn push(
@@ -505,5 +524,115 @@ mod tests {
             "{err:#}"
         );
         server.abort();
+    }
+
+    /// A server that holds `/poll` open, sending nothing, with `batch` as
+    /// its batch header, and answers each `/push` after `delay`, recording
+    /// how many segments each body held.
+    async fn recording_server(
+        batch: Option<usize>,
+        delay: Duration,
+    ) -> (String, tokio::sync::mpsc::UnboundedReceiver<usize>) {
+        use axum::http::HeaderValue;
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let router = Router::new()
+            .route(
+                "/poll",
+                get(move || async move {
+                    let held = futures::stream::pending::<Result<Bytes, Infallible>>();
+                    let mut resp = axum::body::Body::from_stream(held).into_response();
+                    if let Some(batch) = batch {
+                        resp.headers_mut()
+                            .insert(PUSH_BATCH_HEADER, HeaderValue::from(batch));
+                    }
+                    resp
+                }),
+            )
+            .route(
+                "/push",
+                post(move |body: Bytes| {
+                    let tx = tx.clone();
+                    async move {
+                        tokio::time::sleep(delay).await;
+                        let mut rest = &body[..];
+                        let mut n = 0;
+                        while !rest.is_empty() {
+                            rest = super::super::reliable::Segment::take(rest).unwrap().1;
+                            n += 1;
+                        }
+                        let _ = tx.send(n);
+                        StatusCode::OK
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        (format!("http://{addr}"), rx)
+    }
+
+    /// Posts `n` messages and returns the segments each body carried.
+    async fn bodies_for(batch: Option<usize>, n: usize) -> Vec<usize> {
+        let (url, mut bodies) = recording_server(batch, Duration::from_millis(20)).await;
+        let mut t = HttpClientTransport::connect(&url, &Config::DEFAULT)
+            .await
+            .unwrap();
+        for _ in 0..n {
+            t.send(vec![1; 1024]).await.unwrap();
+        }
+        let mut got = vec![];
+        while got.iter().sum::<usize>() < n {
+            let body = tokio::time::timeout(Duration::from_secs(10), bodies.recv())
+                .await
+                .expect("the segments never all arrived")
+                .unwrap();
+            got.push(body);
+        }
+        got
+    }
+
+    /// A server that does not say it takes batches (every build before
+    /// them) is posted exactly one segment per body.
+    #[tokio::test]
+    async fn a_server_without_the_batch_header_gets_one_segment_per_post() {
+        let bodies = bodies_for(None, 40).await;
+        assert!(bodies.iter().all(|&n| n == 1), "{bodies:?}");
+    }
+
+    /// A server that takes batches gets what queued behind a slow post in
+    /// one body, within the size it named.
+    #[tokio::test]
+    async fn a_server_with_the_batch_header_gets_queued_segments_together() {
+        let segment = super::super::reliable::Segment::Data {
+            seq: 1,
+            ack: 0,
+            payload: vec![1; 1024],
+        };
+        let batch = 4 * segment.encode().len();
+        let bodies = bodies_for(Some(batch), 40).await;
+        assert!(bodies.iter().any(|&n| n > 1), "{bodies:?}");
+        assert!(bodies.iter().all(|&n| n <= 4), "{bodies:?}");
+    }
+
+    /// The real server names its `/push` limit, and the client batches up
+    /// to the smaller of that and its own.
+    #[tokio::test]
+    async fn the_batch_is_the_smaller_of_both_limits() {
+        let router = transport_router(&Config::DEFAULT, |_t| async {});
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let url = format!("http://{addr}");
+        let ours = Config::DEFAULT;
+        let (sink, _source) = HttpDialer::new(&url, &ours).unwrap().dial(0).await.unwrap();
+        assert_eq!(sink.batch_bytes(), Some(LIMIT as usize));
+        let mut small = Config::default();
+        small.transport.max_message_bytes = LIMIT / 2;
+        let (sink, _source) = HttpDialer::new(&url, &small)
+            .unwrap()
+            .dial(0)
+            .await
+            .unwrap();
+        assert_eq!(sink.batch_bytes(), Some(LIMIT as usize / 2));
     }
 }

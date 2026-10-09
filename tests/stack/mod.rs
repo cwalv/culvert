@@ -162,9 +162,12 @@ pub struct SlowSink {
 
 #[async_trait]
 impl LinkSink for SlowSink {
-    async fn send(&mut self, segment: Vec<u8>) -> anyhow::Result<()> {
+    fn batch_bytes(&self) -> Option<usize> {
+        self.inner.batch_bytes()
+    }
+    async fn send(&mut self, body: Vec<u8>) -> anyhow::Result<()> {
         tokio::time::sleep(self.delay).await;
-        self.inner.send(segment).await
+        self.inner.send(body).await
     }
 }
 

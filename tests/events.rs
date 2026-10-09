@@ -664,11 +664,14 @@ impl Dialer for BlackHole {
 
 #[async_trait]
 impl LinkSink for BlackHoleSink {
-    async fn send(&mut self, segment: Vec<u8>) -> anyhow::Result<()> {
+    fn batch_bytes(&self) -> Option<usize> {
+        self.inner.batch_bytes()
+    }
+    async fn send(&mut self, body: Vec<u8>) -> anyhow::Result<()> {
         if self.armed.load(Ordering::Relaxed) {
             return Ok(());
         }
-        self.inner.send(segment).await
+        self.inner.send(body).await
     }
 }
 

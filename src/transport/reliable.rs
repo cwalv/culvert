@@ -81,6 +81,11 @@ impl Segment {
     pub fn decode(bytes: &[u8]) -> Result<Segment> {
         postcard::from_bytes(bytes).map_err(|e| anyhow!("decode segment: {e}"))
     }
+
+    /// The first segment of a body of several back to back, and the rest.
+    pub fn take(bytes: &[u8]) -> Result<(Segment, &[u8])> {
+        postcard::take_from_bytes(bytes).map_err(|e| anyhow!("decode segment: {e}"))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -209,8 +214,14 @@ impl Endpoint {
 /// The outbound half of one physical connection (client: POST `/push`).
 #[async_trait]
 pub trait LinkSink: Send {
-    /// Send one encoded [`Segment`]. `Err` means this connection is dead.
-    async fn send(&mut self, segment: Vec<u8>) -> Result<()>;
+    /// Send one body: an encoded [`Segment`], or several back to back when
+    /// [`LinkSink::batch_bytes`] allows. `Err` means this connection is dead.
+    async fn send(&mut self, body: Vec<u8>) -> Result<()>;
+    /// The most bytes of segments one body may carry, if the peer takes more
+    /// than one per body.
+    fn batch_bytes(&self) -> Option<usize> {
+        None
+    }
 }
 
 /// The inbound half of one physical connection (client: the SSE `/poll` stream).
@@ -335,11 +346,42 @@ impl ClientTransport {
 
 type Posting = Pin<Box<dyn Future<Output = (Box<dyn LinkSink>, Result<()>)> + Send>>;
 
-fn post(mut sink: Box<dyn LinkSink>, segment: Segment) -> Posting {
+fn post(mut sink: Box<dyn LinkSink>, body: Vec<u8>) -> Posting {
     Box::pin(async move {
-        let sent = sink.send(segment.encode()).await;
+        let sent = sink.send(body).await;
         (sink, sent)
     })
+}
+
+/// Encoded segments waiting to be posted, and their bytes.
+#[derive(Default)]
+struct Backlog {
+    segments: VecDeque<Vec<u8>>,
+    bytes: usize,
+}
+
+impl Backlog {
+    fn push(&mut self, segment: &Segment) {
+        let encoded = segment.encode();
+        self.bytes += encoded.len();
+        self.segments.push_back(encoded);
+    }
+
+    /// The next body: one segment, or as many as fit `batch` bytes.
+    fn body(&mut self, batch: Option<usize>) -> Option<Vec<u8>> {
+        let mut body = self.segments.pop_front()?;
+        if let Some(batch) = batch {
+            while let Some(next) = self.segments.front() {
+                if body.len() + next.len() > batch {
+                    break;
+                }
+                body.extend_from_slice(next);
+                self.segments.pop_front();
+            }
+        }
+        self.bytes -= body.len();
+        Some(body)
+    }
 }
 
 /// Resolves with the in-flight send's result; pends while nothing is in flight.
@@ -369,9 +411,11 @@ async fn sleep_until_some(at: Option<Instant>) {
 
 /// One send at a time keeps segments in order on the wire; the in-flight send
 /// runs beside `source.recv()`, so a slow upload never stalls the down stream.
-/// The next message is taken only once everything before it is posted, so
-/// when the outbound channel closes everything sent is posted, and the pump
-/// returns, dropping `_flushed`.
+/// Toward a link that takes several segments per send, what is sent while a
+/// send is in flight waits for the next one, up to its batch; otherwise the
+/// next message is taken only once everything before it is posted. Once the
+/// outbound channel closes and everything sent is posted, the pump returns,
+/// dropping `_flushed`.
 async fn client_pump(
     dialer: Arc<dyn Dialer>,
     first: (Box<dyn LinkSink>, Box<dyn LinkSource>),
@@ -385,6 +429,7 @@ async fn client_pump(
     let ack_flush = ms(cfg.ack_flush_ms);
     let backoff_max = ms(cfg.redial_backoff_max_ms);
     let mut conn = Some(first);
+    let mut closed = false;
 
     loop {
         let (sink, mut source) = match conn.take() {
@@ -407,19 +452,30 @@ async fn client_pump(
             }
         };
 
-        let mut backlog: VecDeque<Segment> = endpoint.replay().into();
+        let batch = sink.batch_bytes();
+        let mut backlog = Backlog::default();
+        for segment in endpoint.replay() {
+            backlog.push(&segment);
+        }
         let mut idle = Some(sink);
         let mut posting: Option<Posting> = None;
         let mut ack_at = None;
 
         loop {
             if let Some(sink) = idle.take() {
-                match backlog.pop_front() {
-                    Some(segment) => posting = Some(post(sink, segment)),
+                match backlog.body(batch) {
+                    Some(body) => posting = Some(post(sink, body)),
+                    None if closed => return,
                     None => idle = Some(sink),
                 }
             }
-            let ack_at = ack_due(&endpoint, &mut ack_at, ack_flush).filter(|_| idle.is_some());
+            let ack_at = ack_due(&endpoint, &mut ack_at, ack_flush)
+                .filter(|_| idle.is_some() || batch.is_some());
+            let take = !closed
+                && match batch {
+                    Some(batch) => backlog.bytes < batch,
+                    None => idle.is_some(),
+                };
 
             tokio::select! {
                 (sink, sent) = in_flight(&mut posting) => {
@@ -431,13 +487,13 @@ async fn client_pump(
                 }
                 () = sleep_until_some(ack_at) => {
                     if let Some(segment) = endpoint.take_ack() {
-                        backlog.push_back(segment);
+                        backlog.push(&segment);
                     }
                 }
-                outbound = outbound_rx.recv(), if idle.is_some() => match outbound {
-                    None => return, // transport handle closed or dropped
+                outbound = outbound_rx.recv(), if take => match outbound {
+                    None => closed = true, // transport handle closed or dropped
                     Some(payload) => match endpoint.queue_outbound(payload) {
-                        Ok(segment) => backlog.push_back(segment),
+                        Ok(segment) => backlog.push(&segment),
                         Err(Overflow) => {
                             tracing::warn!("closing: unacked bytes reached reliable.max_unacked_bytes ({})", cfg.max_unacked_bytes);
                             let _ = ended.set(LinkEnd::Overflow);
@@ -878,29 +934,35 @@ async fn room(sink: Option<mpsc::Sender<Vec<u8>>>) -> Option<mpsc::OwnedPermit<V
 // Shared inbound handling
 // ---------------------------------------------------------------------------
 
-/// Decode and process one inbound encoded segment. Delivers in-order payloads
-/// upward. Returns `false` if the upper layer has gone away (deliver failed).
+/// Decode and process one inbound body: one encoded segment, or several back
+/// to back. Delivers in-order payloads upward. Returns `false` if the upper
+/// layer has gone away (deliver failed).
 async fn handle_incoming(
     endpoint: &mut Endpoint,
-    bytes: &[u8],
+    mut bytes: &[u8],
     deliver_tx: &mpsc::Sender<Vec<u8>>,
 ) -> bool {
-    let segment = match Segment::decode(bytes) {
-        Ok(segment) => segment,
-        Err(e) => {
-            if !endpoint.undecodable_seen {
-                endpoint.undecodable_seen = true;
-                tracing::warn!("dropping undecodable segments: {e:#}");
+    while !bytes.is_empty() {
+        let segment = match Segment::take(bytes) {
+            Ok((segment, rest)) => {
+                bytes = rest;
+                segment
             }
-            return true;
-        }
-    };
-    match segment {
-        Segment::Ack { ack } => endpoint.on_ack(ack),
-        Segment::Data { seq, ack, payload } => {
-            if let Some(payload) = endpoint.on_data(seq, ack, payload) {
-                if deliver_tx.send(payload).await.is_err() {
-                    return false;
+            Err(e) => {
+                if !endpoint.undecodable_seen {
+                    endpoint.undecodable_seen = true;
+                    tracing::warn!("dropping undecodable segments: {e:#}");
+                }
+                return true;
+            }
+        };
+        match segment {
+            Segment::Ack { ack } => endpoint.on_ack(ack),
+            Segment::Data { seq, ack, payload } => {
+                if let Some(payload) = endpoint.on_data(seq, ack, payload) {
+                    if deliver_tx.send(payload).await.is_err() {
+                        return false;
+                    }
                 }
             }
         }

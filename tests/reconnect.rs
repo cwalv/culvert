@@ -111,11 +111,11 @@ struct MemSink {
 
 #[async_trait]
 impl LinkSink for MemSink {
-    async fn send(&mut self, segment: Vec<u8>) -> Result<()> {
+    async fn send(&mut self, body: Vec<u8>) -> Result<()> {
         if self.ctl.severed.load(Ordering::SeqCst) {
             bail!("connection severed");
         }
-        match self.registry.push(&self.sid, segment) {
+        match self.registry.push(&self.sid, body) {
             PushResult::Ok => Ok(()),
             _ => bail!("push failed"),
         }
@@ -366,11 +366,14 @@ struct SeverableSink {
 
 #[async_trait]
 impl LinkSink for SeverableSink {
-    async fn send(&mut self, segment: Vec<u8>) -> Result<()> {
+    fn batch_bytes(&self) -> Option<usize> {
+        self.inner.batch_bytes()
+    }
+    async fn send(&mut self, body: Vec<u8>) -> Result<()> {
         if self.ctl.severed.load(Ordering::SeqCst) {
             bail!("severed");
         }
-        self.inner.send(segment).await
+        self.inner.send(body).await
     }
 }
 
@@ -615,6 +618,48 @@ async fn a_busy_down_stream_does_not_starve_inbound_segments() {
             assert_eq!(got.unwrap(), seq.to_be_bytes());
         }
         drain.abort();
+    })
+    .await
+    .expect("test timed out");
+}
+
+/// A `/push` body may carry several segments back to back; the server
+/// delivers each, in order, and one alone still reads as before.
+#[tokio::test]
+async fn a_body_of_several_segments_delivers_each() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let (got_tx, mut got_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let registry = SessionRegistry::new(
+            ReliableConfig::DEFAULT,
+            MAX_UNAUTHENTICATED,
+            move |mut t: ServerTransport| {
+                let got_tx = got_tx.clone();
+                async move {
+                    while let Ok(Some(msg)) = t.recv().await {
+                        let _ = got_tx.send(msg);
+                    }
+                }
+            },
+        );
+        let _attachment = registry.attach("batched", 0, None).unwrap();
+        let data = |seq: u64| culvert::transport::reliable::Segment::Data {
+            seq,
+            ack: 0,
+            payload: vec![seq as u8; seq as usize * 100],
+        };
+        let mut body = data(1).encode();
+        body.extend(culvert::transport::reliable::Segment::Ack { ack: 0 }.encode());
+        body.extend(data(2).encode());
+        body.extend(data(3).encode());
+        assert!(matches!(registry.push("batched", body), PushResult::Ok));
+        assert!(matches!(
+            registry.push("batched", data(4).encode()),
+            PushResult::Ok
+        ));
+        for seq in 1..=4u64 {
+            let got = got_rx.recv().await.unwrap();
+            assert_eq!(got, vec![seq as u8; seq as usize * 100], "segment {seq}");
+        }
     })
     .await
     .expect("test timed out");
