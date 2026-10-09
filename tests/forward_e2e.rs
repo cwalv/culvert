@@ -118,7 +118,13 @@ async fn run_test(allow_echo: bool) {
     let scope = Scope::new(&Arc::new(Events::to(std::io::sink())), Side::Client);
     let listeners = Listeners::default();
     listeners
-        .bind(&forwards, &Config::DEFAULT, &Default::default(), &scope)
+        .bind(
+            &forwards,
+            &Config::DEFAULT,
+            &Default::default(),
+            &scope,
+            Duration::ZERO,
+        )
         .await
         .unwrap();
     let _published = listeners.publish(&mux, &scope);

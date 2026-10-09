@@ -229,8 +229,10 @@ pub struct SessionConfig {
     /// Deadline for the Noise handshake, in milliseconds; a client then
     /// waits as long again for the server's verdict on the session.
     pub handshake_timeout_ms: u64,
-    /// Server only: how long a replaced or refused session gets to tell its
-    /// client why, in milliseconds.
+    /// How long a replaced or refused session gets to tell its client why,
+    /// in milliseconds. A client whose session replaced another's also
+    /// waits up to this long for a forward address still in use to come
+    /// free (see `forward.bind_retry_ms`).
     pub takeover_timeout_ms: u64,
     /// Client only: when another main session for the key is live, end it
     /// rather than be refused (`connect --take-over`). A client that is
@@ -308,6 +310,11 @@ pub struct ForwardConfig {
     /// is up (a reconnect in progress) waits for one, in milliseconds, before
     /// it is closed.
     pub session_wait_ms: u64,
+    /// Client only: once its session has replaced another (a take-over, on
+    /// this host perhaps), how often a forward whose address is still in use
+    /// is bound again, in milliseconds, for up to
+    /// `session.takeover_timeout_ms`.
+    pub bind_retry_ms: u64,
     pub probe: ProbeConfig,
 }
 
@@ -453,6 +460,7 @@ impl ForwardConfig {
         copy_buffer_bytes: 64 * 1024,
         dial_timeout_ms: 10_000,
         session_wait_ms: 30_000,
+        bind_retry_ms: 50,
         probe: ProbeConfig::DEFAULT,
     };
 }
@@ -563,6 +571,7 @@ impl Config {
         positive("reconnect.bumped_backoff_ms", rc.bumped_backoff_ms);
         positive("forward.dial_timeout_ms", self.forward.dial_timeout_ms);
         positive("forward.session_wait_ms", self.forward.session_wait_ms);
+        positive("forward.bind_retry_ms", self.forward.bind_retry_ms);
         positive("forward.probe.interval_ms", probe.interval_ms);
         positive("forward.probe.timeout_ms", probe.timeout_ms);
         positive("telemetry.interval_ms", self.telemetry.interval_ms);

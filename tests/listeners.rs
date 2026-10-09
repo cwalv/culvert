@@ -303,3 +303,97 @@ async fn a_reconnect_keeps_the_same_listener() {
     .await
     .expect("test timed out");
 }
+
+/// A free loopback TCP address.
+fn free_tcp() -> String {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .to_string()
+}
+
+fn tcp_forward(listen: &str, echo: &Path) -> Forward {
+    Forward {
+        listen: Endpoint::Tcp(listen.to_string()),
+        dial_on_peer: unix(echo),
+    }
+}
+
+/// A client taking over another on the same host, both forwarding the same
+/// TCP port, gets the port once the one it bumped lets go of it, rather
+/// than failing on the bind.
+#[tokio::test]
+async fn a_take_over_on_the_same_host_gets_the_tcp_forward() {
+    timeout(TEST_TIMEOUT, async {
+        let fx = Fixture::new("tko-tcp");
+        let echo = fx.path("echo.sock");
+        let _echo = echo_server(&echo);
+        let mut server = fx.server_cfg(vec![], &[&echo]);
+        server.tuning = tuning();
+        let addr = spawn_server(server).await;
+        let listen = free_tcp();
+        let mut a = fx.client_cfg(vec![tcp_forward(&listen, &echo)], &[]);
+        a.tuning = tuning();
+        let mut a_ev = a.events.subscribe();
+        let a_task = dial_loop(format!("http://{addr}"), a);
+        next(&mut a_ev, Kind::ForwardBound).await;
+
+        let mut b = fx.client_cfg(vec![tcp_forward(&listen, &echo)], &[]);
+        b.tuning = tuning();
+        b.tuning.session.take_over = true;
+        let mut b_ev = b.events.subscribe();
+        let b_task = dial_loop(format!("http://{addr}"), b);
+        next(&mut a_ev, Kind::ForwardUnbound).await;
+        next(&mut b_ev, Kind::ForwardBound).await;
+        let mut sock = connect_tcp(&listen).await;
+        assert_echo(&mut sock, b"via the newcomer").await;
+        assert!(!b_task.is_finished(), "{:?}", b_task.await);
+        a_task.abort();
+        b_task.abort();
+    })
+    .await
+    .expect("test timed out");
+}
+
+/// An incumbent cut off from the server never hears it was taken over; once
+/// it is back and refused, it lets go of its TCP forward for the newcomer
+/// on the same host.
+#[tokio::test]
+async fn a_refused_client_lets_go_of_its_tcp_forward() {
+    timeout(TEST_TIMEOUT, async {
+        let fx = Fixture::new("refused-tcp");
+        let echo = fx.path("echo.sock");
+        let _echo = echo_server(&echo);
+        let mut server = fx.server_cfg(vec![], &[&echo]);
+        server.tuning = tuning();
+        let addr = spawn_server(server).await;
+        let proxy = FaultProxy::start(addr).await.unwrap();
+        let listen = free_tcp();
+        let mut a = fx.client_cfg(vec![tcp_forward(&listen, &echo)], &[]);
+        a.tuning = tuning();
+        let mut a_ev = a.events.subscribe();
+        let a_task = dial_loop(proxy.url(), a);
+        next(&mut a_ev, Kind::ForwardBound).await;
+
+        proxy.freeze();
+        let mut b = fx.client_cfg(vec![tcp_forward(&listen, &echo)], &[]);
+        b.tuning = tuning();
+        b.tuning.session.take_over = true;
+        let mut b_ev = b.events.subscribe();
+        let b_task = dial_loop(format!("http://{addr}"), b);
+        next(&mut b_ev, Kind::SessionUp).await;
+        next(&mut a_ev, Kind::SessionDown).await;
+        proxy.thaw();
+        let refused = next(&mut a_ev, Kind::SessionDown).await;
+        assert_eq!(refused.cause, Some(Cause::Refused), "{refused:#?}");
+        next(&mut b_ev, Kind::ForwardBound).await;
+        let mut sock = connect_tcp(&listen).await;
+        assert_echo(&mut sock, b"via the newcomer").await;
+        assert!(!b_task.is_finished(), "{:?}", b_task.await);
+        a_task.abort();
+        b_task.abort();
+    })
+    .await
+    .expect("test timed out");
+}

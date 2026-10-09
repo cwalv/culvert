@@ -327,7 +327,11 @@ Baseline at 211caf6 (24-core host, 5 reps), the numbers a change should move:
    naming the path, who owns the file in the way and who the process runs
    as); a server emits `forward_bind_failed`, keeps the session and its other
    forwards, and tries that forward again at its next main session. A client
-   taken over releases its listeners until it is admitted again. A unix path
+   taken over or refused releases its listeners until it is admitted again,
+   another client being the main one; a client whose session replaced
+   another binds an address still in use again every `forward.bind_retry_ms`
+   for up to `session.takeover_timeout_ms`, the client it replaced perhaps
+   being on this host and still letting go of it. A unix path
    is unlinked on release only while it is still the socket this side bound
    (same device and inode).
 
@@ -618,8 +622,8 @@ before, and ignores `Close.error`. Event readers: `forward_bound` /
 the causes `shutdown` and `dial_timeout` are new. `culvert keygen` refuses
 to overwrite an existing `<out>.key`, and a key file that does not decode to
 32 bytes stops `serve`/`connect` at start. The `forward.dial_timeout_ms`,
-`forward.session_wait_ms`, `session.shutdown_drain_ms` and
-`session.shutdown_flush_ms` keys are rejected by older builds in a config
+`forward.session_wait_ms`, `forward.bind_retry_ms`,
+`session.shutdown_drain_ms` and `session.shutdown_flush_ms` keys are rejected by older builds in a config
 file.
 
 **`--config`** exists only from this build on; an older binary exits with

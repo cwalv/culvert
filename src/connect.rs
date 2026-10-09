@@ -55,8 +55,10 @@ pub fn session_config(args: &ConnectArgs) -> Result<SessionConfig> {
 
 /// Run sessions back to back, per `reconnect`. A refusal is logged once per
 /// `session.refusal_log_interval_ms` while it repeats; a client taken over
-/// releases its forward listeners, waits `reconnect.bumped_backoff_ms` and
-/// stops asking to take over. A forward that cannot be bound ends the loop.
+/// waits `reconnect.bumped_backoff_ms` and stops asking to take over. Either
+/// way another client is the main one, so this one releases its forward
+/// listeners until it is admitted again. A forward that cannot be bound
+/// ends the loop.
 pub async fn dial_loop(url: &str, kind: TransportKind, cfg: &SessionConfig) -> Result<()> {
     let mut cfg = cfg.clone();
     let mut refusals = Throttle::new(ms(cfg.tuning.session.refusal_log_interval_ms));
@@ -84,6 +86,7 @@ pub async fn dial_loop(url: &str, kind: TransportKind, cfg: &SessionConfig) -> R
         let refused = bye.is_some_and(|bye| bye.cause == ProtoCause::Refused);
         match bye {
             Some(bye) if bye.cause == ProtoCause::Refused => {
+                cfg.listeners.release().await;
                 if let Some(held) = refusals.due() {
                     tracing::warn!(
                         cause = %bye.cause,
@@ -106,7 +109,6 @@ pub async fn dial_loop(url: &str, kind: TransportKind, cfg: &SessionConfig) -> R
                         "culvert connect: no longer taking over, since another client took over this one"
                     );
                 }
-                // The main client is elsewhere now: its forwards are its own.
                 cfg.listeners.release().await;
                 if !pause(wait, &cfg).await {
                     return Ok(());

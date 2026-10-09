@@ -124,11 +124,15 @@ pub enum Listener {
 /// A forward listener that could not be bound; for a unix path, says who
 /// owns what is in the way.
 #[derive(Debug)]
-pub struct BindFailed(pub String);
+pub struct BindFailed {
+    pub why: String,
+    /// Another socket holds the address.
+    pub in_use: bool,
+}
 
 impl std::fmt::Display for BindFailed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.why)
     }
 }
 
@@ -151,14 +155,20 @@ pub async fn bind_listener(ep: &Endpoint) -> Result<Listener, BindFailed> {
                         why.push_str(&format!("; removing what is there failed: {e}"));
                     }
                     why.push_str(&owner_note(Path::new(path)));
-                    Err(BindFailed(why))
+                    Err(BindFailed {
+                        why,
+                        in_use: e.kind() == std::io::ErrorKind::AddrInUse,
+                    })
                 }
             }
         }
         Endpoint::Tcp(hostport) => TcpListener::bind(hostport)
             .await
             .map(Listener::Tcp)
-            .map_err(|e| BindFailed(format!("bind tcp {hostport}: {e}"))),
+            .map_err(|e| BindFailed {
+                why: format!("bind tcp {hostport}: {e}"),
+                in_use: e.kind() == std::io::ErrorKind::AddrInUse,
+            }),
     }
 }
 
@@ -296,24 +306,36 @@ impl Live {
 
 impl Listeners {
     /// Bind every forward of `forwards` not bound yet, emitting
-    /// `forward_bound` on `scope`. A client stops at the first that fails
-    /// ([`BindFailed`]); a server emits `forward_bind_failed` for it and
-    /// binds the rest, trying it again on the next call.
+    /// `forward_bound` on `scope`. An address in use is tried again every
+    /// `forward.bind_retry_ms` until `patience` has passed. A client stops
+    /// at the first that fails ([`BindFailed`]); a server emits
+    /// `forward_bind_failed` for it and binds the rest, trying it again on
+    /// the next call.
     pub async fn bind(
         &self,
         forwards: &[Forward],
         cfg: &Config,
         metrics: &Metrics,
         scope: &Scope,
+        patience: std::time::Duration,
     ) -> Result<()> {
         let mut bound = self.bound.lock().await;
+        let deadline = tokio::time::Instant::now() + patience;
         for fwd in forwards {
             if bound.iter().any(|b| b.listen == fwd.listen) {
                 continue;
             }
             let dial = fwd.dial_on_peer.to_spec();
             let listen = fwd.listen.to_spec();
-            let listener = match bind_listener(&fwd.listen).await {
+            let bound_now = loop {
+                match bind_listener(&fwd.listen).await {
+                    Err(failed) if failed.in_use && tokio::time::Instant::now() < deadline => {
+                        tokio::time::sleep(ms(cfg.forward.bind_retry_ms)).await;
+                    }
+                    other => break other,
+                }
+            };
+            let listener = match bound_now {
                 Ok(listener) => listener,
                 Err(failed) if scope.side() == Side::Server => {
                     tracing::warn!("forward {listen} => peer {dial} not bound: {failed}");
@@ -321,7 +343,7 @@ impl Listeners {
                         e.listen = Some(listen.clone());
                         e.forward = Some(dial.clone());
                         e.cause = Some(Cause::ForwardFailed);
-                        e.reason = Some(failed.0.clone());
+                        e.reason = Some(failed.why.clone());
                     });
                     continue;
                 }

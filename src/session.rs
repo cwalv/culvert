@@ -188,6 +188,8 @@ impl std::error::Error for NoVerdict {}
 pub struct Session {
     pub mux: Arc<Mux>,
     pub peer: Hello,
+    /// Initiator only: what the session this one displaced was told.
+    pub replaced: Option<Bye>,
     life: Lifecycle,
 }
 
@@ -250,7 +252,12 @@ pub async fn open(t: Box<dyn Transport>, cfg: &SessionConfig, role: Role) -> Res
         life.set_role(cfg.role);
     }
     match handshake(t, cfg, role, &mut life).await {
-        Ok((mux, peer)) => Ok(Session { mux, peer, life }),
+        Ok((mux, peer, replaced)) => Ok(Session {
+            mux,
+            peer,
+            replaced,
+            life,
+        }),
         Err(e) => {
             let cause = Cause::of_error(&e, Cause::HandshakeFailed);
             life.down(cause, Some(format!("{e:#}")), None, None);
@@ -264,7 +271,7 @@ async fn handshake(
     cfg: &SessionConfig,
     role: Role,
     life: &mut Lifecycle,
-) -> Result<(Arc<Mux>, Hello)> {
+) -> Result<(Arc<Mux>, Hello, Option<Bye>)> {
     let mux_cfg = cfg.tuning.mux_for(t.name());
     let ask = (role == Role::Initiator).then(|| cfg.ask());
     let ours = Hello::ours(t.name(), mux_cfg.receive_window_bytes, ask.as_ref()).encode();
@@ -319,6 +326,7 @@ async fn handshake(
         mux_cfg,
         peer.mux_peer(),
     ));
+    let mut replaced = None;
     if role == Role::Initiator && peer.admission() {
         let verdict = tokio::time::timeout(limit, mux.admission()).await;
         let Ok(Some(admitted)) = verdict else {
@@ -331,7 +339,7 @@ async fn handshake(
                     .context("the server hung up before admitting the session"),
             });
         };
-        match admitted.replaced {
+        match &admitted.replaced {
             Some(bye) if bye.cause == crate::proto::Cause::TakenOver => {
                 tracing::warn!(cause = %bye.cause, "this session took over the live one: {}", bye.reason)
             }
@@ -340,8 +348,9 @@ async fn handshake(
             }
             None => {}
         }
+        replaced = admitted.replaced;
     }
-    Ok((mux, peer))
+    Ok((mux, peer, replaced))
 }
 
 /// Forward in both directions until the mux goes down, a forwarder side
@@ -421,8 +430,14 @@ pub async fn forward(
     let _published = match role {
         SessionRole::Main => {
             let process = Scope::new(&cfg.events, scope.side());
+            // The client this session replaced may be on this host, still
+            // letting go of the same addresses.
+            let patience = match session.replaced {
+                Some(_) => ms(cfg.tuning.session.takeover_timeout_ms),
+                None => Duration::ZERO,
+            };
             cfg.listeners
-                .bind(&cfg.forwards, &cfg.tuning, &cfg.metrics, &process)
+                .bind(&cfg.forwards, &cfg.tuning, &cfg.metrics, &process, patience)
                 .await?;
             cfg.metrics.track(mux);
             Some(cfg.listeners.publish(mux, scope))

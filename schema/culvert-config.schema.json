@@ -76,6 +76,7 @@
         "copy_buffer_bytes": 65536,
         "dial_timeout_ms": 10000,
         "session_wait_ms": 30000,
+        "bind_retry_ms": 50,
         "probe": {
           "enabled": true,
           "idle_ms": 60000,
@@ -347,7 +348,7 @@
           "type": "integer",
           "format": "uint64",
           "minimum": 0,
-          "description": "Server only: how long a replaced or refused session gets to tell its client why, in milliseconds. Default: 5000. Each side may set its own value.",
+          "description": "How long a replaced or refused session gets to tell its client why, in milliseconds. A client whose session replaced another's also waits up to this long for a forward address still in use to come free (see `forward.bind_retry_ms`). Default: 5000. Each side may set its own value.",
           "default": 5000
         },
         "take_over": {
@@ -448,6 +449,13 @@
           "minimum": 0,
           "description": "How long a connection accepted on a forward listener while no session is up (a reconnect in progress) waits for one, in milliseconds, before it is closed. Default: 30000. Each side may set its own value.",
           "default": 30000
+        },
+        "bind_retry_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Client only: once its session has replaced another (a take-over, on this host perhaps), how often a forward whose address is still in use is bound again, in milliseconds, for up to `session.takeover_timeout_ms`. Default: 50. Each side may set its own value.",
+          "default": 50
         },
         "probe": {
           "$ref": "#/$defs/ProbeConfig",
