@@ -140,18 +140,30 @@ async fn a_held_connection_is_closed_when_no_session_comes() {
     .expect("test timed out");
 }
 
-/// A regular file at `path` in a directory this process cannot write, so the
-/// path can be neither unlinked nor bound.
-fn stuck_path(dir: &Path) -> std::path::PathBuf {
-    std::fs::create_dir_all(dir).unwrap();
-    let path = dir.join("x.sock");
-    std::fs::write(&path, b"not a socket").unwrap();
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
-    path
+/// A regular file in a directory this process cannot write, so its path can
+/// be neither unlinked nor bound; writable again once dropped.
+struct Stuck {
+    dir: std::path::PathBuf,
+    path: std::path::PathBuf,
 }
 
-fn unstick(dir: &Path) {
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+impl Stuck {
+    fn new(dir: &Path) -> Stuck {
+        std::fs::create_dir_all(dir).unwrap();
+        let path = dir.join("x.sock");
+        std::fs::write(&path, b"not a socket").unwrap();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        Stuck {
+            dir: dir.to_path_buf(),
+            path,
+        }
+    }
+}
+
+impl Drop for Stuck {
+    fn drop(&mut self) {
+        let _ = std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o755));
+    }
 }
 
 fn uid_of(path: &Path) -> u32 {
@@ -168,19 +180,17 @@ async fn a_client_forward_that_cannot_bind_ends_connect() {
         let mut server = fx.server_cfg(vec![], &[&echo]);
         server.tuning = tuning();
         let addr = spawn_server(server).await;
-        let dir = fx.path("ro");
-        let stuck = stuck_path(&dir);
-        let mut client = fx.client_cfg(vec![unix_forward(&stuck, &echo)], &[]);
+        let stuck = Stuck::new(&fx.path("ro"));
+        let mut client = fx.client_cfg(vec![unix_forward(&stuck.path, &echo)], &[]);
         client.tuning = tuning();
         let res = timeout(BOUND, dial_loop(format!("http://{addr}"), client))
             .await
             .expect("connect kept redialing")
             .unwrap();
-        unstick(&dir);
         let err = format!("{:#}", res.expect_err("connect went on"));
-        assert!(err.contains(&stuck.display().to_string()), "{err}");
+        assert!(err.contains(&stuck.path.display().to_string()), "{err}");
         assert!(
-            err.contains(&format!("owned by uid {}", uid_of(&stuck))),
+            err.contains(&format!("owned by uid {}", uid_of(&stuck.path))),
             "{err}"
         );
     })
@@ -197,11 +207,10 @@ async fn a_server_forward_that_cannot_bind_costs_only_that_forward() {
         let fx = Fixture::new("bind-server");
         let echo = fx.path("echo.sock");
         let _echo = echo_server(&echo);
-        let dir = fx.path("ro");
-        let stuck = stuck_path(&dir);
+        let stuck = Stuck::new(&fx.path("ro"));
         let fine = fx.path("fine.sock");
         let mut server = fx.server_cfg(
-            vec![unix_forward(&stuck, &echo), unix_forward(&fine, &echo)],
+            vec![unix_forward(&stuck.path, &echo), unix_forward(&fine, &echo)],
             &[],
         );
         server.tuning = tuning();
@@ -213,23 +222,27 @@ async fn a_server_forward_that_cannot_bind_costs_only_that_forward() {
         let task = dial_loop(proxy.url(), client);
 
         let failed = next(&mut s, Kind::ForwardBindFailed).await;
-        let listen = Endpoint::Unix(stuck.display().to_string()).to_spec();
+        let listen = Endpoint::Unix(stuck.path.display().to_string()).to_spec();
         assert_eq!(failed.listen.as_deref(), Some(listen.as_str()));
         assert_eq!(failed.cause, Some(Cause::ForwardFailed));
         let reason = failed.reason.unwrap();
-        assert!(reason.contains(&stuck.display().to_string()), "{reason}");
         assert!(
-            reason.contains(&format!("owned by uid {}", uid_of(&stuck))),
+            reason.contains(&stuck.path.display().to_string()),
+            "{reason}"
+        );
+        assert!(
+            reason.contains(&format!("owned by uid {}", uid_of(&stuck.path))),
             "{reason}"
         );
         let mut through = connect_unix(&fine).await;
         assert_echo(&mut through, b"the other forward runs").await;
         assert!(!task.is_finished());
 
-        unstick(&dir);
-        std::fs::remove_file(&stuck).unwrap();
+        let path = stuck.path.clone();
+        drop(stuck);
+        std::fs::remove_file(&path).unwrap();
         proxy.cut();
-        let mut freed = connect_unix(&stuck).await;
+        let mut freed = connect_unix(&path).await;
         assert_echo(&mut freed, b"bound by the next session").await;
         task.abort();
     })
