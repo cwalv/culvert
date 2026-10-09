@@ -101,6 +101,9 @@ pub enum LinkEnd {
     Expired,
     /// The peer left `reliable.max_unacked_bytes` unacked.
     Overflow,
+    /// The server sent an sse event too long to carry one message of
+    /// `transport.max_message_bytes`.
+    Oversized,
 }
 
 impl std::fmt::Display for LinkEnd {
@@ -111,6 +114,9 @@ impl std::fmt::Display for LinkEnd {
             }
             LinkEnd::Expired => "no /poll resumed the session within reliable.session_grace_ms",
             LinkEnd::Overflow => "unacked bytes reached reliable.max_unacked_bytes",
+            LinkEnd::Oversized => {
+                "the server sent an sse event longer than one message of transport.max_message_bytes"
+            }
         })
     }
 }

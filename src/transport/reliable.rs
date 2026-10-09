@@ -216,8 +216,9 @@ pub trait LinkSink: Send {
 /// The inbound half of one physical connection (client: the SSE `/poll` stream).
 #[async_trait]
 pub trait LinkSource: Send {
-    /// Next encoded [`Segment`], or `None` when this connection is dead.
-    async fn recv(&mut self) -> Option<Vec<u8>>;
+    /// Next encoded [`Segment`]; `Ok(None)` when this connection is dead and
+    /// another may resume it, `Err` when the transport must end.
+    async fn recv(&mut self) -> Result<Option<Vec<u8>>, LinkEnd>;
 }
 
 /// The server holds no session for a resume (it restarted, or the session
@@ -445,11 +446,16 @@ async fn client_pump(
                     },
                 },
                 incoming = source.recv() => match incoming {
-                    None => break, // reconnect
+                    Ok(None) => break, // reconnect
                     // With the receive half gone, what arrives still acks
                     // what this side posts while its sink flushes.
-                    Some(bytes) => {
+                    Ok(Some(bytes)) => {
                         handle_incoming(&mut endpoint, &bytes, &deliver_tx).await;
+                    }
+                    Err(end) => {
+                        tracing::warn!("closing: {end}");
+                        let _ = ended.set(end);
+                        return;
                     }
                 },
             }

@@ -58,8 +58,9 @@ pub struct TransportConfig {
     /// sse once ws misses it.
     pub setup_timeout_ms: u64,
     /// Largest message accepted from the peer, in bytes: one WebSocket
-    /// message, or one `/push` body. Enforced before the peer authenticates.
-    /// Must hold one Noise message and its framing.
+    /// message, one `/push` body, or the segment one sse event carries
+    /// (base64, so the event may be a third longer). Enforced before the
+    /// peer authenticates. Must hold one Noise message and its framing.
     pub max_message_bytes: u32,
     /// Set `TCP_NODELAY` on the link's sockets: the ws client's socket (and
     /// its proxy `CONNECT`), the sse client's HTTP connections and every

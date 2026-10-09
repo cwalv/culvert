@@ -35,7 +35,7 @@ use super::reliable::{
     ClientTransport, Dialer, LinkSink, LinkSource, PushResult, Refusal, SessionGone,
     SessionRegistry,
 };
-use super::{Transport, TransportSink, TransportSource};
+use super::{LinkEnd, Transport, TransportSink, TransportSource};
 use crate::config::{ms, Config};
 
 /// The handler-facing per-session transport (survives `/poll` reconnects).
@@ -114,6 +114,7 @@ pub struct HttpDialer {
     base: String,
     sid: String,
     setup_timeout: Duration,
+    max_message: u32,
 }
 
 impl HttpDialer {
@@ -125,6 +126,7 @@ impl HttpDialer {
             base: base_url.trim_end_matches('/').to_string(),
             sid: uuid::Uuid::new_v4().to_string(),
             setup_timeout: ms(cfg.transport.setup_timeout_ms),
+            max_message: cfg.transport.max_message_bytes,
         })
     }
 }
@@ -143,11 +145,7 @@ impl Dialer for HttpDialer {
             return Err(SessionGone.into());
         }
         let resp = resp.error_for_status().context("/poll status")?;
-        let source = SseSource {
-            body: resp.bytes_stream().boxed(),
-            buf: Vec::new(),
-            pending: VecDeque::new(),
-        };
+        let source = SseSource::new(resp.bytes_stream().boxed(), self.max_message);
         let sink = PushSink {
             http: self.http.clone(),
             push_url,
@@ -177,30 +175,73 @@ impl LinkSink for PushSink {
     }
 }
 
+/// The longest SSE event that carries one segment of `max_message` bytes:
+/// its base64 `data: ` line.
+fn max_event_bytes(max_message: u32) -> usize {
+    let encoded = base64::encoded_len(max_message as usize, true).unwrap_or(usize::MAX);
+    b"data: \n".len().saturating_add(encoded)
+}
+
 /// Inbound half: parse SSE `data:` events off the held `/poll` stream, yielding
 /// one decoded (base64) segment per event.
 struct SseSource {
     body: futures::stream::BoxStream<'static, reqwest::Result<Bytes>>,
+    /// The start of an event whose separator has not arrived, all searched.
     buf: Vec<u8>,
+    /// Held before the peer is authenticated too, so it bounds `buf`.
+    max_event: usize,
     pending: VecDeque<Vec<u8>>,
+}
+
+impl SseSource {
+    fn new(
+        body: futures::stream::BoxStream<'static, reqwest::Result<Bytes>>,
+        max_message: u32,
+    ) -> Self {
+        SseSource {
+            body,
+            buf: Vec::new(),
+            max_event: max_event_bytes(max_message),
+            pending: VecDeque::new(),
+        }
+    }
+
+    /// Queue every event `chunk` completes; fails on an event over `max_event`.
+    fn take(&mut self, chunk: &[u8]) -> Result<(), LinkEnd> {
+        // A separator may straddle the previous chunk and this one.
+        let mut from = self.buf.len().saturating_sub(1);
+        self.buf.extend_from_slice(chunk);
+        let mut start = 0;
+        while let Some(i) = find_sep(&self.buf[from..]) {
+            let end = from + i;
+            if end - start > self.max_event {
+                return Err(LinkEnd::Oversized);
+            }
+            if let Some(seg) = parse_sse_data(&self.buf[start..end]) {
+                self.pending.push_back(seg);
+            }
+            start = end + 2;
+            from = start;
+        }
+        self.buf.drain(..start);
+        if self.buf.len() > self.max_event {
+            return Err(LinkEnd::Oversized);
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
 impl LinkSource for SseSource {
-    async fn recv(&mut self) -> Option<Vec<u8>> {
+    async fn recv(&mut self) -> Result<Option<Vec<u8>>, LinkEnd> {
         loop {
             if let Some(seg) = self.pending.pop_front() {
-                return Some(seg);
+                return Ok(Some(seg));
             }
-            let chunk = self.body.next().await?;
-            let Ok(chunk) = chunk else { return None };
-            self.buf.extend_from_slice(&chunk);
-            while let Some(idx) = find_sep(&self.buf) {
-                let block: Vec<u8> = self.buf.drain(..idx + 2).collect();
-                if let Some(seg) = parse_sse_data(&block[..idx]) {
-                    self.pending.push_back(seg);
-                }
-            }
+            let Some(Ok(chunk)) = self.body.next().await else {
+                return Ok(None);
+            };
+            self.take(&chunk)?;
         }
     }
 }
@@ -356,5 +397,101 @@ mod tests {
         chan.send(b"hi over http").await.unwrap();
         let reply = chan.recv().await.unwrap().unwrap();
         assert_eq!(reply, b"echo:hi over http");
+    }
+
+    const LIMIT: u32 = crate::config::TransportConfig::DEFAULT.max_message_bytes;
+
+    /// A source over `chunks`, counting the bytes it has pulled.
+    fn counted(
+        chunks: impl Iterator<Item = Vec<u8>> + Send + 'static,
+    ) -> (SseSource, Arc<std::sync::atomic::AtomicUsize>) {
+        let pulled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = pulled.clone();
+        let body = futures::stream::iter(chunks.map(move |c| {
+            count.fetch_add(c.len(), std::sync::atomic::Ordering::Relaxed);
+            Ok(Bytes::from(c))
+        }));
+        (SseSource::new(body.boxed(), LIMIT), pulled)
+    }
+
+    fn event(segment: &[u8]) -> Vec<u8> {
+        format!("data: {}\n\n", BASE64.encode(segment)).into_bytes()
+    }
+
+    /// A stream with no event separator fails the link once it passes one
+    /// event's worth, having pulled no more than one chunk beyond it.
+    #[tokio::test]
+    async fn an_event_without_a_separator_fails_the_link_at_the_limit() {
+        const CHUNK: usize = 4096;
+        let max_event = max_event_bytes(LIMIT);
+        let chunks = std::iter::repeat_n(vec![b'A'; CHUNK], 4 * max_event / CHUNK);
+        let (mut source, pulled) = counted(chunks);
+        assert_eq!(source.recv().await, Err(LinkEnd::Oversized));
+        let pulled = pulled.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(pulled <= max_event + CHUNK, "pulled {pulled} bytes");
+        assert!(source.buf.len() <= max_event + CHUNK);
+    }
+
+    /// One complete event over the limit fails the link too (base64 pads to
+    /// 3 bytes, so the first segment length over it is 3 more).
+    #[tokio::test]
+    async fn a_whole_event_over_the_limit_fails_the_link() {
+        let (mut source, _) = counted(std::iter::once(event(&vec![7; LIMIT as usize + 3])));
+        assert!(matches!(source.recv().await, Err(LinkEnd::Oversized)));
+    }
+
+    /// Events of the largest segment, split anywhere, still arrive whole.
+    #[tokio::test]
+    async fn events_at_the_limit_pass_however_they_are_split() {
+        let segment: Vec<u8> = (0..LIMIT).map(|i| (i % 251) as u8).collect();
+        let mut wire = b": ka\n\n".to_vec();
+        for _ in 0..3 {
+            wire.extend(event(&segment));
+        }
+        for split in [1, 2, 4097, wire.len()] {
+            let chunks: Vec<Vec<u8>> = wire.chunks(split).map(<[u8]>::to_vec).collect();
+            let (mut source, _) = counted(chunks.into_iter());
+            for _ in 0..3 {
+                let got = source.recv().await;
+                assert!(got.as_ref() == Ok(&Some(segment.clone())), "split {split}");
+            }
+            assert_eq!(source.recv().await, Ok(None));
+        }
+    }
+
+    /// A `/poll` answered with bytes and no separator ends the client
+    /// transport with why, before any handshake.
+    #[tokio::test]
+    async fn a_server_streaming_without_separators_ends_the_transport() {
+        let router = Router::new().route(
+            "/poll",
+            get(|| async {
+                let endless = futures::stream::repeat_with(|| {
+                    Ok::<_, Infallible>(Bytes::from_static(&[b'A'; 8192]))
+                });
+                (
+                    [("content-type", "text/event-stream")],
+                    axum::body::Body::from_stream(endless),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let ended = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut t = HttpClientTransport::connect(&format!("http://{addr}"), &Config::DEFAULT)
+                .await
+                .unwrap();
+            t.recv().await
+        })
+        .await
+        .expect("the transport outlived an endless event");
+        let err = ended.expect_err("an endless event ended cleanly");
+        assert_eq!(
+            err.downcast_ref::<LinkEnd>(),
+            Some(&LinkEnd::Oversized),
+            "{err:#}"
+        );
+        server.abort();
     }
 }

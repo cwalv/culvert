@@ -201,6 +201,7 @@ impl Cause {
             Down::Link(LinkEnd::SessionGone) => Cause::SessionGone,
             Down::Link(LinkEnd::Expired) => Cause::SessionExpired,
             Down::Link(LinkEnd::Overflow) => Cause::ResendOverflow,
+            Down::Link(LinkEnd::Oversized) => Cause::TransportError,
             Down::Transport(_) => Cause::TransportError,
         }
     }
@@ -910,6 +911,7 @@ mod tests {
             (Down::Link(LinkEnd::SessionGone), Cause::SessionGone),
             (Down::Link(LinkEnd::Expired), Cause::SessionExpired),
             (Down::Link(LinkEnd::Overflow), Cause::ResendOverflow),
+            (Down::Link(LinkEnd::Oversized), Cause::TransportError),
             (Down::Closed, Cause::Closed),
         ] {
             assert_eq!(Cause::of_down(&down), cause);

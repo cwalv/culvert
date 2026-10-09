@@ -24,7 +24,7 @@ use culvert::transport::reliable::{
     ClientTransport, Dialer, LinkSink, LinkSource, PushResult, ServerTransport, SessionGone,
     SessionRegistry,
 };
-use culvert::transport::Transport;
+use culvert::transport::{LinkEnd, Transport};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, Notify};
@@ -131,14 +131,14 @@ struct MemSource {
 
 #[async_trait]
 impl LinkSource for MemSource {
-    async fn recv(&mut self) -> Option<Vec<u8>> {
+    async fn recv(&mut self) -> Result<Option<Vec<u8>>, LinkEnd> {
         if self.ctl.severed.load(Ordering::SeqCst) {
-            return None;
+            return Ok(None);
         }
         tokio::select! {
             biased;
-            _ = self.ctl.notify.notified() => None,
-            v = self.rx.recv() => v,
+            _ = self.ctl.notify.notified() => Ok(None),
+            v = self.rx.recv() => Ok(v),
         }
     }
 }
@@ -381,15 +381,17 @@ struct SeverableSource {
 
 #[async_trait]
 impl LinkSource for SeverableSource {
-    async fn recv(&mut self) -> Option<Vec<u8>> {
+    async fn recv(&mut self) -> Result<Option<Vec<u8>>, LinkEnd> {
         if self.ctl.severed.load(Ordering::SeqCst) {
             self.inner = None; // drop the real SSE stream -> server sees the GET close
-            return None;
+            return Ok(None);
         }
-        let inner = self.inner.as_mut()?;
+        let Some(inner) = self.inner.as_mut() else {
+            return Ok(None);
+        };
         tokio::select! {
             biased;
-            _ = self.ctl.notify.notified() => { self.inner = None; None }
+            _ = self.ctl.notify.notified() => { self.inner = None; Ok(None) }
             v = inner.recv() => v,
         }
     }
