@@ -137,14 +137,22 @@ opens a control socket when its config names one:
 
 ```toml
 [control]
-socket = "/run/culvert/control.sock"
+socket = "/run/culvert-8787/control.sock"
 group = "culvert"        # empty: the process's own group
 ```
 
 ```sh
-culvert stdio --socket /run/culvert/control.sock peer:unix:/run/app.sock
+culvert stdio --socket /run/culvert-8787/control.sock peer:unix:/run/app.sock
 culvert stdio --config /etc/culvert/serve.toml peer:tcp:127.0.0.1:3000
 ```
+
+Each process needs a control socket of its own: one that finds its path held
+by another live culvert does not start. Under systemd give each unit its own
+`RuntimeDirectory=` (a directory two units share is removed when either
+stops). A stream goes only over a peer of this build or later, which dials
+only what its `--allow-dial` lists and says why it refused a stream; over an
+older peer, which may dial anything it can reach and whose refusal would read
+as a clean empty stream, the request fails with `old_peer` (exit 9).
 
 The socket is mode 0770 and owned by `control.group` from the moment it
 exists, whatever the umask, so only culvert's user and that group can reach
@@ -164,12 +172,13 @@ hundreds of milliseconds through the egress proxy.
 
 Either way EOF on stdin half-closes the stream toward the peer, the peer's
 EOF closes stdout while stdin still flows, and the exit code says how the
-stream ended (stderr names the cause):
+stream ended (stderr names the cause). When the tunnel goes down, what the
+peer sent before still reaches stdout, which then closes, and the code is 6.
 
 | code | meaning |
 |---|---|
-| 0 | both directions ended cleanly |
-| 1 | anything else: a config or key file, stdin or stdout failing, an interrupt |
+| 0 | both directions ended cleanly: neither end reported a failure. As over TCP, it does not prove the peer's endpoint read the last bytes: a failure there after both directions ended is not reported |
+| 1 | anything else: a config or key file, stdin or stdout failing, an interrupt, or the stream failing at the peer's endpoint (`io_error`) |
 | 2 | bad command line, or no control socket named |
 | 3 | `not_allowed`: the peer's `--allow-dial` does not list the endpoint |
 | 4 | `dial_failed` / `dial_timeout`: the peer could not reach the endpoint |
@@ -177,6 +186,7 @@ stream ended (stderr names the cause):
 | 6 | the tunnel went down, or the peer or the daemon stopped, while the stream was open |
 | 7 | the control socket is missing, refuses connections (no culvert running) or denies this user |
 | 8 | control protocol error |
+| 9 | `old_peer`: the peer's build predates stdio streams; upgrade it |
 
 ## Configuration
 
@@ -245,7 +255,8 @@ URL dialed on the client. A session's end, or a stream's failure, carries a
 `handshake_timeout`, `handshake_failed`, `protocol_mismatch`, `no_verdict`,
 `setup_failed`, `forward_failed`, `closed`, `stopped`, `shutdown`; for
 streams `tunnel_down`, `io_error`, `dial_failed`, `dial_timeout`,
-`not_allowed`, `bad_spec`, `shutdown`, on both sides of the stream. Every
+`not_allowed`, `bad_spec`, `shutdown`, on both sides of the stream (a
+stream whose local socket fails ends `io_error` on both sides). Every
 refused attempt is an event, though the log line about refusals is
 throttled. Idle forward probes emit none. A stdio stream's events have
 `listen` `stdio`; a `connect --stdio` session's have `role` `side` and end
@@ -308,7 +319,9 @@ yourself, never at a deployed one. See `AGENTS.md` for both.
   reachable from wherever `serve` runs. Scope `--forward` targets accordingly.
 - A control socket reaches every endpoint the peer's `--allow-dial` lists,
   chosen per call: anyone in `control.group` can use them all. Keep the
-  peer's allowlist to what the tunnel is for.
+  peer's allowlist to what the tunnel is for. A peer from before stdio
+  streams is never asked to dial for one (exit 9), since it may police no
+  dials at all.
 
 ## Status
 

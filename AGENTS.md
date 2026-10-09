@@ -348,10 +348,13 @@ Baseline at 211caf6 (24-core host, 5 reps), the numbers a change should move:
 (msg2 from the responder, msg3 from the initiator, read only from an
 authenticated peer) is a capability byte (bit 0: liveness) followed by a
 JSON record `{protocol, build, transport, window, admission, role,
-instance, take_over, pong}` (`window`, the sender's per-stream receive window, is
+instance, take_over, pong, refusals}` (`window`, the sender's per-stream receive window, is
 absent from builds before it; `admission` says the sender takes part in
 admission; `role` (main/side, absent = main), `instance` and `take_over`
-come from clients only; `pong` says the sender answers a `TimedPing`). Readers ignore fields they do
+come from clients only; `pong` says the sender answers a `TimedPing`;
+`refusals` says it dials only what its `--allow-dial` lists and closes a
+stream it refuses or that fails with the cause, which stdio streams
+require of their peer). Readers ignore fields they do
 not know, so a later change adds a field (with a default) without a
 protocol bump; anything an older reader would misread is a `hello::PROTOCOL` bump.
 A reader compares `protocol` before it reads the rest of the record, so
@@ -410,20 +413,31 @@ there. `culvert stdio <peer:ENDPOINT>` connects, sends one JSON line
 daemon (`control::run`) carries the connection exactly as a forwarded one
 (`Listeners::carry`: the live main session, `forward.session_wait_ms`,
 replay on a draining peer, stream events with `listen` `stdio`, one shared
-`stdio` stat so callers cannot grow the registry) and answers in frames,
+`stdio` stat so callers cannot grow the registry), but only over a session
+whose peer's record has `refusals` (else `END` cause `old_peer`), and answers in frames,
 `[tag u8][len u32 BE][payload]`: `DATA`, `EOF` (the peer's EOF: the client
 closes stdout, which it owns as fd 1, while stdin still flows) and last
 `END`, JSON `{cause, reason}`. The answer is framed so a tunnel lost after
 bytes flowed is told from a clean end. `culvert connect --stdio
 <peer:ENDPOINT>` (`stdio::one_off`) runs one `SessionRole::Side` session
-with no reconnect and no forwards, relays stdin/stdout over one stream
+with no reconnect and no forwards (stopping before handshake message 3 at a
+server without `admission` and `refusals`), relays stdin/stdout over one stream
 (`forward::carry_on`), then sends `Bye{Done}` (event cause `closed`) and
 waits up to `session.shutdown_flush_ms` for it to leave. Both exit with
 `stdio::Exit`: 0 clean, 1 other, 2 usage, 3 `not_allowed`, 4
 `dial_failed`/`dial_timeout`, 5 no tunnel (no session within the wait, or
 the one-off's setup failed), 6 tunnel down mid-stream, 7 no control socket
-or permission denied, 8 control protocol error; stderr names the cause, and
-logs go to stderr for both. `tests/stdio.rs` runs the binary on real pipes
+or permission denied, 8 control protocol error, 9 `old_peer`; stderr names the cause, and
+logs go to stderr for both. 0 means neither end reported a failure, not
+that the peer's endpoint read the last bytes: a relay whose local socket
+fails closes its stream with cause `io_error` (sent even after its
+half-close, so the other relay's writes fail instead of waiting for credit),
+and that reaches the caller as exit 1 only while its stream is still open.
+A relay (`forward::relay`) whose session goes down reads the stream's
+failure as an EOF, so the local socket gets every byte the peer sent before
+and then EOF (a copy that reads an error drops what it holds), with cause
+`tunnel_down`; from then on its writes toward the peer wait rather than fail,
+and it gives the local side `forward.down_drain_ms` to take them. `tests/stdio.rs` runs the binary on real pipes
 against the in-process stack (and the serve/connect binaries once);
 `tests/control_umask.rs` checks the mode under umasks 0, 022 and 077.
 
@@ -684,18 +698,30 @@ file.
 
 **Stdio streams.** `culvert stdio` replaces a declared forward plus `nc -U`
 for per-call streams such as the ACP proxy's redials: on chost, give the
-serve units a `[control]` section (`socket` under `/tmp` or a
-`RuntimeDirectory=`, the only writable places for those units, and `group =
-"culvert"`, which `cwa` is in), and the proxy runs `culvert stdio --socket
-<path> peer:unix:<acp-cell socket>`; the cell's `connect` must list that
-socket in `--allow-dial`. The control socket reaches every endpoint the
+serve unit whose tunnel reaches the cell a `[control]` section (`socket` in
+a `RuntimeDirectory=` of that unit's own, e.g. `RuntimeDirectory=culvert-8787`
+and `/run/culvert-8787/control.sock`, and `group = "culvert"`, which `cwa`
+is in). Never give two units one path: the second exits at start because
+another process listens on it, and under `Restart=` crash-loops; a
+`RuntimeDirectory=` shared by two units is removed when either stops. The
+proxy runs `culvert stdio --socket <path> peer:unix:<acp-cell socket>`, and
+the cell's `connect` must list that socket in `--allow-dial`. Either order
+is safe: a stdio stream goes only over a peer of this build or later (its
+handshake record has `refusals`), so while the cell runs b394fb3, which
+polices no dials and reports no refusals, every request fails with
+`old_peer` (exit 9) and the cell is never asked to dial; streams start once
+the cell runs this build. Against an older peer, codes 3 and 4 could not be
+told from a clean empty stream, which is why it is refused. The control socket reaches every endpoint the
 peer allows, so keep the cell's allowlist to what the tunnel is for.
-`connect --stdio` refuses a server from before admission. The `Bye` cause
-`done` that ends a one-off reaches only servers with admission; one from
-before this build drops the frame (warned once) and records `peer_closed`.
+`connect --stdio` refuses a server from before this build (exit 9). The `Bye` cause
+`done` that ends a one-off reaches only servers with admission.
 Whenever a session ends, a forwarded socket whose local reader is slow now
-gets up to `forward.down_drain_ms` (2 s) for the peer's last bytes before it
-closes. Event readers: a stdio stream's events carry `listen: "stdio"`, and
+gets up to `forward.down_drain_ms` (2 s) for the peer's last bytes, and then
+EOF, before it closes; a local client still writing then no longer cuts that
+short. A forwarded connection whose local socket fails now ends the stream
+with cause `io_error` on both sides, where the other side's relay used to see
+an EOF and could wait on credit indefinitely; an older peer ignores the
+cause and takes it as the EOF it was. Event readers: a stdio stream's events carry `listen: "stdio"`, and
 a process with a control socket logs one more `telemetry:` line, `forward=stdio`, for all its
 stdio streams together. The
 `[control]` keys and `forward.down_drain_ms` are rejected by older builds in
