@@ -264,9 +264,12 @@ Baseline at 211caf6 (24-core host, 5 reps), the numbers a change should move:
    receiver holds at most its window per stream (more fails the stream) and
    returns `Credit` once `mux.credit_batch_bytes` (48 KiB) are drained to the
    local socket or more than half the window is outstanding. A peer that
-   advertises no window (every build before the field) keeps the old
-   contract: it is sent `mux.unadvertised_window_bytes` (256 KiB), credited on
-   every read, and not bounded. Each stream queues at most
+   advertises no window (every build before the field) is sent
+   `mux.unadvertised_window_bytes` (256 KiB), credited on every read, and not
+   bounded, as before; what changed toward it is that credit short of a
+   chunk is sent at once (builds before waited for a chunk's worth), so
+   against an older receiver, which credits each read, `Data` frames can
+   be smaller than a chunk. Each stream queues at most
    `mux.send_queue_bytes` (32 KiB) of `Data` ahead of the writer, so every
    frame (a new stream's `Open` and reply, `Credit`, `Ping`) waits behind a
    few chunks per busy stream rather than behind their windows: with 4
@@ -418,9 +421,9 @@ an echo server, 300 KiB (> the sse receive window) — round-trips byte-intact.
   drives the real stack through the fault proxy (see Test tools).
 
 Known gaps before production-hardening (none block a first real run):
-- **Flow control toward older builds** stays as it was: a peer that
-  advertises no window is credited on every read and its inbound queue is
-  not bounded (it never read our window, so it cannot be held to it).
+- **Flow control toward older builds**: a peer that advertises no window
+  is credited on every read and its inbound queue is not bounded (it never
+  read our window, so it cannot be held to it).
 - **Memory grows with the window**: a stream whose local reader stalls
   holds up to its window (2 MiB over ws) in the receiver's queue.
 - **Dead-peer detection needs both ends current**: pre-liveness builds (up to

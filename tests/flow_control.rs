@@ -1,7 +1,9 @@
 //! Per-stream flow control against peers of each kind, played at the frame
 //! level over a real handshake: builds that advertise no window (an empty
-//! payload, the capability byte alone, a record without `window`) keep the
-//! old contract, and a peer that advertises one gets the new one.
+//! payload, the capability byte alone, a record without `window`) are sent
+//! the old window and credited as before, and a peer that advertises one
+//! gets the new contract. Credit short of a chunk is spent at once toward
+//! every peer.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -148,8 +150,13 @@ fn credits(frames: &[Frame], stream: StreamId) -> Vec<u32> {
         .collect()
 }
 
-/// Our stream sends exactly `window` bytes ahead of the peer's credit.
-async fn sends_exactly(mux: &Mux, peer: &mut SecureChannel, window: usize) {
+/// Opens a stream that has more to send than `window` and checks that
+/// exactly `window` bytes reach the peer before it grants credit.
+async fn fills_exactly(
+    mux: &Mux,
+    peer: &mut SecureChannel,
+    window: usize,
+) -> (StreamId, tokio::task::JoinHandle<Stream>) {
     let mut stream = mux.open("x").await;
     let id = stream.id();
     let writer = tokio::spawn(async move {
@@ -157,24 +164,18 @@ async fn sends_exactly(mux: &Mux, peer: &mut SecureChannel, window: usize) {
         stream
     });
     assert_eq!(data_bytes(&until_quiet(peer).await, id), window);
-    let more = 1_000;
-    peer.send(&Frame::Credit { id, bytes: more }.encode())
-        .await
-        .unwrap();
-    assert_eq!(data_bytes(&until_quiet(peer).await, id), more as usize);
-    writer.abort();
+    (id, writer)
 }
 
 #[tokio::test]
 async fn a_peer_without_a_window_is_sent_the_old_window() {
     for (what, payload) in unadvertised() {
         let (mux, mut peer) = session_against(&payload, MUX, "ws").await;
-        timeout(
-            BOUND * 2,
-            sends_exactly(&mux, &mut peer, MUX.unadvertised_window_bytes as usize),
-        )
-        .await
-        .unwrap_or_else(|_| panic!("{what}: timed out"));
+        let window = MUX.unadvertised_window_bytes as usize;
+        let (_, writer) = timeout(BOUND * 2, fills_exactly(&mux, &mut peer, window))
+            .await
+            .unwrap_or_else(|_| panic!("{what}: timed out"));
+        writer.abort();
     }
 }
 
@@ -182,9 +183,41 @@ async fn a_peer_without_a_window_is_sent_the_old_window() {
 async fn a_peer_with_a_window_is_sent_that_window() {
     let window = 100_000;
     let (mux, mut peer) = session_against(&record(Some(window)), MUX, "ws").await;
-    timeout(BOUND * 2, sends_exactly(&mux, &mut peer, window as usize))
+    let (_, writer) = timeout(BOUND * 2, fills_exactly(&mux, &mut peer, window as usize))
         .await
         .expect("timed out");
+    writer.abort();
+}
+
+/// Credit short of a chunk goes out at once rather than waiting for a
+/// chunk's worth, toward every peer.
+#[tokio::test]
+async fn credit_short_of_a_chunk_is_spent_at_once() {
+    let mut peers = unadvertised().to_vec();
+    peers.push(("a record with a window", record(Some(100_000))));
+    for (what, payload) in peers {
+        let (mux, mut peer) = session_against(&payload, MUX, "ws").await;
+        let window = Hello::decode(&payload)
+            .ok()
+            .and_then(|hello| hello.mux_peer().window)
+            .unwrap_or(MUX.unadvertised_window_bytes) as usize;
+        let check = async {
+            let (id, writer) = fills_exactly(&mux, &mut peer, window).await;
+            let short = MUX.max_chunk_bytes / 16;
+            peer.send(&Frame::Credit { id, bytes: short }.encode())
+                .await
+                .unwrap();
+            assert_eq!(
+                data_bytes(&until_quiet(&mut peer).await, id),
+                short as usize,
+                "{what}"
+            );
+            writer.abort();
+        };
+        timeout(BOUND * 3, check)
+            .await
+            .unwrap_or_else(|_| panic!("{what}: timed out"));
+    }
 }
 
 /// The peer opens a stream to us and sends `chunks`; returns our end.

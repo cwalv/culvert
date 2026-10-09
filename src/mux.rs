@@ -14,9 +14,9 @@
 //! stream whose peer overruns it, and returns credit with `Credit` frames as
 //! the local consumer drains: once [`MuxConfig::credit_batch_bytes`] are
 //! consumed, or as soon as more than half the window is outstanding. A peer
-//! that advertises no window (a build before advertising) gets today's
-//! contract: it is sent [`MuxConfig::unadvertised_window_bytes`], credited on
-//! every read and never bounded.
+//! that advertises no window (a build before advertising) is sent
+//! [`MuxConfig::unadvertised_window_bytes`], credited on every read and never
+//! bounded. Toward every peer, credit short of a chunk is spent at once.
 //!
 //! Send, receive and keepalive run **concurrently** over the split
 //! [`SecureChannel`]: a writer drains the outgoing frame queue (one `Frame` per
