@@ -505,6 +505,35 @@ async fn a_wrong_server_key_ends_as_handshake_failed_on_both_ends() {
     .expect("test timed out");
 }
 
+/// A client key the server does not pin ends the attempt as
+/// `handshake_failed` with the key it presented and the one pinned.
+#[tokio::test]
+async fn an_unpinned_client_key_is_named_in_the_servers_end() {
+    timeout(TEST_TIMEOUT, async {
+        let fx = Fixture::new("ev-unpinned");
+        let client = fx.client_cfg(vec![], &[]);
+        let mut server = fx.server_cfg(vec![], &[]);
+        server.peer_pub = keys::generate().unwrap().public;
+        let mut s = server.events.subscribe();
+        let (a, b) = mem::duplex();
+        let (_, theirs) = tokio::join!(
+            session::establish(Box::new(a), &client, Role::Initiator),
+            session::open(Box::new(b), &server, Role::Responder),
+        );
+        assert!(theirs.is_err());
+        let e = down(&mut s, Cause::HandshakeFailed).await;
+        let reason = e.reason.unwrap();
+        assert!(
+            reason.contains(&keys::encode(&fx.client.public)),
+            "{reason}"
+        );
+        assert!(reason.contains(&keys::encode(&server.peer_pub)), "{reason}");
+        assert!(reason.contains("--peer-pub"), "{reason}");
+    })
+    .await
+    .expect("test timed out");
+}
+
 /// A session this side ends ends as `closed`.
 #[tokio::test]
 async fn a_session_stopped_here_ends_as_closed() {
